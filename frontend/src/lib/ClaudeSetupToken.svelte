@@ -4,10 +4,16 @@
   //
   // `claude setup-token` mints an sk-ant-oat01… token that is valid for a year
   // and that Claude Code reads from CLAUDE_CODE_OAUTH_TOKEN, outranking the
-  // subscription session in .credentials.json. Minting it needs a browser and a
-  // one-time consent, so the operator runs the command wherever they have one
-  // and pastes the result here — the daemon cannot do it for them. That turns
-  // "reconnect whenever the session lapses" into one rotation a year.
+  // subscription session in .credentials.json. That turns "reconnect whenever
+  // the session lapses" into one rotation a year.
+  //
+  // Minting needs a browser and a one-time consent, which no amount of code
+  // removes — but the card offers both ways through it. Minting on the daemon
+  // (claudesetuptokenmint.go) drives the CLI under a pty and keeps the token out
+  // of the operator's hands entirely, and is the only way to get a sourced
+  // rather than estimated expiry; pasting a token minted elsewhere
+  // (claudesetuptoken.go) always works, including where the daemon cannot run
+  // the CLI. The mint button is listed first for that reason.
   //
   // The card renders only when the daemon opted in
   // (status.setupTokenEnabled); the endpoints 404 otherwise. It is deliberately
@@ -21,11 +27,23 @@
     expiryIsEstimated,
   } from "./claudeAuth.svelte";
 
-  type Phase = "idle" | "saving" | "done";
+  // "minting"/"code"/"submitting" are the daemon-driven mint flow (start →
+  // authorize URL → pasted code); "saving" is the paste field. They share
+  // `phase` because only one of them can be in flight: the daemon runs a single
+  // pty session and writes a single fleet credential.
+  type Phase =
+    | "idle"
+    | "minting"
+    | "code"
+    | "submitting"
+    | "saving"
+    | "done";
 
   let phase = $state<Phase>("idle");
   let token = $state("");
   let expiresAt = $state("");
+  let url = $state("");
+  let code = $state("");
   let error = $state("");
 
   const status = $derived(claudeAuthState.status);
@@ -58,6 +76,38 @@
     }
   }
 
+  // mint() asks the daemon to run `claude setup-token` itself. Preferred over
+  // pasting when it works: the CLI prints the token's real validity, so the
+  // stored expiry is sourced instead of an estimate — and an estimate that runs
+  // long is the one case where a dead fleet gets no heads-up at all.
+  async function mint() {
+    error = "";
+    phase = "minting";
+    try {
+      url = (await api.startClaudeSetupTokenMint()).url;
+      phase = "code";
+    } catch (e) {
+      error = e instanceof ApiError ? e.message : String(e);
+      phase = "idle";
+    }
+  }
+
+  async function submitCode() {
+    if (!code.trim()) return;
+    error = "";
+    phase = "submitting";
+    try {
+      await api.submitClaudeSetupTokenMintCode(code.trim());
+      code = "";
+      url = "";
+      await refreshClaudeAuth();
+      phase = "done";
+    } catch (e) {
+      error = e instanceof ApiError ? e.message : String(e);
+      phase = "code";
+    }
+  }
+
   async function remove() {
     error = "";
     try {
@@ -73,6 +123,8 @@
     phase = "idle";
     token = "";
     expiresAt = "";
+    url = "";
+    code = "";
     error = "";
     refreshClaudeAuth();
   }
@@ -84,13 +136,11 @@
 
     <p class="intro">
       Instead of the subscription session above, the fleet can authenticate with
-      a one-year token from <code>claude setup-token</code>. Run that command on
-      a machine with a browser and a Claude subscription, then paste the
-      <code>sk-ant-oat01…</code> token it prints. It takes precedence over the
-      session above, so the whole fleet switches to it immediately and needs one
-      rotation a year instead of a reconnect whenever the session lapses.
-      <strong>Not the recommended path yet</strong> — the reconnect flow above
-      stays the default.
+      a one-year token from <code>claude setup-token</code>. It takes precedence
+      over the session above, so the whole fleet switches to it immediately and
+      needs one rotation a year instead of a reconnect whenever the session
+      lapses. <strong>Not the recommended path yet</strong> — the reconnect flow
+      above stays the default.
     </p>
 
     <section class="statuscard" class:good={active}>
@@ -115,8 +165,8 @@
       <p class="intro small">
         Nobody recorded this token's real expiry, so the date shown is a guess
         from the one-year lifetime — the token may lapse earlier with no
-        warning. Replace it below with the expiry Anthropic showed you to fix
-        the date.
+        warning. Mint a replacement below and the date comes from the CLI
+        instead, or paste one with the expiry Anthropic showed you.
       </p>
     {/if}
 
@@ -131,7 +181,65 @@
       </div>
       <button class="link" onclick={reset}>Replace it</button>
       <button class="link danger" onclick={remove}>Remove</button>
+    {:else if phase === "code" || phase === "submitting"}
+      <ol class="steps">
+        <li>
+          Open the sign-in link and authorize (a Claude subscription is
+          required):
+          <div class="urlbox">
+            <a href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+          </div>
+        </li>
+        <li>
+          Copy the authorization code Anthropic shows you and paste it here. The
+          daemon stores the minted token directly — it is never shown, here or
+          anywhere else.
+          <div class="codebox">
+            <input
+              type="text"
+              bind:value={code}
+              placeholder="Paste authorization code"
+              autocomplete="off"
+              spellcheck="false"
+              onkeydown={(e) => e.key === "Enter" && submitCode()}
+            />
+            <button
+              class="primary"
+              onclick={submitCode}
+              disabled={phase === "submitting" || !code.trim()}
+            >
+              {phase === "submitting" ? "Verifying…" : "Submit code"}
+            </button>
+          </div>
+        </li>
+      </ol>
+      <button class="link" onclick={reset}>Cancel</button>
     {:else}
+      <h3>Mint one on the daemon</h3>
+      <p class="intro small">
+        The daemon runs <code>claude setup-token</code> for you and hands you the
+        Anthropic sign-in link. Preferred when it works: the CLI reports the
+        token's real validity, so the expiry recorded here is sourced rather than
+        estimated.
+      </p>
+      <button
+        class="primary"
+        onclick={mint}
+        disabled={phase === "minting"}
+      >
+        {phase === "minting"
+          ? "Starting…"
+          : active
+            ? "Mint a replacement"
+            : "Mint a token"}
+      </button>
+
+      <h3>Or paste one you minted elsewhere</h3>
+      <p class="intro small">
+        Run <code>claude setup-token</code> on a machine with a browser and a
+        Claude subscription, then paste the <code>sk-ant-oat01…</code> token it
+        prints. This always works, even where the daemon cannot drive the CLI.
+      </p>
       <div class="codebox">
         <input
           type="password"
@@ -186,6 +294,29 @@
   }
   .intro.small {
     font-size: 0.85rem;
+  }
+  h3 {
+    font-size: 0.95rem;
+    margin: 1.5rem 0 0.25rem;
+  }
+  /* Mirrors Reconnect.svelte's two-step layout; styles are scoped per
+     component, so the shared look has to be restated rather than inherited. */
+  .steps {
+    line-height: 1.6;
+    padding-left: 1.25rem;
+    color: var(--muted);
+  }
+  .urlbox {
+    margin: 0.4rem 0 0.8rem;
+    padding: 0.5rem;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    word-break: break-all;
+    font-size: 0.85rem;
+  }
+  .urlbox a {
+    color: var(--accent);
   }
   .intro code,
   code {

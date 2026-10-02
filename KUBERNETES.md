@@ -1116,10 +1116,19 @@ documented path.
 
 How it works, once enabled:
 
-- **Minting is manual and cannot be automated.** `claude setup-token` needs a
-  browser and a one-time consent. Run it anywhere you have both, then paste the
-  `sk-ant-oat01…` token it prints into the "Long-lived token" card on the Web
-  UI's Reconnect page. The CLI saves it nowhere, so the paste is the handoff.
+- **Minting always needs a human, and there are two ways to do it.** `claude
+  setup-token` requires a browser and a one-time consent, so nothing here is
+  unattended. Both ways live in the "Long-lived token" card on the Web UI's
+  Reconnect page:
+  - **Mint on the daemon** (preferred). The daemon runs `claude setup-token`
+    itself under a pty, hands you the Anthropic sign-in link, and takes the
+    authorization code back. The token goes from the terminal straight into the
+    `0600` store — it is never shown to you, never in a clipboard, never in a
+    scrollback. This is also the only way to get a *sourced* expiry (below).
+  - **Paste one you minted elsewhere.** Run the command wherever you have a
+    browser and paste the `sk-ant-oat01…` token it prints. Slightly worse on
+    both counts above, but it cannot fail for environmental reasons, so it is
+    the path that always works.
 - **Storage and delivery reuse the existing credential path.** The token is
   written to `$HOME/.claude/.agentloop-setup-token.json` (mode `0600`) on the
   leader's PVC. That is inside the directory the RunStore credential blob
@@ -1139,14 +1148,20 @@ How it works, once enabled:
   pass it.
 - **Rotation is the yearly chore.** The UI flags the token 30 days before its
   recorded expiry (not the session's 7 — rotating needs a browser, so the
-  heads-up has to be long enough to schedule). Mint a new token, paste it in to
-  replace the old one, and let the old one lapse. The swap is atomic, so the
-  worst case is in-flight runs failing auth once and resuming on the new token.
-- **An "estimated" expiry is a guess, and is labelled one.** The CLI does not
-  print a machine-readable expiry, so unless you type in the date Anthropic
-  showed you, the stored expiry is just mint-time plus a year. A token that
-  lapses earlier gives no advance warning — the fleet auth hold is the ground
-  truth in that case. Prefer entering the real date.
+  heads-up has to be long enough to schedule). Mint a replacement, which swaps
+  the stored token, and let the old one lapse. The swap is atomic, so the worst
+  case is in-flight runs failing auth once and resuming on the new token.
+- **Where the recorded expiry came from is reported, because it is not always
+  known.** The status carries an `expiresAtSource` of `cli`, `operator` or
+  `estimated`:
+  - `cli` — the mint flow read it off the CLI's own "valid for …" line, which
+    the CLI computes from the credential it just minted. Rounded to whole days,
+    so within ~12h of the truth. This is what minting on the daemon buys you.
+  - `operator` — you typed in the date Anthropic showed you.
+  - `estimated` — nobody knows: mint-time plus a year, and labelled as a guess
+    everywhere it is shown. A token that in fact lapses earlier gives **no**
+    advance warning at all, so the fleet auth hold is the only ground truth in
+    that case. This is what a paste with the expiry field left blank gets you.
 
 **Which mode is in use is recorded on every run.** The `run outcome` log line
 and its span carry `claudeCredentialMode`, one of `oauth`, `setup-token` or
