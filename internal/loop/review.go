@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -350,11 +352,78 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 		return false, nil
 	}
 	if owner := r.promptByOutputLabel(target); owner != nil && owner != p {
+		// Record the approval BEFORE clearing the review state: auto-merge now
+		// requires it, so an approval that is not written down is an issue whose
+		// PR a human has to merge (issue #1411). clearReviewState deliberately
+		// leaves this key alone — it is the durable fact "this PR was reviewed",
+		// not per-round bookkeeping.
+		if err := st.Set(reviewApprovedKey, fmt.Sprintf("%s@%s", p.Name, r.now().UTC().Format(time.RFC3339))); err != nil {
+			return false, err
+		}
 		clearReviewState(st)
 		r.stats.reviewApproved++
 		slog.InfoContext(ctx, "review approved", "component", "review", "issue", n, "target", target)
 	}
 	return false, nil
+}
+
+// reviewApprovedKey records that a ReviewsPR prompt approved this issue's pull
+// request, as "<prompt name>@<RFC3339>". Unlike every other review key it
+// SURVIVES clearReviewState: it is the durable fact "a reviewer approved this
+// PR", not per-round bookkeeping, and auto-merge now refuses to merge without it.
+//
+// Before issue #1411 the review gate was purely positional — pollAutoMerge scans
+// the coding prompt's OutputLabel, and with a review wired that label is only
+// reachable through the reviewer's approve route. Positional is enough until
+// something puts an issue at that label another way: a human moving a label by
+// hand, a half-applied route, or a future degraded path. The park this issue
+// added makes "unreviewed" an ordinary, expected state rather than an anomaly,
+// so the invariant is now checked rather than assumed.
+const reviewApprovedKey = "review-approved"
+
+// reviewGateWired reports whether some ReviewsPR prompt in this repo routes into
+// label — i.e. whether label is supposed to be reachable only through a review.
+// False for a repo with no review step, which is what keeps the gate inert for
+// every fleet that has not adopted one.
+func (r *Runner) reviewGateWired(label string) bool {
+	if label == "" {
+		return false
+	}
+	for _, p := range r.Repo.Prompts {
+		if !p.ReviewsPR {
+			continue
+		}
+		for _, target := range p.Routes {
+			if target == label {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reviewGateBlocks reports whether merging this issue's open PR would merge
+// something no reviewer approved, and why.
+//
+// Both documented review bypasses are preserved by construction, not by a
+// special case: the `code` prompt's `no-change` route leaves no PR at all (so
+// pollAutoMergeOne never reaches the gate), and a PR that merged while the CI
+// gate waited is handled by the merged-PR branch that returns before it.
+func (r *Runner) reviewGateBlocks(p *config.Prompt, issue forges.Issue) (bool, string, error) {
+	if !r.reviewGateWired(p.OutputLabel) {
+		return false, "", nil
+	}
+	if hasLabel(issue, ReviewBlockedLabel) {
+		return true, "the review lane is parked (" + ReviewBlockedLabel + "), so this PR has not been reviewed", nil
+	}
+	approved, ok, err := r.store(issue.Number).Get(reviewApprovedKey)
+	if err != nil {
+		return false, "", err
+	}
+	if !ok || strings.TrimSpace(approved) == "" {
+		return true, "no review approval is recorded for this issue", nil
+	}
+	return false, "", nil
 }
 
 // markReviewVerdictBooked records that this run's verdict has been counted, so

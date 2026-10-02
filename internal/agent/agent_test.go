@@ -139,9 +139,53 @@ func TestEnsureSessionArgs(t *testing.T) {
 		Session: "agentloop-r-issue-7",
 	}
 	got := strings.Join(s.ensureSessionArgs(), " ")
-	want := "--approve-all claude sessions ensure --name agentloop-r-issue-7"
+	want := "--verbose --format json --approve-all claude sessions ensure --name agentloop-r-issue-7"
 	if got != want {
 		t.Fatalf("ensureSessionArgs = %q, want %q", got, want)
+	}
+}
+
+// Both diagnostic flags are prepended exactly once, and an operator who already
+// set either keeps their own value. Without this, the second --format would win
+// (or lose, depending on acpx's parser) and a config asking for text output
+// would silently get JSON — or vice versa, which is what made issue #1411's
+// failure unreadable in the first place.
+func TestEnsureSessionArgsRespectsOperatorFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		globalArgs []string
+		want       string
+	}{
+		{
+			name:       "format already set",
+			globalArgs: []string{"--format", "text", "--approve-all"},
+			want:       "--verbose --format text --approve-all gemini sessions ensure --name s",
+		},
+		{
+			name:       "verbose already set",
+			globalArgs: []string{"--verbose", "--approve-all"},
+			want:       "--format json --verbose --approve-all gemini sessions ensure --name s",
+		},
+		{
+			name:       "both already set, inline form",
+			globalArgs: []string{"--verbose", "--format=quiet"},
+			want:       "--verbose --format=quiet gemini sessions ensure --name s",
+		},
+		{
+			name:       "neither set",
+			globalArgs: nil,
+			want:       "--verbose --format json gemini sessions ensure --name s",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := StartSpec{
+				Config:  &Config{Agent: "gemini", GlobalArgs: tc.globalArgs},
+				Session: "s",
+			}
+			if got := strings.Join(s.ensureSessionArgs(), " "); got != tc.want {
+				t.Errorf("ensureSessionArgs = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

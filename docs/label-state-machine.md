@@ -198,12 +198,21 @@ A run that emits **no** route has not decided anything, so it escalates to
 acts on and no UI offers an action for. (`loop/review-done` remains the
 prompt's declared terminus; nothing routes there today.)
 
-**Auto-merge is gated positionally, not by new code.** `pollAutoMerge` only
+**Auto-merge checks the approval, it does not infer it.** `pollAutoMerge` only
 scans the coding prompt's `outputLabel`, and with the gate wired that label is
-reachable only through the reviewer's `approve` route. Two paths deliberately
-bypass the review: the `code` prompt's `no-change` route (there is no PR to
-review) and a PR that merged while the CI gate was still waiting (there is
-nothing left to block).
+reachable only through the reviewer's `approve` route — but positional is not
+enough once "unreviewed" is an ordinary state (a parked review lane, a label
+moved by hand). An approving review therefore records the approval against the
+issue, and auto-merge declines an open PR that has none, or one marked
+`review-blocked`: it logs, says so in the issue's summary, and leaves the PR for
+a human. Two paths deliberately bypass the review: the `code` prompt's
+`no-change` route (there is no PR to review) and a PR that merged while the CI
+gate was still waiting (there is nothing left to block). Repos with no review
+step are unaffected — the gate is wired off the review prompt's own route.
+
+One migration note: an issue already sitting at the coding prompt's
+`outputLabel` when this ships carries no recorded approval, so auto-merge
+declines it once and a human merges it or sends it back through review.
 
 `changes-requested` is bounded by the review prompt's `maxReviewCycles`
 (default **2**): after that many rounds the issue goes to a human instead of
@@ -224,8 +233,17 @@ one reviews. A prompt's `tool:` names an entry in the repo's acpx-config
 agent: claude
 globalArgs: [--approve-all, --model, "opus[1m]"]
 tools:
-  - {name: gemini, label: ai/gemini, agent: gemini, globalArgs: [--approve-all]}
+  - name: gemini
+    label: ai/gemini
+    agent: gemini
+    globalArgs: [--approve-all]
+    model: gemini-3.1-pro-preview-customtools
 ```
+
+The tool names **its own** `model:`. Anthropic ids are not portable, so the
+base's `opus[1m]` must not reach a gemini run; agentloop drops an inherited
+model for a tool that switches `agent:` (and logs that it did), but the id the
+reviewer should actually run on is a decision worth writing down.
 
 ```yaml
 # the review prompt's front-matter
@@ -238,11 +256,54 @@ review on Gemini" — one issue carries the same labels through plan, code and
 review. When both apply, the prompt's `tool:` wins for that prompt's runs.
 Naming a tool the acpx-config does not declare is a config-load error, never a
 silent fallback to the base agent: a review that quietly ran on the model that
-wrote the code is worth less than no review.
+wrote the code is worth less than no review. If the acpx-config changes under a
+running loop and the name stops resolving, the review lane parks rather than
+falling back — see below.
+
+A review prompt with **no** `tool:` runs the base config, i.e. the agent that
+wrote the code. That cannot be a config-load error (the built-in prompt ships
+without a `tool:`, because tool names are yours), so config load logs a warning
+instead, naming the review prompt, the prompt feeding it and the agent they
+share. If you adopt the built-in review prompt, add a `tool:`.
 
 Note that a tool override replaces `globalArgs` wholesale, which is usually
 what you want — a base config that pins an Anthropic model must not leak that
 flag into a Gemini run.
+
+### When the reviewer cannot start
+
+A reviewing agent that cannot start **at all** — acpx's `sessions ensure` fails,
+the workspace-setup script fails, or a non-claude reviewer reports an auth
+failure — is a fleet-level fault, not this issue's failure: every other issue
+reaching review will fail the same way. Before issue #1411 each of them burned
+its own `NeedSupervisor` escalation, which was also indistinguishable from a
+genuinely bad PR.
+
+What happens now:
+
+1. The failing run is retried on the prompt's `maxInfraRetries` budget with the
+   usual infra backoff, so a flake still gets its review.
+2. When that budget is spent the **review lane parks**: one loud log line, one
+   notification, and one comment on the issue that hit it — all keyed on the
+   failure's cause, so a fault that keeps failing does not keep alerting. The
+   issue waits at the review `inputLabel` carrying `review-blocked`, with its
+   review-cycle count untouched (no review happened, so none was spent).
+3. Further issues reaching review are **not dispatched**. They get the
+   `review-blocked` marker and nothing else — visibly queued behind one named
+   fault. Coding continues; only the review lane stops.
+4. Nothing escalates. `review-blocked` is a marker, not a state: the first
+   review run that reaches its agent again clears the park and strips the label
+   from every issue carrying it. A 30-minute backstop re-probes so a transient
+   fault recovers on its own.
+
+The park is per-loop (like the auth hold), so a fleet where two repos share a
+broken reviewer raises two notifications rather than one per issue. The
+`reviewer_hold_active` gauge is what to alert on — see
+[docs/alerting](alerting/README.md).
+
+A mid-review failure is deliberately *not* in this class: a run that produced
+output and then died, timed out, OOMed or finished with no verdict is about
+that review, and keeps its per-issue handling.
 
 The `tools:` list lives in the repo's acpx-config, edited in the **acpx-config**
 card on the repo's detail page (`GET`/`PATCH /api/v1/repos/{name}/acpx-config`,

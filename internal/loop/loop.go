@@ -547,6 +547,16 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		end := r.now()
 		r.Metrics.RecordTick(r.Repo.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
+	// Whether the review lane is parked is an end-of-tick LEVEL, not a delta: a
+	// parked lane advances no issue and — by design since issue #1411 —
+	// escalates none either, so without this gauge the condition moves no
+	// counter an operator could alert on. Registered after the metrics defer so
+	// LIFO runs it first and the snapshot sees the final value.
+	defer func() {
+		if _, active, err := r.activeReviewerHold(); err == nil && active {
+			r.stats.reviewerHoldActive = 1
+		}
+	}()
 	// Worker-completion wake (issue #1295): append a finished chat run's reply
 	// and nothing else. Placed before the forge preflight because the repo-chat
 	// lane has no forge issue and finalize touches only local files (read the
@@ -2389,8 +2399,41 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 		}
 	}
+	// A review run that reached its agent proves the reviewer works, so it
+	// un-parks the lane and strips the marker from every issue queued behind it
+	// (issue #1411). Checked before the outcome switch so a review that started
+	// and then legitimately asked for changes — or failed for a reason of its own
+	// — still releases. A release failure is logged, not returned: it must not
+	// flip a finished run's outcome, and the backstop re-probes anyway.
+	if p.ReviewsPR && r.reviewerRecovered(ctx, p, issue, res, runDir) {
+		if relErr := r.releaseReviewerHold(ctx); relErr != nil {
+			slog.ErrorContext(ctx, "releasing the reviewer hold failed", "component", "review",
+				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
+		}
+	}
 	if !res.Success {
-		if errMsg, ok := authFailure(res, runDir); ok {
+		// A reviewing agent that could not start at all is a fleet-level fault,
+		// not this issue's failure: every other issue reaching review will fail
+		// the same way. Park the review lane and raise one escalation naming the
+		// cause instead of stamping NeedSupervisor on each issue in turn
+		// (issue #1411). Checked before the auth branch on purpose — a non-claude
+		// reviewer's 401 must not arm the fleet-wide *Claude* auth hold, which
+		// reasons entirely about $HOME/.claude/.credentials.json and would park
+		// all dispatch on a credential that is fine.
+		if p.ReviewsPR && r.reviewerStartFailure(ctx, p, issue, res, runDir) {
+			runBranch, runErrorKind = "reviewer-start", computeErrorKind(res, false)
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			cause := failNote(res) + stderrTail(runDir)
+			retried, err := r.retryReviewerStart(ctx, p, issue, cause)
+			if err != nil {
+				return err
+			}
+			if retried {
+				return nil
+			}
+			return r.armReviewerHold(ctx, p, issue, cause)
+		}
+		if errMsg, ok := authFailure(res, runDir); ok && r.runsOnClaude(ctx, p, issue) {
 			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			// If .credentials.json was replaced AFTER this run was dispatched with
@@ -2489,7 +2532,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// failed with a transient gRPC error). This is an infrastructure
 		// failure, not an agent crash, so route it to the infra handler
 		// instead of the restart budget (issue #1366).
-		if res.ErrorKind == "worker_preflight_failed" {
+		if res.ErrorKind == workerPreflightErrorKind {
 			if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 				slog.ErrorContext(ctx, "classify preflight failure failed",
 					"component", "loop", "issue", issue.Number, "err", classifyErr)
@@ -3917,6 +3960,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sessionKey)
 	_ = r.store(n).Delete(restartsKey)
 	_ = r.store(n).Delete(infraRetriesKey)
+	_ = r.store(n).Delete(reviewStartRetriesKey)
 	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(capacityWaitNotedKey)
 	_ = r.store(n).Delete(timeoutsKey)
@@ -5678,6 +5722,14 @@ func authFailure(res agent.Result, runDir string) (string, bool) {
 // start launches agents for the prompt's InputLabel issues, respecting the
 // per-prompt concurrency limit (counted from the InProcessLabel).
 func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
+	// A parked review lane leaves its issues queued at the input label before any
+	// forge call that could dispatch one, so issues 2..N never retry and never
+	// escalate — they are visibly waiting behind one named fault (issue #1411).
+	if parked, err := r.reviewLaneParked(ctx, p); err != nil {
+		return err
+	} else if parked {
+		return nil
+	}
 	inProcess, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
 		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {

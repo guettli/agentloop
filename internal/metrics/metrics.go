@@ -111,6 +111,17 @@ type Snapshot struct {
 	StackRetargeted           int
 	ForgeRateLimited          int
 
+	// ReviewerHeld counts review runs whose agent could not start at all and
+	// that parked the review lane instead of escalating the issue;
+	// ReviewerHeldSkipped counts issues start() left queued at the review input
+	// label while the lane was parked (issue #1411).
+	ReviewerHeld        int
+	ReviewerHeldSkipped int
+
+	// AutoMergeUnreviewed counts open, CI-green, opted-in PRs auto-merge
+	// declined because no review approval is recorded for the issue (#1411).
+	AutoMergeUnreviewed int
+
 	// Inputs maps each prompt's InputLabel to the number of issues that were
 	// observed carrying it during the tick.
 	Inputs map[string]int
@@ -121,6 +132,14 @@ type Snapshot struct {
 	// falls back to zero once a human clears them, so an Alertmanager rule can
 	// alert on `agentloop_issues_need_supervisor > 0`. See docs/alerting.
 	IssuesNeedSupervisor int
+
+	// ReviewerHold is 1 while the loop's review lane is parked because the
+	// reviewing agent cannot start at all, 0 otherwise. Also a gauge, for the
+	// same reason: a parked review lane advances no issue and — by design since
+	// issue #1411 — escalates none either, so without this the condition moves
+	// no counter an operator could alert on. Pair it with the tick's
+	// reviewer_held counter, which says how many issues the park touched.
+	ReviewerHold int
 }
 
 // tickCounts maps each per-tick counter's instrument suffix to its value in s.
@@ -172,6 +191,9 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"code_prs_reaped":              int64(s.CodePRsReaped),
 		"stack_retargeted":             int64(s.StackRetargeted),
 		"forge_rate_limited":           int64(s.ForgeRateLimited),
+		"reviewer_held":                int64(s.ReviewerHeld),
+		"reviewer_held_skipped":        int64(s.ReviewerHeldSkipped),
+		"automerge_unreviewed":         int64(s.AutoMergeUnreviewed),
 	}
 }
 
@@ -201,6 +223,11 @@ type Registry struct {
 	// SupervisorLabel, recorded every tick (including zero) so an Alertmanager
 	// rule can page on `> 0` and recover automatically when it clears.
 	issuesNeedSupervisor metric.Int64Gauge
+
+	// reviewerHold is 1 while the loop's review lane is parked because the
+	// reviewing agent cannot start (issue #1411), recorded every tick (including
+	// zero) so the alert recovers on its own once the reviewer works again.
+	reviewerHold metric.Int64Gauge
 
 	// dispatchFailures / lastSuccessfulDispatch make a worker dispatch that
 	// fails BEFORE a Pod exists observable. Such a failure (missing RBAC, a
@@ -322,6 +349,7 @@ func NewRegistry() *Registry {
 		tickFinish:   int64Gauge(m, "agentloop.tick.last_finish_timestamp", "Unix time of the most recent tick completion. Alert on time() - this.", "s"),
 
 		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
+		reviewerHold:         int64Gauge(m, "agentloop.reviewer_hold", "1 while the loop's review lane is parked because the reviewing agent cannot start at all. A parked lane escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
 
 		dispatchFailures:       int64Counter(m, "agentloop.dispatch_failures", "Worker dispatches that failed before a Pod was created, by loop and reason (rbac_forbidden|legacy_secret|template|other). A pre-Pod failure moves no other counter, so a non-zero rate here is the only signal a loop cannot start workers at all."),
 		lastSuccessfulDispatch: int64Gauge(m, "agentloop.last_successful_dispatch_timestamp", "Unix time a worker was last successfully dispatched (Job created) for a loop. Advances only on a real dispatch (unlike tick.last_finish); alert on time() - this while the loop has open input.", "s"),
@@ -725,4 +753,5 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 	// Recorded unconditionally, including zero, so the gauge falls back to 0 the
 	// tick after the last escalation clears rather than sticking at its peak.
 	r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
+	r.reviewerHold.Record(ctx, int64(snap.ReviewerHold), loop)
 }

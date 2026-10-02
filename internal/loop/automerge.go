@@ -282,6 +282,30 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return r.setWaitingForReview(ctx, p, detail)
 	}
 
+	// Review gate (issue #1411). With a review step wired this label is reachable
+	// only through the reviewer's approve route, so the gate used to be purely
+	// positional. Check it instead of assuming it: merging a PR no reviewer ever
+	// looked at is the single outcome the review step exists to prevent, and the
+	// cost of being wrong in the other direction is only that a human merges it.
+	// Placed after the CI and conflict handling above so a PR still gets healed
+	// while it waits — only the merge itself is withheld.
+	if blocked, why, err := r.reviewGateBlocks(p, issue); err != nil {
+		return err
+	} else if blocked {
+		slog.WarnContext(ctx, "auto-merge declined: the pull request has no recorded review approval",
+			"component", "automerge", "loop", r.Repo.Name, "issue", issue.Number,
+			"pr", detail.Number, "reason", why)
+		r.stats.autoMergeUnreviewed++
+		// The ledger, not a comment: this repeats every tick for as long as the
+		// PR waits, and #1177 is exactly the "a stuck poll spammed the issue"
+		// lesson. Coalesced on a fixed signature so it stays one line.
+		if err := r.postRunStatus(issue.Number, "automerge-unreviewed", fmt.Sprintf(
+			"auto-merge is holding PR #%d for a human: %s.", detail.Number, why)); err != nil {
+			return err
+		}
+		return r.setWaitingForReview(ctx, p, detail)
+	}
+
 	// A PR that is mergeable but BEHIND its base cannot be merged under a
 	// strict required-status-checks ruleset: GitHub demands the required check
 	// pass on the *merged* state and reports it "expected" until the branch is

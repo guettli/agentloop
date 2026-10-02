@@ -74,3 +74,25 @@ groups:
             {{ $value }} issue(s) on loop {{ $labels.loop }} carry the
             NeedSupervisor label. agentloop will not act on them until a human
             reviews and clears the label.
+
+      # Reviewer down: the review lane is parked because the reviewing agent
+      # cannot start at all, so no pull request is being reviewed. By design the
+      # park escalates nothing (that is the point — one fleet-level fault, not
+      # one NeedSupervisor per issue), which makes this gauge the ONLY signal.
+      # It releases itself once a review run starts, so the alert clears without
+      # anyone touching a label; `for` is longer than the lane's own bounded
+      # retries so a flake does not page.
+      - alert: AgentloopReviewerDown
+        expr: agentloop_reviewer_hold > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the review lane on loop {{ $labels.loop }} is parked — the reviewing agent cannot start"
+          description: >-
+            No pull request on loop {{ $labels.loop }} is being reviewed: the
+            review prompt's agent fails before it does any work. Issues wait at
+            the review input label with the review-blocked marker and nothing is
+            escalated. Fix the reviewing agent (its credentials, its model id, or
+            the prompt's tool:) — the lane releases itself once a review run
+            starts. Coding is unaffected.
