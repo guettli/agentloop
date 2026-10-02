@@ -1871,6 +1871,19 @@ export interface components {
              */
             openQuestions: boolean;
             /**
+             * @description What is wrong with the plan managed block of a prompt that has
+             *     already published one (its `OutputLabel` or `QuestionsLabel` is on
+             *     the issue) — e.g. `no plan block was stored` or `the final message
+             *     leaked raw tool-call markup (</tool_call>)`. Empty when the block is
+             *     fine, when the issue is not past the plan stage, or when no forge
+             *     mirror is wired. Computed with the same rules `finishOne` now
+             *     enforces before publishing (`loop.PlanTextDefect`), so the SPA's
+             *     "Plan malformed" chip and the guard cannot drift. Display only: it
+             *     writes no labels and triggers no re-run — it exists to point at a
+             *     block stored broken before the guard existed (issue #1413).
+             */
+            planDefect: string;
+            /**
              * @description True when the issue has a recorded earlier plan revision, so the
              *     plan-diff page has a before/after to show. False when no previous
              *     plan body has been stored (first-ever plan, or the plan never

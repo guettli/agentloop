@@ -87,7 +87,13 @@ const (
 	// fault was infrastructure, not their message, and a resend usually clears it.
 	repoChatInfraNote     = "The agent run could not start due to a temporary infrastructure problem (the worker never began). Please send your message again to retry."
 	repoChatRateLimitNote = "The agent hit a rate or quota limit. Please wait a little, then send your message again to retry."
-	repoChatTransientNote = "The agent run hit a transient error (a timeout or a temporary upstream hiccup). Please send your message again to retry."
+	// repoChatMalformedNoteFmt is used when the run succeeded but its reply was
+	// the model's raw tool-call framing rather than prose (issue #1413). The
+	// reply is rejected instead of appended, so the human must learn it was
+	// rejected — a vanished reply is the failure mode #1413 is about. A resend
+	// does help: the leak is a per-run model slip, not a standing block.
+	repoChatMalformedNoteFmt = "The agent's reply was rejected: it leaked raw tool-call markup (`%s`) instead of an answer. Please send your message again to retry."
+	repoChatTransientNote    = "The agent run hit a transient error (a timeout or a temporary upstream hiccup). Please send your message again to retry."
 	// repoChatErrorNotePrefix leads a note that quotes the first line of a
 	// clean agent error (a tool error, a refused prompt): the cause is not one
 	// of the retry-able classes above, so the human sees what went wrong rather
@@ -377,9 +383,18 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 // caller (appendRepoChatReplyIfReady) owns the replied marker — so the two
 // call sites (early pass, teardown pass) share one body.
 func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string, res agent.Result, rerr error, info lock.Info, jobLive bool) error {
-	text := ""
+	text, leaked := "", ""
 	if rerr == nil && res.Success {
 		text = strings.TrimSpace(res.Text)
+		// A reply that is raw tool-call framing is not an answer (issue #1413).
+		// Blank it so the system-note branch below fires: appending it verbatim
+		// would look like a reply and leave the human reading markup.
+		if leaked = leakedToolMarkup(text); leaked != "" {
+			slog.ErrorContext(ctx, "repo chat: reply rejected",
+				"component", "loop", "loop", r.Repo.Name, "chat", chatID,
+				"reason", leakedMarkupReason(leaked))
+			text = ""
+		}
 	}
 	role, body := chatRoleAgent, text
 	if text == "" {
@@ -387,7 +402,7 @@ func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string,
 		// system note so the message is not silently dropped; the note names the
 		// cause when we recognise it so the human knows whether a resend can help
 		// (#1290, #1280).
-		role, body = chatRoleSystem, r.repoChatFailureBody(ctx, chatID, runDir, res, rerr, info, jobLive)
+		role, body = chatRoleSystem, r.repoChatFailureBody(ctx, chatID, runDir, res, rerr, info, jobLive, leaked)
 	}
 	if _, aerr := r.repoChatStore(chatID).Append(role, "", body, r.now()); aerr != nil {
 		return fmt.Errorf("append repo-chat reply: %w", aerr)
@@ -412,7 +427,19 @@ func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string,
 // (jobLive false) and only when the run reached a real worker (info.Match set),
 // so on the early terminal-output pass — a clean agent error while the Job is
 // still uploading its snapshot — the log carries the agent-side result alone.
-func (r *Runner) repoChatFailureBody(ctx context.Context, chatID, runDir string, res agent.Result, rerr error, info lock.Info, jobLive bool) string {
+//
+// leaked is the control token the caller's rejection detector matched, or "" when
+// the reply was not rejected for leaked markup.
+func (r *Runner) repoChatFailureBody(ctx context.Context, chatID, runDir string, res agent.Result, rerr error, info lock.Info, jobLive bool, leaked string) string {
+	// A rejected reply is not a failed run: the agent succeeded, it just emitted
+	// its tool-call framing as prose (issue #1413). Name that, so the human
+	// waiting for an answer sees "rejected as malformed" rather than the neutral
+	// "produced no reply" note — which reads as if the agent had nothing to say.
+	// Checked before the success short-circuit below, which such a run would
+	// otherwise take.
+	if leaked != "" {
+		return fmt.Sprintf(repoChatMalformedNoteFmt, leaked)
+	}
 	// A run that succeeded but produced an empty reply is a benign "no answer",
 	// not a failure: keep the neutral note and do not raise an error-level log.
 	if rerr == nil && res.Success {

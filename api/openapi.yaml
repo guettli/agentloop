@@ -3190,6 +3190,7 @@ components:
         - codePRState
         - codePRCIStatus
         - openQuestions
+        - planDefect
         - hasPlanDiff
         - hasSession
         - labels
@@ -3304,6 +3305,19 @@ components:
             the SPA does not show an "Answer questions" card for a code-done
             issue whose body still lists the historical plan questions
             (issue #1001).
+        planDefect:
+          type: string
+          description: |
+            What is wrong with the plan managed block of a prompt that has
+            already published one (its `OutputLabel` or `QuestionsLabel` is on
+            the issue) — e.g. `no plan block was stored` or `the final message
+            leaked raw tool-call markup (</tool_call>)`. Empty when the block is
+            fine, when the issue is not past the plan stage, or when no forge
+            mirror is wired. Computed with the same rules `finishOne` now
+            enforces before publishing (`loop.PlanTextDefect`), so the SPA's
+            "Plan malformed" chip and the guard cannot drift. Display only: it
+            writes no labels and triggers no re-run — it exists to point at a
+            block stored broken before the guard existed (issue #1413).
         hasPlanDiff:
           type: boolean
           description: |

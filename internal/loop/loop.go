@@ -2574,6 +2574,27 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, "agentloop: report run produced no report; every report must state what it found. Not filed.")
 	}
 
+	// The guards above say an empty final message must not be acted on; neither
+	// must leaked tool-call framing. When the model emits its own tool-call
+	// markup as prose it becomes res.Text, the run looks successful, and the
+	// loop used to publish that markup into the issue's plan block and advance
+	// to loop/plan-done — a failed plan recorded as a successful one, with
+	// nothing surfacing anywhere (issue #1413). Escalate immediately rather than
+	// relaunching: removing NeedSupervisor re-runs the prompt, so the retry
+	// still exists, it is just a deliberate human act instead of a second
+	// automatic roll of the dice.
+	if why := storedOutputDefect(p, res.Text); why != "" {
+		r.stats.finishedFail++
+		// Only the trace/log branch label is corrected here; runErrorKind stays
+		// empty so this rejection is counted the same way the three sibling
+		// empty-text guards above are, and does not move the run-failure-by-kind
+		// metric on its own.
+		runBranch = "output-rejected"
+		slog.ErrorContext(ctx, "agent output rejected", "component", "loop",
+			"prompt", p.Name, "issue", issue.Number, "reason", why)
+		return r.fail(ctx, issue, outputRejectedNote(p, why, res.Text))
+	}
+
 	// Chat-park route: the agent emitted the configured question-route
 	// token to ask the human something (issue #851). Fold the question
 	// into the private chat thread, post a one-line ping so a mobile

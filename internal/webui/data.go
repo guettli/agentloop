@@ -231,6 +231,17 @@ type IssueView struct {
 	// still lists the historical plan questions (issue #1001).
 	OpenQuestions bool
 
+	// PlanDefect names what is wrong with the plan managed block of a prompt
+	// whose plan has already been published (its OutputLabel or QuestionsLabel
+	// is on the issue), or is empty when the block is fine — which is also what
+	// an issue outside the plan stage, or one with no mirrored body, reports.
+	// Display only: the SPA renders a "Plan malformed" chip carrying this text
+	// so a block stored broken by a run that predates the finishOne guard is
+	// visible without reading the issue body (issue #1413). It writes no labels
+	// and triggers no re-run — re-running the plan prompt stays a deliberate
+	// human act.
+	PlanDefect string
+
 	// HasPlanDiff is true when the per-issue meta store carries a non-empty
 	// previous plan body (planPrevBodyKey). The plan flow only records that key
 	// when a plan is revised and the text actually changed, so a non-empty
@@ -2767,7 +2778,62 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 		}
 	}
 	v.OpenQuestions = openPlanQuestions(repo, v.Labels, v.Body)
+	v.PlanDefect = planBlockDefect(repo, v.Labels, v.Body)
 	return v, nil
+}
+
+// planBlockDefect reports what is wrong with the plan block of an
+// UpdateIssueBody prompt that has already published one (its OutputLabel or
+// QuestionsLabel is among the issue's labels), or "" when every such block is
+// fine. The rules come from loop.PlanTextDefect — the same ones finishOne now
+// enforces before publishing — so the warning chip and the guard can never
+// drift apart (issue #1413).
+//
+// This is what points at a block stored broken BEFORE that guard existed. It is
+// display-only: no label is written and no run is triggered, so it cannot become
+// a second source of the #1411 mass-escalation failure mode.
+//
+// Same cheap string work as openPlanQuestions, on data already in hand. An empty
+// body means no forge mirror is wired (e.g. `agentloop serve`), not a missing
+// plan, so it reports nothing rather than crying wolf on every issue.
+func planBlockDefect(repo *config.Repo, labels []string, body string) string {
+	if body == "" {
+		return ""
+	}
+	current := map[string]bool{}
+	for _, l := range labels {
+		current[l] = true
+	}
+	for _, p := range repo.Prompts {
+		if !p.UpdateIssueBody {
+			continue
+		}
+		if !planPublished(p, current) {
+			continue
+		}
+		section := loop.ExtractManagedSection(body, loop.PlanSectionMarker(p.Name))
+		if section == "" {
+			return "no plan block was stored"
+		}
+		if why := loop.PlanTextDefect(section); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+// planPublished reports whether the issue's labels say p has already published
+// its plan: it sits at the prompt's OutputLabel ("ready to code") or its
+// QuestionsLabel ("plan published, answers pending"). The earlier stage labels
+// are excluded on purpose — an issue at `loop/plan` has no plan block yet and
+// that is not a defect.
+func planPublished(p *config.Prompt, current map[string]bool) bool {
+	for _, l := range []string{p.OutputLabel, p.QuestionsLabel} {
+		if l != "" && current[l] {
+			return true
+		}
+	}
+	return false
 }
 
 // openPlanQuestions reports whether the issue should surface an actionable
