@@ -1098,6 +1098,74 @@ it up from the leader's RunStore — no Deployment rollout required. (For non-Cl
 agents, substitute the equivalent login command from that CLI; the same
 "interactive login writes a file under `$HOME`" shape applies.)
 
+### Long-lived setup-token mode (experimental, not the recommended path)
+
+Everything above describes the **subscription OAuth session** — the default and
+recommended mode. There is a second mode: a long-lived token from
+`claude setup-token`, which Claude Code reads from `CLAUDE_CODE_OAUTH_TOKEN`.
+It is valid for about a year, so it turns "reconnect whenever the session
+lapses" into one deliberate rotation a year. It still bills against the Claude
+subscription, not per-token API usage.
+
+It is **experimental and off by default.** The entry points 404 unless the
+daemon sets `AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental`, and no manifest here
+enables it. Whether driving Claude Code under agentloop with a setup-token stays
+within the subscription's intended use is an open question for the operator to
+settle; until it is, `claude auth login` / `.credentials.json` remains the
+documented path.
+
+How it works, once enabled:
+
+- **Minting is manual and cannot be automated.** `claude setup-token` needs a
+  browser and a one-time consent. Run it anywhere you have both, then paste the
+  `sk-ant-oat01…` token it prints into the "Long-lived token" card on the Web
+  UI's Reconnect page. The CLI saves it nowhere, so the paste is the handoff.
+- **Storage and delivery reuse the existing credential path.** The token is
+  written to `$HOME/.claude/.agentloop-setup-token.json` (mode `0600`) on the
+  leader's PVC. That is inside the directory the RunStore credential blob
+  already packs, so PV-free workers receive it with the same `GetCredential`
+  pull as `.credentials.json` — no new RPC, no second Secret. It is injected
+  into the agent child's environment only; it never enters the daemon's own
+  environment.
+- **Precedence is why `.credentials.json` can stay in place.** Claude Code
+  ranks `CLAUDE_CODE_OAUTH_TOKEN` above the `/login` session, including when
+  that file is present but expired, so storing a token switches the fleet over
+  immediately and removing it reverts. An operator-supplied
+  `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` in the worker-env Secret
+  outranks **both**.
+- **Never pass `claude --bare`.** Bare mode does not read
+  `CLAUDE_CODE_OAUTH_TOKEN` at all, so a bare run would ignore the token and
+  fail auth with a perfectly good credential sitting on disk. agentloop does not
+  pass it.
+- **Rotation is the yearly chore.** The UI flags the token 30 days before its
+  recorded expiry (not the session's 7 — rotating needs a browser, so the
+  heads-up has to be long enough to schedule). Mint a new token, paste it in to
+  replace the old one, and let the old one lapse. The swap is atomic, so the
+  worst case is in-flight runs failing auth once and resuming on the new token.
+- **An "estimated" expiry is a guess, and is labelled one.** The CLI does not
+  print a machine-readable expiry, so unless you type in the date Anthropic
+  showed you, the stored expiry is just mint-time plus a year. A token that
+  lapses earlier gives no advance warning — the fleet auth hold is the ground
+  truth in that case. Prefer entering the real date.
+
+**Which mode is in use is recorded on every run.** The `run outcome` log line
+and its span carry `claudeCredentialMode`, one of `oauth`, `setup-token` or
+`operator-env`, on success and failure alike — so a failing run's credential
+provider is answerable from the logs after the fact:
+
+```sh
+clickhouse-client --host "$OTEL_CLICKHOUSE_HOST" --port "$OTEL_CLICKHOUSE_PORT" \
+  --user "$OTEL_CLICKHOUSE_USER" --password "$OTEL_CLICKHOUSE_PASSWORD" \
+  --database "$OTEL_CLICKHOUSE_DATABASE" --query \
+  "SELECT LogAttributes['claudeCredentialMode'] AS mode, count()
+   FROM otel_logs WHERE Body = 'run outcome'
+     AND Timestamp > now() - INTERVAL 1 DAY GROUP BY mode"
+```
+
+The escalation copy follows the mode too: a fleet parked in setup-token mode is
+told to rotate the token, not to run `claude auth login` — which would rewrite a
+file the live token outranks, leaving the operator parked with no hint why.
+
 ### Multi-account caveat: verify the *intended* account
 
 If the operator has more than one Claude login (e.g. a personal account
