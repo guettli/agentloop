@@ -2,7 +2,9 @@ package webui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -707,4 +709,113 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return &buf
+}
+
+// recordingWriter keeps every Write as its own entry, with the time it arrived:
+// what submitCodeToPty must NOT do is put the code and the Enter in one write,
+// or send them back to back.
+type recordingWriter struct {
+	writes []string
+	at     []time.Time
+	calls  int
+	// err is returned on the call whose index (0-based) is failAt. Counted on
+	// calls, not on recorded writes, so the failure happens exactly once -- a
+	// sticky failure would make "stopped after the error" unfalsifiable.
+	err    error
+	failAt int
+	short  bool
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	defer func() { w.calls++ }()
+	if w.err != nil && w.calls == w.failAt {
+		return 0, w.err
+	}
+	if w.short {
+		return len(p) - 1, nil
+	}
+	w.writes = append(w.writes, string(p))
+	w.at = append(w.at, time.Now())
+	return len(p), nil
+}
+
+// TestSubmitCodeToPtySendsTheEnterSeparately is the regression test for #1449's
+// real cause. The CLI's raw-mode prompt swallows a chunk that ends in the CR:
+// the code renders as asterisks but never submits, and the flow hangs to the
+// deadline printing nothing. Measured against the real binary: one chunk 0/7,
+// code then CR after a pause 7/7, code then CR immediately 0/1 -- so both the
+// separate write AND the pause are load-bearing.
+func TestSubmitCodeToPtySendsTheEnterSeparately(t *testing.T) {
+	w := &recordingWriter{}
+
+	if err := submitCodeToPty(w, "ac_abc#state"); err != nil {
+		t.Fatalf("submitCodeToPty: %v", err)
+	}
+
+	if len(w.writes) != 2 {
+		t.Fatalf("made %d writes (%q), want 2: the code, then the Enter", len(w.writes), w.writes)
+	}
+	if w.writes[0] != "ac_abc#state" {
+		t.Errorf("first write = %q, want the code alone", w.writes[0])
+	}
+	if w.writes[1] != "\r" {
+		t.Errorf("second write = %q, want the Enter alone", w.writes[1])
+	}
+	// The pause is the other half of the fix, so assert it happened. Expressed
+	// against the constant rather than a magic number, so lowering the constant
+	// cannot quietly make this pass unmeasured; half of it leaves enough slack
+	// that a loaded machine cannot fail it, while removing the sleep does.
+	if gap := w.at[1].Sub(w.at[0]); gap < codeEnterDelay/2 {
+		t.Errorf("the Enter followed the code after %s, want a pause near %s", gap, codeEnterDelay)
+	}
+}
+
+// TestSubmitCodeToPtyReportsAWriteFailure: a pty that has gone away must
+// surface, not be followed by an Enter into nothing.
+func TestSubmitCodeToPtyReportsAWriteFailure(t *testing.T) {
+	w := &recordingWriter{err: errors.New("pty is closed"), failAt: 0}
+
+	err := submitCodeToPty(w, "ac_abc#state")
+
+	if err == nil {
+		t.Fatal("a failed write was not reported")
+	}
+	if w.calls != 1 {
+		t.Errorf("made %d write calls after the failure, want 1", w.calls)
+	}
+}
+
+// TestSubmitCodeToPtyRejectsAShortWrite: half a code is not a code, and
+// io.Writer is allowed to report a short write with no error at all.
+func TestSubmitCodeToPtyRejectsAShortWrite(t *testing.T) {
+	w := &recordingWriter{short: true}
+
+	err := submitCodeToPty(w, "ac_abc#state")
+
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("err = %v, want io.ErrShortWrite", err)
+	}
+}
+
+// TestScrubCodeHidesTheFragmentTheMaskedFieldReveals: the CLI's field is masked
+// but renders the last characters it received, so the buffer holds a short
+// SUFFIX of the code rather than the code -- measured at 6 characters, which an
+// earlier 6-character floor let through into a log record (#1449 review).
+func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
+	const code = "Zm9vYmFyYmF6cXV1eA#c3RhdGV2YWx1ZXh5eg"
+	half := "c3RhdGV2YWx1ZXh5eg"
+
+	// What the real pty actually holds: asterisks, then the tail of the state.
+	out := scrubCode("Paste code here if prompted > "+strings.Repeat("*", 31)+half[len(half)-6:], code)
+
+	if strings.Contains(out, half[len(half)-6:]) {
+		t.Errorf("the revealed fragment survived: %q", out)
+	}
+	if !strings.Contains(out, "Paste code here") {
+		t.Errorf("scrubbing ate the diagnostic text: %q", out)
+	}
+	// A fragment below the floor is left alone: the tail stays readable.
+	if got := scrubCode("ends with abc", "abcdefgh#ijklmnop"); got != "ends with abc" {
+		t.Errorf("a 3-character fragment was scrubbed: %q", got)
+	}
 }

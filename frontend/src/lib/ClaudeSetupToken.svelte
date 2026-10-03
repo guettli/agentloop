@@ -19,7 +19,9 @@
   // (status.setupTokenEnabled); the endpoints 404 otherwise. It is deliberately
   // not presented as the recommended path: the reconnect flow above remains the
   // default while the subscription-terms question is open.
+  import { onDestroy } from "svelte";
   import { api, ApiError } from "./api/client";
+  import { createVerifyClock, verifyBudgetSeconds } from "./verifyClock.svelte";
   import {
     claudeAuthState,
     refreshClaudeAuth,
@@ -123,13 +125,21 @@
     }
   }
 
+  const verify = createVerifyClock();
+  onDestroy(verify.stop);
+
   async function submitCode() {
+    // One submit per flow: the daemon feeds a single pty, and a second code
+    // racing the first interleaves the two into one corrupt code. The button is
+    // disabled while verifying, but the field's Enter handler is not.
+    if (phase === "submitting") return;
     if (!code.trim()) {
       fail("Paste the authorization code from the sign-in page first.");
       return;
     }
     error = "";
     phase = "submitting";
+    verify.start();
     try {
       await api.submitClaudeSetupTokenMintCode(code.trim());
       code = "";
@@ -139,6 +149,8 @@
     } catch (e) {
       fail(e);
       phase = "code";
+    } finally {
+      verify.stop();
     }
   }
 
@@ -232,7 +244,10 @@
         <li>
           Copy the authorization code Anthropic shows you and paste it here. The
           daemon stores the minted token directly — it is never shown, here or
-          anywhere else.
+          anywhere else. Submitting types the code into the CLI and waits for it
+          to exchange it, which can take up to {verifyBudgetSeconds} seconds —
+          leave this page open, and don't start a second attempt, which would
+          kill this one.
           <div class="codebox">
             <input
               type="text"
@@ -241,13 +256,14 @@
               autocomplete="off"
               spellcheck="false"
               onkeydown={(e) => e.key === "Enter" && submitCode()}
+              disabled={phase === "submitting"}
             />
             <button
               class="primary"
               onclick={submitCode}
               disabled={phase === "submitting" || !code.trim()}
             >
-              {phase === "submitting" ? "Verifying…" : "Submit code"}
+              {phase === "submitting" ? verify.label : "Submit code"}
             </button>
           </div>
         </li>
