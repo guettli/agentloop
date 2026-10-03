@@ -51,6 +51,30 @@
   const estimated = $derived(expiryIsEstimated(status));
   const enabled = $derived(status?.setupTokenEnabled ?? false);
 
+  // The alert sits at the top of a card that is taller than a phone screen,
+  // while both submit buttons are at the bottom. A rejected paste therefore
+  // rendered its error where the operator could not see it, and the only
+  // visible effect of pressing the button was the field emptying — reported,
+  // accurately, as "nothing happens" (#1449). Bring the alert to the operator.
+  let errorEl: HTMLDivElement | undefined = $state();
+  // Bumped on every failure. Without it a repeated *identical* message is a
+  // no-op for $state (primitives are !==-gated), the effect does not re-run,
+  // and pressing the button a second time reproduces the very symptom this
+  // card is being fixed for.
+  let errorSeq = $state(0);
+  $effect(() => {
+    errorSeq;
+    if (!error || !errorEl) return;
+    errorEl.scrollIntoView({ block: "center", behavior: "smooth" });
+  });
+
+  // The one way to set `error`, so neither the counter nor the scroll can be
+  // forgotten at a new call site.
+  function fail(e: unknown) {
+    error = e instanceof ApiError ? e.message : String(e);
+    errorSeq += 1;
+  }
+
   function fmtDate(iso: string | undefined): string {
     if (!iso) return "unknown";
     const d = new Date(iso);
@@ -58,7 +82,10 @@
   }
 
   async function save() {
-    if (!token.trim()) return;
+    if (!token.trim()) {
+      fail("Paste the token `claude setup-token` printed (sk-ant-oat01…) first.");
+      return;
+    }
     error = "";
     phase = "saving";
     try {
@@ -70,8 +97,12 @@
       await refreshClaudeAuth();
       phase = "done";
     } catch (e) {
-      token = "";
-      error = e instanceof ApiError ? e.message : String(e);
+      // Keep the pasted token on failure. The common rejections are a mistyped
+      // expiry or a clipboard that wrapped the token across lines, and wiping
+      // the field cost a re-paste on the device least able to afford one — on
+      // top of hiding that anything had happened at all (#1449). It is still
+      // cleared on success, on Remove and on Cancel.
+      fail(e);
       phase = "idle";
     }
   }
@@ -87,13 +118,16 @@
       url = (await api.startClaudeSetupTokenMint()).url;
       phase = "code";
     } catch (e) {
-      error = e instanceof ApiError ? e.message : String(e);
+      fail(e);
       phase = "idle";
     }
   }
 
   async function submitCode() {
-    if (!code.trim()) return;
+    if (!code.trim()) {
+      fail("Paste the authorization code from the sign-in page first.");
+      return;
+    }
     error = "";
     phase = "submitting";
     try {
@@ -103,19 +137,24 @@
       await refreshClaudeAuth();
       phase = "done";
     } catch (e) {
-      error = e instanceof ApiError ? e.message : String(e);
+      fail(e);
       phase = "code";
     }
   }
 
   async function remove() {
     error = "";
+    // The paste field and this button render together while a token is active,
+    // so a rejected paste (which now keeps its value, deliberately) could sit
+    // in component state for the life of the tab. Clear it here too.
+    token = "";
+    expiresAt = "";
     try {
       await api.removeClaudeSetupToken();
       await refreshClaudeAuth();
       phase = "idle";
     } catch (e) {
-      error = e instanceof ApiError ? e.message : String(e);
+      fail(e);
     }
   }
 
@@ -171,7 +210,7 @@
     {/if}
 
     {#if error}
-      <div class="error" role="alert">{error}</div>
+      <div class="error" role="alert" bind:this={errorEl}>{error}</div>
     {/if}
 
     {#if phase === "done"}

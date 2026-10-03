@@ -354,6 +354,8 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
 	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
 	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
+		slog.Error("failed to send the code to the flow", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
+			"reason", redact(err.Error()))
 		c.finish(sess)
 		return fmt.Errorf("send the code to claude %s: %w", sess.flow, err)
 	}
@@ -363,7 +365,13 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 	check := func() (bool, error) {
 		ok, err := succeeded()
 		if err != nil {
+			// The flow ran to completion and produced something unusable -- the
+			// mint path's missed-scrape case. It exits here, so without this it
+			// is the one failure the tail would still not explain.
+			tail := ptyTail(sess.snapshot(), code)
 			c.finish(sess)
+			slog.Error("the flow finished with an unusable result", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
+				"reason", redact(err.Error()), "pty_tail", tail)
 			return false, err
 		}
 		if ok {
@@ -384,8 +392,10 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 		if ok {
 			return nil
 		}
-		if msg := detectAuthError(sess.snapshot()); msg != "" {
-			slog.Error("the flow rejected the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", msg)
+		out := sess.snapshot()
+		if msg := detectAuthError(out); msg != "" {
+			slog.Error("the flow rejected the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", msg,
+				"pty_tail", ptyTail(out, code))
 			c.finish(sess)
 			return fmt.Errorf("claude rejected the code: %s", msg)
 		}
@@ -399,17 +409,22 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 			if ok {
 				return nil
 			}
-			detail := redact(lastLine(sess.snapshot()))
+			out := sess.snapshot()
+			detail := redact(lastLine(out))
+			tail := ptyTail(out, code)
 			c.finish(sess)
 			if detail == "" {
 				detail = "the authorization code was not accepted"
 			}
-			slog.Error("the flow exited without completing", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", detail)
+			slog.Error("the flow exited without completing", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", detail,
+				"pty_tail", tail)
 			return fmt.Errorf("claude %s did not complete: %s", sess.flow, detail)
 		case <-ticker.C:
 		case <-deadline:
+			tail := ptyTail(sess.snapshot(), code)
 			c.finish(sess)
-			slog.Error("timed out waiting for the flow to accept the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow)
+			slog.Error("timed out waiting for the flow to accept the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
+				"waited", c.codeTimeout.String(), "pty_tail", tail)
 			return fmt.Errorf("timed out waiting for claude %s to accept the code (check the daemon logs)", sess.flow)
 		}
 	}
@@ -749,6 +764,90 @@ func lastLine(s string) string {
 	return ""
 }
 
+// oauthCodeRE matches the "code#state" authorization code an operator pastes.
+//
+// The pty ECHOES it: awaitCode writes the code to the master, and the slave tty
+// pty.Start left in cooked mode writes it straight back, so it lands on the
+// newest line of the buffer -- inside every tail window. secretRE does not catch
+// it, because "#" is outside its alphabet: each half is matched alone and a half
+// under 40 characters survives untouched. #1449's review caught an unredeemed
+// code reaching the OTLP sink that way.
+var oauthCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{8,}#[A-Za-z0-9_-]{2,}`)
+
+// wrappedSecretRE matches an sk-ant- secret a pty wrap split across lines. The
+// continuation line is pure token alphabet, so it is taken with the match --
+// without it secretRE redacts only the first half (it cannot match across the
+// newline) and the remainder leaks. It over-redacts a following line that is one
+// alphanumeric word; in a failure tail that is the right trade.
+var wrappedSecretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]*(?:\n[A-Za-z0-9_-]+)+`)
+
+// scrubCode removes the exact code awaitCode submitted -- and each half of it --
+// from terminal output. The known value goes first and the pattern second
+// because the echo can be reflowed or partly overwritten, which a pattern alone
+// would then miss. Halves shorter than 6 characters are left alone: too short to
+// be worth hiding, long enough to wreck the tail if replaced.
+func scrubCode(out, code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return out
+	}
+	for _, part := range append([]string{code}, strings.Split(code, "#")...) {
+		if len(part) < 6 {
+			continue
+		}
+		out = strings.ReplaceAll(out, part, "[redacted]")
+	}
+	return out
+}
+
+// ptyTailLines is how many trailing output lines the flow-failure logs carry:
+// enough for the prompt plus whatever the CLI answered, few enough to stay one
+// readable log record.
+const ptyTailLines = 8
+
+// ptyTailMaxRunes caps the joined tail so a flow that scrolled a wall of text
+// cannot produce an unreadable record. Measured in runes, not bytes, so the cut
+// never splits a multi-byte character the CLI printed.
+const ptyTailMaxRunes = 800
+
+// ptyTail renders the last ptyTailLines non-empty lines of terminal output as a
+// single ANSI-free, redacted string, oldest first, joined with " | ".
+//
+// Every terminal outcome of a submit logs it, because the pty buffer is the only
+// record of what the CLI actually said: without it a timeout cannot be told
+// apart from a rejected code, a second prompt we never answered, or a token that
+// printed in a shape the scrape missed. Guessing between those is what #1449
+// cost.
+//
+// The buffer holds two secrets, and each needs its own pass: the minted token
+// (secretRE, plus wrappedSecretRE for a wrapped copy) and the submitted
+// authorization code, which the pty echoes and secretRE does not match -- hence
+// submittedCode, which callers must pass whenever they have it. Scrub before the
+// join, because joining with " | " breaks a secret that spans two lines into two
+// unmatchable halves; then scrub the joined text again, for an echo the known
+// value missed.
+func ptyTail(out, submittedCode string) string {
+	clean := wrappedSecretRE.ReplaceAllString(scrubCode(stripANSI(out), submittedCode), "[redacted]")
+	lines := strings.Split(clean, "\n")
+	kept := make([]string, 0, ptyTailLines)
+	for i := len(lines) - 1; i >= 0 && len(kept) < ptyTailLines; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	joined := redact(oauthCodeRE.ReplaceAllString(strings.Join(kept, " | "), "[redacted]"))
+	r := []rune(joined)
+	if len(r) > ptyTailMaxRunes {
+		return string(r[len(r)-ptyTailMaxRunes:])
+	}
+	return joined
+}
+
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
 
 // stripANSI removes ANSI escape sequences and stray control bytes so error
@@ -812,11 +911,15 @@ func decodeAuthCode(w http.ResponseWriter, r *http.Request) (string, bool) {
 		Code string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
+			"path", r.URL.Path, "reason", "request body is not valid JSON")
 		writeJSONError(w, http.StatusBadRequest, "request body is not valid JSON")
 		return "", false
 	}
 	code := strings.TrimSpace(req.Code)
 	if code == "" {
+		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
+			"path", r.URL.Path, "reason", "code is required")
 		writeJSONError(w, http.StatusBadRequest, "code is required")
 		return "", false
 	}

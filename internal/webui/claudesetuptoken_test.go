@@ -404,3 +404,111 @@ func TestSetupTokenStatusIgnoresSessionFile(t *testing.T) {
 		t.Error("SetupTokenEnabled = false with the gate open; the SPA would hide the card that manages the live token")
 	}
 }
+
+// TestPastedTokenRejectionIsLogged: a rejected paste used to return a 400 and
+// leave no trace, so an operator reporting "I pasted it and nothing happened"
+// could not be told apart from one who never pressed the button (#1449). Every
+// rejection must now log, with enough shape to name the mistake and none of the
+// input.
+func TestPastedTokenRejectionIsLogged(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	// The three mistakes the card's own help text warns about, plus the one the
+	// mobile clipboard makes: the sign-in URL, the authorization code, a token
+	// that wrapped across lines, and a good token with a bad expiry.
+	for _, tc := range []struct {
+		name      string
+		token     string
+		expiresAt string
+		wantAttrs []string
+	}{
+		{
+			name:      "the sign-in URL",
+			token:     "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&state=st",
+			wantAttrs: []string{`"has_oat_prefix":false`, `"looks_like_url":true`},
+		},
+		{
+			name:      "the authorization code",
+			token:     "ac_0123456789abcdef0123456789abcdef#0123456789abcdef0123456789abcdef",
+			wantAttrs: []string{`"has_oat_prefix":false`, `"has_hash":true`},
+		},
+		{
+			name:      "a token that wrapped across lines",
+			token:     testSetupToken[:30] + "\n" + testSetupToken[30:],
+			wantAttrs: []string{`"has_oat_prefix":true`, `"has_inner_whitespace":true`},
+		},
+		{
+			name:      "a good token with an unparseable expiry",
+			token:     testSetupToken,
+			expiresAt: "next september",
+			wantAttrs: []string{`"has_oat_prefix":true`, `"expiry_given":true`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, home := newSetupTokenServer(t, now)
+			logs := captureLogs(t)
+
+			if w := postSetupToken(t, s, tc.token, tc.expiresAt); w.Code != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400, body=%s", w.Code, w.Body.String())
+			}
+			if _, ok := agent.ReadClaudeSetupToken(home); ok {
+				t.Error("a rejected paste was stored")
+			}
+
+			out := logs.String()
+			if !strings.Contains(out, "rejected a pasted setup-token") {
+				t.Fatalf("the rejection was not logged: %s", out)
+			}
+			for _, want := range tc.wantAttrs {
+				if !strings.Contains(out, want) {
+					t.Errorf("the log is missing %s: %s", want, out)
+				}
+			}
+			// The shape, never the input. A rejected paste is still a secret.
+			if strings.Contains(out, tc.token) || strings.Contains(out, testSetupToken[:24]) {
+				t.Errorf("the log echoes the pasted value: %s", out)
+			}
+		})
+	}
+}
+
+// TestSetupTokenGateRejectionsAreLogged: a 404 from the closed gate and a 401
+// from an anonymous caller are indistinguishable from a working endpoint in the
+// browser, so both must say so in the log.
+func TestSetupTokenGateRejectionsAreLogged(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("gate closed", func(t *testing.T) {
+		s, _ := newSetupTokenServer(t, now)
+		t.Setenv(claudeSetupTokenGateEnvVar, "")
+		logs := captureLogs(t)
+
+		if w := postSetupToken(t, s, testSetupToken, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want 404", w.Code)
+		}
+		if out := logs.String(); !strings.Contains(out, "the experimental gate is closed") {
+			t.Errorf("the closed gate was not logged: %s", out)
+		}
+	})
+
+	t.Run("unauthenticated", func(t *testing.T) {
+		s, _ := newSetupTokenServer(t, now)
+		logs := captureLogs(t)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/claude-auth/setup-token",
+			strings.NewReader(`{"token":"`+testSetupToken+`"}`))
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401", w.Code)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "rejected an unauthenticated setup-token request") {
+			t.Errorf("the anonymous request was not logged: %s", out)
+		}
+		if strings.Contains(out, testSetupToken[:24]) {
+			t.Errorf("the log echoes the token: %s", out)
+		}
+	})
+}

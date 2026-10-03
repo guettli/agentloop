@@ -252,6 +252,8 @@ func (s *Server) handleClaudeSetupTokenMintStart(w http.ResponseWriter, r *http.
 	}
 	url, err := s.claudeAuth.StartSetupTokenMint()
 	if err != nil {
+		slog.Error("failed to start the setup-token mint flow", "component", "webui", "subsystem", "claude-auth",
+			"reason", redact(err.Error()))
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -270,6 +272,11 @@ func (s *Server) handleClaudeSetupTokenMintCode(w http.ResponseWriter, r *http.R
 	}
 	st, err := s.claudeAuth.SubmitSetupTokenMintCode(code)
 	if err != nil {
+		// awaitCode logs the detail (with the pty tail); this is the outcome the
+		// operator's browser actually got, including the failures that never
+		// reach awaitCode at all — no flow in progress, unset HOME.
+		slog.Error("the setup-token mint flow did not accept the code", "component", "webui", "subsystem", "claude-auth",
+			"reason", redact(err.Error()))
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}

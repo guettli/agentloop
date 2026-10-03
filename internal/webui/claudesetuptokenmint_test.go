@@ -520,3 +520,76 @@ func TestMintCodeWithoutAStartIsRejected(t *testing.T) {
 		t.Errorf("the error does not tell the operator what to do: %s", w.Body.String())
 	}
 }
+
+// TestMintFailureLogsThePtyTail: the prod timeout that motivated #1449 logged
+// the outcome and nothing the CLI said, which left the cause unknowable. Both
+// failing outcomes must carry the terminal tail — and neither may carry the
+// authorization code, which the pty echoes into the buffer on both paths.
+func TestMintFailureLogsThePtyTail(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	// Shaped like what the sign-in page hands the operator: code#state, with
+	// both halves under secretRE's 40-character threshold.
+	const realisticCode = "ac_01ABCDEFghijkl#AbCdEf0123456789"
+
+	t.Run("timeout", func(t *testing.T) {
+		s, _ := newMintServer(t, now, realisticCode, "")
+		logs := captureLogs(t)
+
+		if w := mintStart(t, s); w.Code != http.StatusOK {
+			t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+		}
+		if w := mintCode(t, s, realisticCode); w.Code == http.StatusOK {
+			t.Fatalf("a silent CLI must not report success: %s", w.Body.String())
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "timed out waiting for the flow to accept the code") {
+			t.Fatalf("the timeout was not logged: %s", out)
+		}
+		if !strings.Contains(out, `"pty_tail"`) {
+			t.Fatalf("the timeout log carries no pty tail: %s", out)
+		}
+		// What the CLI was last waiting on is the whole point of the tail.
+		if !strings.Contains(out, "Paste code here") {
+			t.Errorf("the tail does not show the CLI's last output: %s", out)
+		}
+		if !strings.Contains(out, `"waited":"3s"`) {
+			t.Errorf("the log does not say how long it waited: %s", out)
+		}
+		// The pty echoes the pasted code onto the newest line of the buffer,
+		// which is always inside the tail window.
+		for _, leak := range []string{realisticCode, "ac_01ABCDEFghijkl", "AbCdEf0123456789"} {
+			if strings.Contains(out, leak) {
+				t.Errorf("the log carries the authorization code (%q): %s", leak, out)
+			}
+		}
+	})
+
+	t.Run("rejected code", func(t *testing.T) {
+		s, _ := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+		logs := captureLogs(t)
+
+		if w := mintStart(t, s); w.Code != http.StatusOK {
+			t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+		}
+		if w := mintCode(t, s, realisticCode); w.Code == http.StatusOK {
+			t.Fatalf("a rejected code must not report success: %s", w.Body.String())
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "the flow rejected the code") {
+			t.Fatalf("the rejection was not logged: %s", out)
+		}
+		if !strings.Contains(out, "OAuth error") {
+			t.Errorf("the tail does not show what the CLI said: %s", out)
+		}
+		// The token is not in this buffer (the fake CLI prints it only for the
+		// right code), but the echoed authorization code is.
+		for _, leak := range []string{realisticCode, "ac_01ABCDEFghijkl", "AbCdEf0123456789"} {
+			if strings.Contains(out, leak) {
+				t.Errorf("the log carries the authorization code (%q): %s", leak, out)
+			}
+		}
+	})
+}
