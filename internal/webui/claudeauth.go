@@ -813,6 +813,11 @@ const maxAuthCodeLen = 1024
 // The CR suits either reader the CLI might use: ICRNL turns it into the newline a
 // cooked line reader wants, and a raw-mode TUI reads it as Enter.
 func submitCodeToPty(w io.Writer, code string) error {
+	// Enforced at the handler too (decodeAuthCode); kept here because the
+	// invariant is this function's: the write blocks until the child reads it.
+	if len(code) > maxAuthCodeLen {
+		return fmt.Errorf("code is %d bytes, over the %d-byte limit", len(code), maxAuthCodeLen)
+	}
 	if err := writeAll(w, code); err != nil {
 		return err
 	}
@@ -836,15 +841,18 @@ func writeAll(w io.Writer, s string) error {
 
 // oauthCodeRE matches the "code#state" authorization code an operator pastes.
 //
-// Whether it reaches the buffer depends on the prompt. The CLI masks its input,
-// so a masked prompt's tail holds asterisks instead (measured: 0 contiguous
-// plaintext characters of the code with the current submit, 6 with the older
-// one-chunk write that never submitted). A cooked-mode prompt echoes it in full,
-// and secretRE would not catch that -- "#" is outside its alphabet, so each half
-// of code#state is matched alone and a half under 40 characters survives.
-// Scrubbed by value and by pattern because the prompt's mode is the CLI's to
-// change, not ours, and #1449's review caught an unredeemed code reaching the
-// OTLP sink this way.
+// How much of it reaches the buffer depends on the prompt. The CLI's field is
+// masked, but it renders the last few characters it received, so the buffer
+// holds asterisks plus a short SUFFIX: measured at 6 plaintext characters of the
+// state half with the current submit (the abandoned per-character attempt left
+// 0). A cooked-mode prompt would echo the whole thing, and secretRE would not
+// catch that -- "#" is outside its alphabet, so each half of code#state is
+// matched alone and a half under 40 characters survives.
+//
+// So scrubbing covers whole values, their halves, and the fragments of both
+// (minScrubFragment), by value and by pattern: the prompt's mode and how much
+// it reveals are the CLI's to change, not ours, and #1449's review caught an
+// unredeemed code reaching the OTLP sink this way.
 var oauthCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{8,}#[A-Za-z0-9_-]{2,}`)
 
 // wrappedSecretRE matches an sk-ant- secret a pty wrap split across lines. The
@@ -854,21 +862,33 @@ var oauthCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{8,}#[A-Za-z0-9_-]{2,}`)
 // alphanumeric word; in a failure tail that is the right trade.
 var wrappedSecretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]*(?:\n[A-Za-z0-9_-]+)+`)
 
-// scrubCode removes the exact code awaitCode submitted -- and each half of it --
-// from terminal output. The known value goes first and the pattern second
-// because the echo can be reflowed or partly overwritten, which a pattern alone
-// would then miss. Halves shorter than 6 characters are left alone: too short to
-// be worth hiding, long enough to wreck the tail if replaced.
+// minScrubFragment is the shortest piece of a code worth hiding.
+//
+// Whole-value replacement is not enough: the masked field renders only the last
+// few characters it received, so what lands in the buffer is a short suffix, not
+// the code. Measured at 6 characters -- which the previous 6-character floor let
+// through untouched. Four is the floor because shorter fragments damage the tail
+// more than hiding them is worth.
+const minScrubFragment = 4
+
+// scrubCode removes the code awaitCode submitted from terminal output: the whole
+// value, each half of code#state, and every prefix and suffix of those down to
+// minScrubFragment. The known value goes first and the pattern second because an
+// echo can be reflowed, masked or partly overwritten, which a pattern alone
+// would then miss.
 func scrubCode(out, code string) string {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return out
 	}
 	for _, part := range append([]string{code}, strings.Split(code, "#")...) {
-		if len(part) < 6 {
-			continue
+		r := []rune(part)
+		// Longest first, so the log says "[redacted]" once rather than once per
+		// nested fragment.
+		for n := len(r); n >= minScrubFragment; n-- {
+			out = strings.ReplaceAll(out, string(r[:n]), "[redacted]")
+			out = strings.ReplaceAll(out, string(r[len(r)-n:]), "[redacted]")
 		}
-		out = strings.ReplaceAll(out, part, "[redacted]")
 	}
 	return out
 }

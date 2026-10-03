@@ -761,10 +761,11 @@ func TestSubmitCodeToPtySendsTheEnterSeparately(t *testing.T) {
 	if w.writes[1] != "\r" {
 		t.Errorf("second write = %q, want the Enter alone", w.writes[1])
 	}
-	// The pause is the other half of the fix, so assert it happened. The bound
-	// is well under codeEnterDelay so a loaded machine cannot fail it, but it
-	// does fail if the sleep is removed.
-	if gap := w.at[1].Sub(w.at[0]); gap < 100*time.Millisecond {
+	// The pause is the other half of the fix, so assert it happened. Expressed
+	// against the constant rather than a magic number, so lowering the constant
+	// cannot quietly make this pass unmeasured; half of it leaves enough slack
+	// that a loaded machine cannot fail it, while removing the sleep does.
+	if gap := w.at[1].Sub(w.at[0]); gap < codeEnterDelay/2 {
 		t.Errorf("the Enter followed the code after %s, want a pause near %s", gap, codeEnterDelay)
 	}
 }
@@ -793,5 +794,28 @@ func TestSubmitCodeToPtyRejectsAShortWrite(t *testing.T) {
 
 	if !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("err = %v, want io.ErrShortWrite", err)
+	}
+}
+
+// TestScrubCodeHidesTheFragmentTheMaskedFieldReveals: the CLI's field is masked
+// but renders the last characters it received, so the buffer holds a short
+// SUFFIX of the code rather than the code -- measured at 6 characters, which an
+// earlier 6-character floor let through into a log record (#1449 review).
+func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
+	const code = "Zm9vYmFyYmF6cXV1eA#c3RhdGV2YWx1ZXh5eg"
+	half := "c3RhdGV2YWx1ZXh5eg"
+
+	// What the real pty actually holds: asterisks, then the tail of the state.
+	out := scrubCode("Paste code here if prompted > "+strings.Repeat("*", 31)+half[len(half)-6:], code)
+
+	if strings.Contains(out, half[len(half)-6:]) {
+		t.Errorf("the revealed fragment survived: %q", out)
+	}
+	if !strings.Contains(out, "Paste code here") {
+		t.Errorf("scrubbing ate the diagnostic text: %q", out)
+	}
+	// A fragment below the floor is left alone: the tail stays readable.
+	if got := scrubCode("ends with abc", "abcdefgh#ijklmnop"); got != "ends with abc" {
+		t.Errorf("a 3-character fragment was scrubbed: %q", got)
 	}
 }
