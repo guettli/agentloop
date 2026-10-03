@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -129,6 +130,11 @@ type claudeAuth struct {
 	// once at construction so tests can point it at a temp dir.
 	home string
 
+	// codeCharDelay/codeEnterDelay pace the typing in awaitCode. Fields rather
+	// than constants for the same reason as codeTimeout: tests set them to zero.
+	codeCharDelay  time.Duration
+	codeEnterDelay time.Duration
+
 	// codeTimeout bounds awaitCode's wait for the flow to accept the pasted
 	// code. A field rather than the constant so tests can exercise the deadline
 	// path without waiting out the production budget.
@@ -141,10 +147,12 @@ type claudeAuth struct {
 
 func newClaudeAuth() *claudeAuth {
 	return &claudeAuth{
-		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
-		home:        os.Getenv("HOME"),
-		codeTimeout: claudeAuthCodeTimeout,
-		now:         time.Now,
+		binOverride:    os.Getenv("AGENTLOOP_CLAUDE_BIN"),
+		home:           os.Getenv("HOME"),
+		codeTimeout:    claudeAuthCodeTimeout,
+		codeCharDelay:  codeCharDelay,
+		codeEnterDelay: codeEnterDelay,
+		now:            time.Now,
 	}
 }
 
@@ -351,9 +359,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 // running, so waiting on exit would block for the full budget; detectAuthError on
 // the output is what makes a bad code fail fast.
 func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded func() (bool, error)) error {
-	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
-	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
-	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
+	if err := typeCode(sess.ptmx, code, c.codeCharDelay, c.codeEnterDelay); err != nil {
 		slog.Error("failed to send the code to the flow", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
 			"reason", redact(err.Error()))
 		c.finish(sess)
@@ -762,6 +768,47 @@ func lastLine(s string) string {
 		}
 	}
 	return ""
+}
+
+// codeCharDelay paces the code into the pty one character at a time, and
+// codeEnterDelay waits before the Enter that submits it.
+//
+// This is not defensive padding; it is the difference between the flow working
+// and not working at all. The CLI's prompt is a raw-mode TUI, and a single
+// write of the whole code is SILENTLY swallowed: the characters render as
+// asterisks, so the screen looks right, but they never reach the input's value
+// and the Enter that follows submits an empty field. The flow then sits there
+// until the deadline with nothing printed -- which is exactly the prod failure
+// of #1449, twice, and why #1445's mint path has never once worked against the
+// real binary (its tests drive a cooked-mode `sh` script, which a bulk write
+// does satisfy).
+//
+// Measured against claude-code 2.1.268 under a pty, with a concurrent reader so
+// the child never blocks on its own output: one bulk write submitted 0/3 times,
+// per-character at 8ms with the Enter 300ms later submitted 6/6. Keep the gaps
+// if you touch this, and verify against the real binary, not the fake.
+const (
+	codeCharDelay  = 8 * time.Millisecond
+	codeEnterDelay = 300 * time.Millisecond
+)
+
+// typeCode types code into w one character at a time, then sends the Enter that
+// submits it. See codeCharDelay for why it cannot be one write.
+//
+// The trailing CR works for either reader the CLI might use: ICRNL turns it into
+// the newline a cooked line reader wants, and a raw-mode TUI reads it as Enter.
+func typeCode(w io.Writer, code string, charDelay, enterDelay time.Duration) error {
+	for _, r := range code {
+		if _, err := w.Write([]byte(string(r))); err != nil {
+			return err
+		}
+		time.Sleep(charDelay)
+	}
+	time.Sleep(enterDelay)
+	if _, err := w.Write([]byte("\r")); err != nil {
+		return err
+	}
+	return nil
 }
 
 // oauthCodeRE matches the "code#state" authorization code an operator pastes.

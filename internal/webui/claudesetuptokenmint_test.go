@@ -96,6 +96,11 @@ func newMintServer(t *testing.T, now time.Time, wantCode, successPayload string)
 	s, home := newSetupTokenServer(t, now)
 	s.claudeAuth.binOverride = writeFakeMintClaude(t, wantCode, successPayload)
 	s.claudeAuth.codeTimeout = 3 * time.Second
+	// The real pacing (see codeCharDelay) would add ~1s to every submit here and
+	// proves nothing against a cooked-mode fake, which takes the whole line
+	// either way. typeCode's own test covers the pacing.
+	s.claudeAuth.codeCharDelay = 0
+	s.claudeAuth.codeEnterDelay = 0
 	return s, home
 }
 
