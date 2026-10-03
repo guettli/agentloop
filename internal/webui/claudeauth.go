@@ -384,8 +384,10 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 		if ok {
 			return nil
 		}
-		if msg := detectAuthError(sess.snapshot()); msg != "" {
-			slog.Error("the flow rejected the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", msg)
+		out := sess.snapshot()
+		if msg := detectAuthError(out); msg != "" {
+			slog.Error("the flow rejected the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", msg,
+				"pty_tail", ptyTail(out))
 			c.finish(sess)
 			return fmt.Errorf("claude rejected the code: %s", msg)
 		}
@@ -399,17 +401,22 @@ func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded f
 			if ok {
 				return nil
 			}
-			detail := redact(lastLine(sess.snapshot()))
+			out := sess.snapshot()
+			detail := redact(lastLine(out))
+			tail := ptyTail(out)
 			c.finish(sess)
 			if detail == "" {
 				detail = "the authorization code was not accepted"
 			}
-			slog.Error("the flow exited without completing", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", detail)
+			slog.Error("the flow exited without completing", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", detail,
+				"pty_tail", tail)
 			return fmt.Errorf("claude %s did not complete: %s", sess.flow, detail)
 		case <-ticker.C:
 		case <-deadline:
+			tail := ptyTail(sess.snapshot())
 			c.finish(sess)
-			slog.Error("timed out waiting for the flow to accept the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow)
+			slog.Error("timed out waiting for the flow to accept the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
+				"waited", c.codeTimeout.String(), "pty_tail", tail)
 			return fmt.Errorf("timed out waiting for claude %s to accept the code (check the daemon logs)", sess.flow)
 		}
 	}
@@ -747,6 +754,46 @@ func lastLine(s string) string {
 		}
 	}
 	return ""
+}
+
+// ptyTailLines is how many trailing output lines the flow-failure logs carry:
+// enough for the prompt plus whatever the CLI answered, few enough to stay one
+// readable log record.
+const ptyTailLines = 8
+
+// ptyTailMaxRunes caps the joined tail so a flow that scrolled a wall of text
+// cannot produce an unreadable record. Measured in runes, not bytes, so the cut
+// never splits a multi-byte character the CLI printed.
+const ptyTailMaxRunes = 800
+
+// ptyTail renders the last ptyTailLines non-empty lines of terminal output as a
+// single ANSI-free, redacted string, oldest first, joined with " | ".
+//
+// Every terminal outcome of a submit logs it, because the pty buffer is the only
+// record of what the CLI actually said: without it a timeout cannot be told
+// apart from a rejected code, a second prompt we never answered, or a token that
+// printed in a shape the scrape missed. Guessing between those is what #1449
+// cost. redact() covers the token and the authorization code (both long opaque
+// strings), so the tail is safe to log.
+func ptyTail(out string) string {
+	lines := strings.Split(stripANSI(out), "\n")
+	kept := make([]string, 0, ptyTailLines)
+	for i := len(lines) - 1; i >= 0 && len(kept) < ptyTailLines; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	joined := redact(strings.Join(kept, " | "))
+	r := []rune(joined)
+	if len(r) > ptyTailMaxRunes {
+		return string(r[len(r)-ptyTailMaxRunes:])
+	}
+	return joined
 }
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)

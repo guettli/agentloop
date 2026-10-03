@@ -520,3 +520,61 @@ func TestMintCodeWithoutAStartIsRejected(t *testing.T) {
 		t.Errorf("the error does not tell the operator what to do: %s", w.Body.String())
 	}
 }
+
+// TestMintFailureLogsThePtyTail: the prod timeout that motivated #1449 logged
+// the outcome and nothing the CLI said, which left the cause unknowable. Both
+// failing outcomes must carry the terminal tail — and neither may carry the
+// token, which the buffer holds on the rejection path.
+func TestMintFailureLogsThePtyTail(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("timeout", func(t *testing.T) {
+		s, _ := newMintServer(t, now, "goodcode", "")
+		logs := captureLogs(t)
+
+		if w := mintStart(t, s); w.Code != http.StatusOK {
+			t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+		}
+		if w := mintCode(t, s, "goodcode"); w.Code == http.StatusOK {
+			t.Fatalf("a silent CLI must not report success: %s", w.Body.String())
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "timed out waiting for the flow to accept the code") {
+			t.Fatalf("the timeout was not logged: %s", out)
+		}
+		if !strings.Contains(out, `"pty_tail"`) {
+			t.Fatalf("the timeout log carries no pty tail: %s", out)
+		}
+		// What the CLI was last waiting on is the whole point of the tail.
+		if !strings.Contains(out, "Paste code here") {
+			t.Errorf("the tail does not show the CLI's last output: %s", out)
+		}
+		if !strings.Contains(out, `"waited":"3s"`) {
+			t.Errorf("the log does not say how long it waited: %s", out)
+		}
+	})
+
+	t.Run("rejected code", func(t *testing.T) {
+		s, _ := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+		logs := captureLogs(t)
+
+		if w := mintStart(t, s); w.Code != http.StatusOK {
+			t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+		}
+		if w := mintCode(t, s, "wrongcode"); w.Code == http.StatusOK {
+			t.Fatalf("a rejected code must not report success: %s", w.Body.String())
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "the flow rejected the code") {
+			t.Fatalf("the rejection was not logged: %s", out)
+		}
+		if !strings.Contains(out, "OAuth error") {
+			t.Errorf("the tail does not show what the CLI said: %s", out)
+		}
+		if strings.Contains(out, testSetupToken[:24]) {
+			t.Errorf("the tail carries the token: %s", out)
+		}
+	})
+}

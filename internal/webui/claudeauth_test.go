@@ -1,12 +1,15 @@
 package webui
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
@@ -576,4 +579,79 @@ func writeAuthCooldown(t *testing.T, dataDir, loopName string, until time.Time, 
 	if err := os.WriteFile(filepath.Join(dir, "cooldown.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestPtyTailIsReadableAndRedacted covers the four properties the failure logs
+// depend on: the tail reads oldest-first (so it looks like a terminal), carries
+// no escape bytes (a log record is not a terminal), never carries the credential
+// the buffer may hold, and is bounded.
+func TestPtyTailIsReadableAndRedacted(t *testing.T) {
+	const token = "sk-ant-oat01-AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH_iiii-jjjj"
+	raw := "first line\n" +
+		"\x1b[38;5;246mcoloured\x1b[39m prompt\n" +
+		"\n" +
+		"Paste code here if prompted > \n" +
+		"OAuth error: Invalid code\n" +
+		token + "\n"
+
+	tail := ptyTail(raw)
+
+	if strings.Contains(tail, "\x1b") || strings.Contains(tail, "\x1b[") {
+		t.Errorf("the tail carries escape bytes: %q", tail)
+	}
+	if strings.Contains(tail, token) || strings.Contains(tail, token[:24]) {
+		t.Errorf("the tail carries the token: %q", tail)
+	}
+	if !strings.Contains(tail, "[redacted]") {
+		t.Errorf("the token was not redacted: %q", tail)
+	}
+	if !strings.Contains(tail, "coloured prompt") {
+		t.Errorf("colour codes were not stripped from the text: %q", tail)
+	}
+	// Oldest first: the error must read after the prompt that provoked it.
+	prompt := strings.Index(tail, "Paste code here")
+	oauthErr := strings.Index(tail, "OAuth error")
+	if prompt < 0 || oauthErr < 0 || prompt > oauthErr {
+		t.Errorf("the tail is not in terminal order: %q", tail)
+	}
+	if strings.Contains(tail, " |  | ") {
+		t.Errorf("blank lines were kept: %q", tail)
+	}
+}
+
+// TestPtyTailIsBounded: a flow that scrolled a wall of output must still log one
+// readable record — bounded by lines and by runes, cut without splitting a
+// multi-byte character.
+func TestPtyTailIsBounded(t *testing.T) {
+	var sb strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&sb, "line %d: %s\n", i, strings.Repeat("ü", 60))
+	}
+
+	tail := ptyTail(sb.String())
+
+	if n := strings.Count(tail, " | ") + 1; n > ptyTailLines {
+		t.Errorf("kept %d lines, want at most %d", n, ptyTailLines)
+	}
+	if n := len([]rune(tail)); n > ptyTailMaxRunes {
+		t.Errorf("tail is %d runes, want at most %d", n, ptyTailMaxRunes)
+	}
+	if !utf8.ValidString(tail) {
+		t.Errorf("the rune cap split a character: %q", tail)
+	}
+	// The newest output is what explains a failure, so that is the end that
+	// survives the cut.
+	if !strings.Contains(tail, "line 39") {
+		t.Errorf("the newest line was cut: %q", tail)
+	}
+}
+
+// captureLogs sends the default logger to a buffer for the rest of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
 }
