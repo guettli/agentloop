@@ -274,6 +274,36 @@ type tickStats struct {
 	reviewChangesRequested int
 	reviewCyclesExhausted  int
 
+	// reviewerHeld counts review runs whose agent could not start at all —
+	// ensureSession failed, or the workspace/queue preflight failed — and that
+	// parked the review lane instead of escalating the issue (issue #1411). A
+	// park armed without a failing run (a review prompt whose tool: stopped
+	// resolving, caught before dispatch) is not counted here: it recurs every
+	// tick, and this is a count of runs. Deliberately NOT finishedFail: the
+	// whole point of the park is that a broken reviewer is one fleet-level
+	// fault, not N per-issue ones, and a counter that mixed it with real
+	// review failures would hide exactly the distinction the issue was about.
+	//
+	// reviewerHeldSkipped counts issues start() left queued at the review input
+	// label this tick because the lane was already parked. A non-zero value with
+	// reviewerHeld == 0 is the steady state of a park: nothing new broke, work is
+	// visibly waiting behind one named fault.
+	reviewerHeld        int
+	reviewerHeldSkipped int
+
+	// autoMergeUnreviewed counts open, CI-green, opted-in PRs auto-merge
+	// declined this tick because no review approval is recorded for the issue
+	// (issue #1411). A non-zero value is not an error — it is the gate doing its
+	// job — but a value that stays non-zero means a PR is waiting on a human.
+	autoMergeUnreviewed int
+
+	// reviewerHoldActive is 1 when the review lane is parked at the END of the
+	// tick, 0 otherwise. A level, not a delta, for the same reason
+	// needSupervisor is one: it feeds the agentloop_reviewer_hold gauge, which
+	// is the only alertable signal a park produces — the park's whole point is
+	// that it does not escalate.
+	reviewerHoldActive int
+
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
 	// the tracker (see reconcileCodePRs).
@@ -376,6 +406,10 @@ func (s *tickStats) log(loopName string) {
 		"review_approved", s.reviewApproved,
 		"review_changes_requested", s.reviewChangesRequested,
 		"review_cycles_exhausted", s.reviewCyclesExhausted,
+		"reviewer_held", s.reviewerHeld,
+		"reviewer_held_skipped", s.reviewerHeldSkipped,
+		"reviewer_hold_active", s.reviewerHoldActive,
+		"automerge_unreviewed", s.autoMergeUnreviewed,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)
@@ -433,6 +467,10 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CodePRsReaped:             s.codePRsReaped,
 		StackRetargeted:           s.stackRetargeted,
 		ForgeRateLimited:          s.forgeRateLimited,
+		ReviewerHeld:              s.reviewerHeld,
+		ReviewerHeldSkipped:       s.reviewerHeldSkipped,
+		ReviewerHold:              s.reviewerHoldActive,
+		AutoMergeUnreviewed:       s.autoMergeUnreviewed,
 		Inputs:                    inputs,
 	}
 }

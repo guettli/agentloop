@@ -67,6 +67,20 @@ receivers:
 | `AgentloopIdle` | `increase(agentloop_tick_idle_alerted_total[…]) > 0` | idle alert |
 | `AgentloopStuck` | `increase(agentloop_tick_stuck_alerted_total[…]) > 0` | stuck / credential-outage alert |
 | `AgentloopNeedsSupervisor` | `agentloop_issues_need_supervisor > 0` | NeedSupervisor alert |
+| `AgentloopReviewerDown` | `agentloop_reviewer_hold > 0` | "review agent cannot start" notification |
+
+`agentloop_reviewer_hold` is the gauge for a **parked review lane**: the
+reviewing agent cannot start at all, so the loop stopped dispatching reviews
+instead of escalating every issue that reached one (see
+[the review step](../label-state-machine.md#when-the-reviewer-cannot-start)).
+It is the only alertable signal that condition produces, precisely because the
+park escalates nothing — `agentloop_issues_need_supervisor` stays flat while
+work piles up at the review label. Paging on it means: a human has to fix the
+reviewer (its credentials, its model id, or the prompt's `tool:`); coding
+continues meanwhile, and the lane releases itself once a review run starts.
+The per-tick `agentloop_tick_reviewer_held_total` /
+`agentloop_tick_reviewer_held_skipped_total` counters say how many issues the
+park has touched.
 
 The one thing a metric cannot carry is the per-issue title and URL: the
 `agentloop_issues_need_supervisor` gauge is a per-loop count, so its alert

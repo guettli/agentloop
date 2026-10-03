@@ -267,8 +267,15 @@ func allClaude(agents []string) bool {
 // leave an operator's explicit model choice untouched when pinning the default
 // (issue #982).
 func hasModelFlag(args []string) bool {
+	return hasFlag(args, "--model")
+}
+
+// hasFlag reports whether args already sets the named long flag, in either the
+// two-arg (`--format json`) or inline (`--format=json`) form. Used to leave an
+// operator's explicit choice untouched when prepending a default.
+func hasFlag(args []string, name string) bool {
 	for _, a := range args {
-		if a == "--model" || strings.HasPrefix(a, "--model=") {
+		if a == name || strings.HasPrefix(a, name+"=") {
 			return true
 		}
 	}
@@ -348,17 +355,27 @@ func (c *Config) Resolve(labels []string) *Config {
 // pinDefaultModel adds the configured or default model to GlobalArgs when this
 // resolved config runs Claude-only and names no model of its own (issue #982).
 //
-// --model is a top-level acpx flag, so placing it in GlobalArgs makes it apply
-// at BOTH the `sessions ensure` pre-step (which does not accept agent-scoped
-// PromptArgs, and is where the model binds at session creation) and the prompt
-// dispatch — a pin only in PromptArgs would arrive too late.
+// --model is a top-level acpx flag, so placing it in GlobalArgs makes it reach
+// both the `sessions ensure` pre-step (which is not given agent-scoped
+// PromptArgs) and the prompt dispatch. Note that reaching ensure is not the
+// same as applying there: on acpx 0.19.2 `sessions ensure` ignores --model
+// entirely — an ensure with a deliberately unadvertised id still creates the
+// session — so the session is created on the agent's own default model and the
+// pin binds at dispatch either way. GlobalArgs is still the right home: a pin
+// only in PromptArgs is invisible to ensure, which is where a broken default
+// model surfaces as an opaque failure (issue #1411).
 //
 // Done on the resolved config, not at parse time: DefaultAgentModel is a Claude
 // model id, and a tool override or fallback that switches to codex/gemini would
 // otherwise inherit it via shared GlobalArgs and hand that agent an id it
 // rejects. GlobalArgs is copied before the append so a config that shares its
 // backing slice (Resolve's *c copy, or a tool inheriting the base) is not
-// mutated. A mixed-agent config must pin its own model.
+// mutated. dropInheritedModel closes the tool route; the explicit-Model branch
+// below is deliberately NOT gated on allClaude, because an operator who writes
+// `agent: gemini` plus `model:` means that model — gating it would silently
+// discard their pin. A config that lists agents of MIXED providers alongside one
+// `model:` still hands that id to every fallback agent: ambiguous by
+// construction, and the operator's own instruction.
 func (c *Config) pinDefaultModel() {
 	if hasModelFlag(c.GlobalArgs) || hasModelFlag(c.PromptArgs) {
 		return
@@ -551,7 +568,77 @@ func (c *Config) applyTool(tl *ToolConfig) *Config {
 		}
 		out.Env = copied
 	}
+	out.dropInheritedModel(c, tl)
 	return &out
+}
+
+// dropInheritedModel clears a model c inherited from base when the tool switched
+// to a different agent and named no model of its own. Anthropic model ids are not
+// portable: handing `opus[1m]` to `gemini --acp` makes acpx exit 1 with
+// `Cannot apply --model "opus[1m]": the ACP agent did not advertise that model`
+// before the agent has done any work at all — i.e. it breaks the run in exactly
+// the place issue #1411 was about, a reviewing agent that cannot start.
+//
+// Two routes leak the base's model and both are closed here:
+//
+//   - Model is carried over by applyTool's struct copy, and pinDefaultModel's
+//     explicit-Model branch appends it to GlobalArgs with no agent check — so a
+//     base config using the `model:` *field* leaks into every tool that declares
+//     no model, which is the opposite of what pinDefaultModel's doc promises.
+//   - A tool that declares no `globalArgs:` of its own keeps the base's verbatim,
+//     including an explicit `--model <claude id>` the operator put there. That is
+//     the shipped DefaultAcpxConfigYAML shape, and hasModelFlag then suppresses
+//     the pin so nothing flags it.
+//
+// A tool that names its own model, or that runs the same agent as the base, is
+// untouched.
+func (c *Config) dropInheritedModel(base *Config, tl *ToolConfig) {
+	if tl.Model != "" || c.Agent == "" || c.Agent == base.Agent {
+		return
+	}
+	dropped := c.Model
+	c.Model = ""
+	if tl.GlobalArgs == nil {
+		if args, id, ok := dropModelFlag(base.GlobalArgs); ok {
+			c.GlobalArgs, dropped = args, id
+		}
+	}
+	if tl.PromptArgs == nil {
+		if args, id, ok := dropModelFlag(base.PromptArgs); ok {
+			c.PromptArgs, dropped = args, id
+		}
+	}
+	if dropped == "" {
+		return
+	}
+	slog.Warn("dropped the base config's model from an AI tool that runs a different agent; the tool should name its own model",
+		"component", "agent", "tool", tl.Name, "baseAgent", base.Agent, "toolAgent", c.Agent, "model", dropped)
+}
+
+// dropModelFlag returns a copy of args with any `--model <id>` / `--model=<id>`
+// removed, the removed id, and whether anything was removed. args is never
+// mutated: a tool config can share its backing slice with the base config.
+func dropModelFlag(args []string) ([]string, string, bool) {
+	if !hasModelFlag(args) {
+		return args, "", false
+	}
+	out := make([]string, 0, len(args))
+	var id string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--model" {
+			if i+1 < len(args) {
+				id = args[i+1]
+				i++
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(args[i], "--model="); ok {
+			id = v
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out, id, true
 }
 
 // AllAgents returns the deduplicated list of every agent binary referenced by
@@ -707,8 +794,25 @@ func (s StartSpec) args() []string {
 //
 // acpx's prompt form requires the session to already exist; running ensure
 // first turns a missing session into a no-op rather than a launch failure.
+//
+// --verbose and --format json are prepended (unless GlobalArgs already sets
+// them) because ensure's *failure* message is otherwise useless: acpx's text
+// format prints only the JSON-RPC error's `message`, and gemini's ACP layer
+// flattens every unexpected handler exception to exactly "Internal error" with
+// the real text in `error.data`. That is how issue #1411 presented — every
+// review run escalating on `ensureSession failed: … Internal error` and nothing
+// else. --format json emits the whole error object including `data`;
+// --verbose additionally passes the agent's own stderr through, including its
+// `Error handling request {…}` dump. Both are accepted by `sessions ensure` and
+// a success still exits 0 (it emits a `session_ensured` JSON event).
 func (s StartSpec) ensureSessionArgs() []string {
 	var args []string
+	if !hasFlag(s.Config.GlobalArgs, "--verbose") {
+		args = append(args, "--verbose")
+	}
+	if !hasFlag(s.Config.GlobalArgs, "--format") {
+		args = append(args, "--format", "json")
+	}
 	args = append(args, s.Config.GlobalArgs...)
 	args = append(args, s.Config.Agent, "sessions", "ensure", "--name", s.Session)
 	return args
@@ -805,7 +909,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		bin = ExeName
 	}
 	if err := runWorkspaceSetup(ctx, spec.CloneDir); err != nil {
-		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, WorkspaceSetupErrorKind, err); wErr != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, WorkspaceSetupErrorKind, err, ""); wErr != nil {
 			slog.ErrorContext(ctx, "writing workspace setup failure failed", "component", "agent", "err", wErr)
 		}
 		return err
@@ -822,7 +926,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 	// escalation comment renders the same cause the worker Pod log carries,
 	// mirroring workerPreflight's write-then-exit shape.
 	if err := queueDirPreflight(os.Getenv("HOME")); err != nil {
-		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, QueueDirPreflightErrorKind, err); wErr != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, QueueDirPreflightErrorKind, err, ""); wErr != nil {
 			slog.ErrorContext(ctx, "writing queue-dir preflight failure failed", "component", "agent", "err", wErr)
 		}
 		return err
@@ -890,10 +994,14 @@ func Run(ctx context.Context, spec StartSpec) error {
 			}
 		}
 
-		if err := ensureSession(ctx, bin, runSpec); err != nil {
+		if ensureOut, err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
 			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
-			if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, EnsureSessionErrorKind, lastErr); wErr != nil {
+			// The full ensure output rides along to the run's stderr page: the
+			// error above is capped so it can be quoted into a forge comment,
+			// but the agent's own verbose dump is what identifies a flattened
+			// "Internal error" (issue #1411).
+			if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, EnsureSessionErrorKind, lastErr, string(ensureOut)); wErr != nil {
 				slog.ErrorContext(ctx, "writing ensureSession failure failed", "component", "agent", "err", wErr)
 			}
 			break
@@ -1080,10 +1188,124 @@ func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 	return nil
 }
 
+// ensureSessionDetailMax caps how much of the agent's reported cause is folded
+// into the returned error. That error becomes output.json's error.message and is
+// quoted into the escalation/park comment, so an uncapped `--verbose` dump would
+// land verbatim in a forge comment. The *untruncated* combined output is written
+// to the run's stderr by the caller, so nothing is lost — see
+// preflightDetailHeader.
+const ensureSessionDetailMax = 800
+
+// preflightDetailHeader marks the untruncated agent output a preflight failure
+// carries on the run's stderr page, mirroring startupDiagnosticHeader. Today its
+// only producer is the `sessions ensure` path: the failure's error message is
+// capped so it can be quoted into a forge comment, while this section carries
+// everything acpx and the agent printed — which for a gemini "Internal error" is
+// where the real cause is (issue #1411).
+const preflightDetailHeader = "--- agentloop preflight agent output ---"
+
+// acpxRPCError is the JSON-RPC error line acpx emits on stderr under
+// `--format json`. `data` is left as raw JSON because its shape is agent- and
+// error-specific: gemini's ACP layer puts a flattened exception's real text in
+// `data.details`, while acpx's own failures use `data.acpxCode` / `data.detailCode`.
+type acpxRPCError struct {
+	Error *struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	} `json:"error"`
+}
+
+// ensureErrorDetail extracts the cause acpx actually reported from a failed
+// `sessions ensure` run's combined output, as a single capped line.
+//
+// It scans backwards for the last line that parses as a JSON-RPC error (acpx
+// prints its own `[acpx] …` chatter and the agent's stderr around it) and
+// combines `error.message` with `error.data`: `data.details` when present —
+// gemini puts a flattened handler exception's real text there and sets
+// `message` to a bare "Internal error" — otherwise a compact, key-sorted
+// rendering of the remaining `data` fields, which is where acpx's own
+// `detailCode` lives.
+//
+// Returns "" when the output carries no JSON-RPC error line, so the caller
+// degrades to acpx's raw output exactly as it did before issue #1411.
+func ensureErrorDetail(out []byte) string {
+	lines := strings.Split(string(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var rec acpxRPCError
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Error == nil {
+			continue
+		}
+		parts := []string{strings.TrimSpace(rec.Error.Message)}
+		if d := renderErrorData(rec.Error.Data); d != "" {
+			parts = append(parts, d)
+		}
+		detail := strings.TrimSpace(strings.Join(strings.Fields(strings.Join(parts, ": ")), " "))
+		if detail == "" {
+			continue
+		}
+		if r := []rune(detail); len(r) > ensureSessionDetailMax {
+			detail = strings.TrimSpace(string(r[:ensureSessionDetailMax])) + "…"
+		}
+		return detail
+	}
+	return ""
+}
+
+// renderErrorData turns a JSON-RPC error's `data` member into one human line:
+// the `details` string alone when the agent supplied one, otherwise `k=v` pairs
+// in sorted key order so the rendering is stable across runs (the reviewer
+// hold's episode signature hashes this string). Returns "" for absent, null or
+// empty data.
+//
+// The three shapes are all gemini's, verified against @google/gemini-cli's
+// bundled ACP layer: a handler exception becomes `internalError({details: msg})`
+// when msg is not JSON, `internalError(JSON.parse(msg))` — an arbitrary object —
+// when it is, and `internalError({})` when the thrown value carried no message
+// at all. A non-object `data` (a JSON-parseable scalar message) is rendered
+// verbatim rather than dropped: it is still the only cause on offer.
+func renderErrorData(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		var scalar any
+		if json.Unmarshal(raw, &scalar) != nil || scalar == nil {
+			return ""
+		}
+		return strings.TrimSpace(fmt.Sprintf("%v", scalar))
+	}
+	if len(fields) == 0 {
+		return ""
+	}
+	if details, ok := fields["details"].(string); ok && strings.TrimSpace(details) != "" {
+		return strings.TrimSpace(details)
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, fmt.Sprintf("%s=%v", k, fields[k]))
+	}
+	return strings.Join(pairs, " ")
+}
+
 // ensureSession runs `acpx <Agent> sessions ensure --name <Session>`
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
-func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
+//
+// The combined output is returned alongside the error so the caller can persist
+// it in full on the run's stderr page; the error itself carries only the capped
+// summary (see ensureSessionDetailMax).
+func ensureSession(ctx context.Context, bin string, spec StartSpec) ([]byte, error) {
 	// Bounded independently of the run budget: see ensureSessionTimeout. Without
 	// this, a hung ensure consumes the whole budget and the attempt produces
 	// nothing (issue #1402).
@@ -1108,12 +1330,19 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 		// than a bound this code chose -- which is exactly how gitops#599 was
 		// misread.
 		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
+			return out, fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
 				spec.Session, ensureSessionTimeout, err, out)
 		}
-		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
+		// Prefer the cause acpx reported over its raw output: with --format json
+		// the output also carries the agent's verbose chatter, and before issue
+		// #1411 pasting all of it here is what produced the useless one-line
+		// "exit status 1: Internal error" (the text format's only content).
+		if detail := ensureErrorDetail(out); detail != "" {
+			return out, fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, detail)
+		}
+		return out, fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
 	}
-	return nil
+	return out, nil
 }
 
 // overlayEnv returns a copy of base with the key/value pairs in overlay applied.
@@ -1727,13 +1956,18 @@ func writeClaudeAuthPreflightFailure(outputPath, stderrPath string, cause error)
 // WritePreflightFailure was always parameterised — the constant was being added
 // one layer up for no reason.
 //
+// stderrDetail is extra text appended to the run's stderr page only — never to
+// output.json's error.message, which is what the escalation comment quotes. It
+// exists so a capped, comment-safe cause and the agent's full verbose output can
+// both be preserved (issue #1411); pass "" when there is nothing extra.
+//
 // Missing paths are a no-op; a write failure is returned so the caller can
 // log it (the outer preflight error still propagates).
-func writeStartupPreflightFailure(outputPath, stderrPath, errorKind string, cause error) error {
+func writeStartupPreflightFailure(outputPath, stderrPath, errorKind string, cause error, stderrDetail string) error {
 	if cause == nil || outputPath == "" {
 		return nil
 	}
-	return WritePreflightFailure(filepath.Dir(outputPath), errorKind, cause)
+	return writePreflightFailure(filepath.Dir(outputPath), errorKind, cause, stderrDetail)
 }
 
 // WritePreflightFailure stages a worker preflight failure as the run's
@@ -1744,6 +1978,14 @@ func writeStartupPreflightFailure(outputPath, stderrPath, errorKind string, caus
 // cause is a no-op. It is the single writer both the agent's startup preflight
 // and run-issue's environment preflight delegate to.
 func WritePreflightFailure(runDir, errorKind string, cause error) error {
+	return writePreflightFailure(runDir, errorKind, cause, "")
+}
+
+// writePreflightFailure is WritePreflightFailure plus stderrDetail, extra text
+// appended to the run's stderr page and to nothing else. StderrWriter truncates,
+// so the detail has to be written in the same pass as the cause rather than by a
+// second caller afterwards.
+func writePreflightFailure(runDir, errorKind string, cause error, stderrDetail string) error {
 	if cause == nil {
 		return nil
 	}
@@ -1777,7 +2019,11 @@ func WritePreflightFailure(runDir, errorKind string, cause error) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ew.Write([]byte(msg + "\n")); err != nil {
+	text := msg + "\n"
+	if d := strings.TrimRight(stderrDetail, "\n"); d != "" {
+		text += "\n" + preflightDetailHeader + "\n" + d + "\n"
+	}
+	if _, err := ew.Write([]byte(text)); err != nil {
 		_ = ew.Close()
 		return err
 	}
