@@ -848,6 +848,71 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 	}
 }
 
+// bodyPreviewMaxRunes caps the one-line preview carried on apiv1.IssueView.
+// 140 matches what the SPA used to truncate to client-side, so moving the work
+// to the server does not change what a loop-view row renders.
+const bodyPreviewMaxRunes = 140
+
+// bodyPreview reduces an issue body to the single line the loop-view row shows:
+// the first non-empty line that is not an HTML comment, with leading markdown
+// heading/quote/list markers stripped, capped at bodyPreviewMaxRunes.
+//
+// This is a port of the bodyPreview() the SPA ran over the full body it used to
+// receive (frontend/src/routes/LoopIssues.svelte), moved server-side so a row
+// no longer needs the whole plan markdown to render a one-line label
+// (issue #1451).
+//
+// Two deliberate differences from the TypeScript it replaces, both of which a
+// reviewer should see rather than discover:
+//
+//   - Truncation counts RUNES where the TypeScript counted UTF-16 code units.
+//     Slicing bytes or code units can split a multi-byte character and emit
+//     invalid UTF-8 into the JSON payload.
+//   - A line that is ONLY markers (a "---" horizontal rule, a bare "#") no
+//     longer blanks the preview. The TypeScript picked the first non-empty
+//     line, stripped its markers, and returned the empty result; this skips to
+//     the next line with prose on it. Agent-written plans do open with a rule
+//     often enough that the old behaviour showed an empty preview for them.
+//   - Whitespace trimming follows Go's unicode.IsSpace rather than JavaScript's
+//     String.trim(). The two disagree on exactly two code points: U+FEFF
+//     (ZWNBSP) which JS trims and Go does not, and U+0085 (NEL) which Go trims
+//     and JS does not. Both only matter for a body whose first line consists of
+//     one of them, which is why this is noted rather than worked around.
+func bodyPreview(body string) string {
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "<!--") {
+			continue
+		}
+		line = strings.TrimLeft(line, "#>-*")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Cut at 137 and append one ellipsis rune, so a truncated preview is
+		// 138 runes. The 137 is inherited from the TypeScript, which appended a
+		// three-character "..." before it became a single U+2026; kept so the
+		// rendered width does not change.
+		//
+		// Walks rune boundaries instead of building []rune(line): a single-line
+		// machine-written paragraph can be tens of kilobytes, and converting it
+		// whole would allocate 4 bytes per rune on a path the event poller runs
+		// for every issue -- the same waste this function exists to remove.
+		cut, n := -1, 0
+		for i := range line {
+			if n == bodyPreviewMaxRunes-3 {
+				cut = i
+			}
+			n++
+			if n > bodyPreviewMaxRunes {
+				return line[:cut] + "\u2026"
+			}
+		}
+		return line
+	}
+	return ""
+}
+
 func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool) apiv1.IssueView {
 	labels := v.Labels
 	if labels == nil {
@@ -864,6 +929,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool
 		Title:                  v.Title,
 		Labels:                 labels,
 		Body:                   v.Body,
+		BodyPreview:            bodyPreview(v.Body),
 		HasLock:                v.HasLock,
 		LockLive:               v.LockLive,
 		LockPID:                int32(v.LockPID),

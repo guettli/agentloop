@@ -414,13 +414,28 @@ func (p *Poller) tickLock() {
 // stays stale until a label edit nudges the IssueView JSON (issue #907).
 //
 // Folded in:
-//   - `view`: the marshalled IssueView (the wire payload).
+//   - the JSON encoding of the IssueView (the wire payload), which is where
+//     the issue body and every mirror-sourced field enter the digest.
 //   - `timeline.json` contents when present.
 //   - the run directory listing so a new run row (or an older run's Result
 //     landing under its existing dir) flips the fingerprint.
-func issueFingerprint(view []byte, metaDir string) []byte {
+func issueFingerprint(view apiv1.IssueView, metaDir string) []byte {
 	h := sha256.New()
-	h.Write(view)
+	// Encode straight into the hash rather than taking json.Marshal's []byte.
+	// The poller fingerprints EVERY issue of EVERY loop on every tick
+	// (DefaultEventPollInterval, 5s) and almost always finds nothing changed,
+	// so the marshalled bytes were being allocated ~1400 times per tick and
+	// thrown away -- the dominant source of the daemon's encoding/json
+	// allocation (issue #1451). Hashing the whole encoded value, rather than
+	// a hand-picked field list, keeps this automatically complete: a field
+	// added to IssueView is covered without touching this function, which is
+	// why the original marshalled in the first place.
+	if err := json.NewEncoder(h).Encode(view); err != nil {
+		// A view that cannot be encoded cannot be published either; fold the
+		// error in as a sentinel so the caller's compare stays meaningful
+		// instead of collapsing onto the previous fingerprint.
+		h.Write([]byte("encode-err\x00"))
+	}
 	if data, err := os.ReadFile(filepath.Join(metaDir, "timeline.json")); err == nil {
 		h.Write([]byte{0})
 		h.Write(data)
@@ -477,14 +492,18 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 		agentLabels := p.Data.agentLabelsForLoop(lv.Name)
 		for _, iv := range issues {
 			key := fmt.Sprintf("%s/%d", lv.Name, iv.Number)
-			b, err := json.Marshal(toAPIIssueView(iv, ciGates[iv.Prompt], agentLabels))
-			if err != nil {
-				continue
-			}
+			av := toAPIIssueView(iv, ciGates[iv.Prompt], agentLabels)
 			metaDir := filepath.Join(p.Data.DataDir, lv.Name, "issues",
 				strconv.Itoa(iv.Number)+MetaSuffix)
-			fp := issueFingerprint(b, metaDir)
+			fp := issueFingerprint(av, metaDir)
 			if !bytes.Equal(fp, p.lastIssues[key]) {
+				// Marshal only on change. Unchanged is the overwhelmingly
+				// common case, so the wire bytes are now produced a handful of
+				// times per tick instead of once per issue.
+				b, err := json.Marshal(av)
+				if err != nil {
+					continue
+				}
 				p.lastIssues[key] = fp
 				p.Broker.publishRaw(EventIssue, b)
 			}

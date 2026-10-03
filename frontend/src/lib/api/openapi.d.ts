@@ -1905,6 +1905,19 @@ export interface components {
              */
             body: string;
             /**
+             * @description One-line preview of the issue body, for the loop-view row: the
+             *     first non-empty line that is not an HTML comment, with one leading
+             *     run of markdown heading/quote/list markers stripped, capped at 140
+             *     runes (a truncated preview ends in a horizontal ellipsis and is
+             *     therefore 138). Empty when no forge mirror is available or the body
+             *     has no prose.
+             *
+             *     Added so a row does not have to carry the whole plan markdown to
+             *     render a one-line label. `body` stays for now because `v1` is
+             *     frozen; it is marked deprecated and goes away in `v2`.
+             */
+            bodyPreview: string;
+            /**
              * @description True when this row was first written by the webhook layer before
              *     any tick adopted the issue (no agent.lock, no runs, no prompt).
              *     The SPA renders these as "pending" so a freshly-opened ticket is
