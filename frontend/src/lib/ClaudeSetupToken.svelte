@@ -19,7 +19,9 @@
   // (status.setupTokenEnabled); the endpoints 404 otherwise. It is deliberately
   // not presented as the recommended path: the reconnect flow above remains the
   // default while the subscription-terms question is open.
+  import { onDestroy } from "svelte";
   import { api, ApiError } from "./api/client";
+  import { createVerifyClock, verifyBudgetSeconds } from "./verifyClock.svelte";
   import {
     claudeAuthState,
     refreshClaudeAuth,
@@ -123,33 +125,21 @@
     }
   }
 
-  // How long the daemon will hold the submit open (claudeAuthCodeTimeout in
-  // internal/webui/claudeauth.go). Shown, and counted against, because a bare
-  // "Verifying…" reads as hung after ten seconds -- the operator cannot tell a
-  // CLI exchanging the code from one that will never answer.
-  const verifyBudgetSeconds = 90;
-  let verifySeconds = $state(0);
-  let verifyTimer: ReturnType<typeof setInterval> | undefined;
-
-  function startVerifyClock() {
-    verifySeconds = 0;
-    clearInterval(verifyTimer);
-    verifyTimer = setInterval(() => (verifySeconds += 1), 1000);
-  }
-
-  function stopVerifyClock() {
-    clearInterval(verifyTimer);
-    verifyTimer = undefined;
-  }
+  const verify = createVerifyClock();
+  onDestroy(verify.stop);
 
   async function submitCode() {
+    // One submit per flow: the daemon feeds a single pty, and a second code
+    // racing the first interleaves the two into one corrupt code. The button is
+    // disabled while verifying, but the field's Enter handler is not.
+    if (phase === "submitting") return;
     if (!code.trim()) {
       fail("Paste the authorization code from the sign-in page first.");
       return;
     }
     error = "";
     phase = "submitting";
-    startVerifyClock();
+    verify.start();
     try {
       await api.submitClaudeSetupTokenMintCode(code.trim());
       code = "";
@@ -160,7 +150,7 @@
       fail(e);
       phase = "code";
     } finally {
-      stopVerifyClock();
+      verify.stop();
     }
   }
 
@@ -266,15 +256,14 @@
               autocomplete="off"
               spellcheck="false"
               onkeydown={(e) => e.key === "Enter" && submitCode()}
+              disabled={phase === "submitting"}
             />
             <button
               class="primary"
               onclick={submitCode}
               disabled={phase === "submitting" || !code.trim()}
             >
-              {phase === "submitting"
-                ? `Verifying… ${verifySeconds}s of up to ${verifyBudgetSeconds}s`
-                : "Submit code"}
+              {phase === "submitting" ? verify.label : "Submit code"}
             </button>
           </div>
         </li>
