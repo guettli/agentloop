@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AgentLoop Web UI v1
-  version: 1.0.0
+  version: 1.0.1
   summary: Spec-first contract for the AgentLoop Web UI HTTP+JSON API.
   description: |
     The v1 surface that the Web-UI SPA (and any other client) consumes.
@@ -3195,6 +3195,7 @@ components:
         - hasSession
         - labels
         - body
+        - bodyPreview
         - title
         - stub
         - blockedReason
@@ -3339,9 +3340,28 @@ components:
             state-appropriate action buttons.
         body:
           type: string
+          x-deprecated: |
+            Superseded by `bodyPreview` for list/row use (issue #1451). Still
+            populated and still the full markdown, because `v1` is frozen (see
+            docs/api.md): removing it is a `v2` change. New clients that only
+            need a row label should read `bodyPreview`; clients that render the
+            plan should keep reading this.
           description: |
             The issue's current body markdown (the plan lives here). Empty when
             no forge mirror is available.
+        bodyPreview:
+          type: string
+          description: |
+            One-line preview of the issue body, for the loop-view row: the
+            first non-empty line that is not an HTML comment, with one leading
+            run of markdown heading/quote/list markers stripped, capped at 140
+            runes (a truncated preview ends in a horizontal ellipsis and is
+            therefore 138). Empty when no forge mirror is available or the body
+            has no prose.
+
+            Added so a row does not have to carry the whole plan markdown to
+            render a one-line label. `body` stays for now because `v1` is
+            frozen; it is marked deprecated and goes away in `v2`.
         stub:
           type: boolean
           description: |
