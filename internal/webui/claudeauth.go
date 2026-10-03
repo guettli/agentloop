@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -157,13 +158,14 @@ type claudeAuthSession struct {
 	// Immutable after construction, so it needs no locking.
 	flow string
 
-	mu     sync.Mutex
-	buf    bytes.Buffer // everything read off the pty so far
-	url    string       // scraped authorize URL, "" until seen
-	urlCh  chan struct{}
-	doneCh chan struct{}
-	wait   error  // cmd.Wait result, valid after doneCh closes
-	output string // full pty output, valid after doneCh closes
+	mu        sync.Mutex
+	submitted bool         // a code has been fed to this session; one is all it gets
+	buf       bytes.Buffer // everything read off the pty so far
+	url       string       // scraped authorize URL, "" until seen
+	urlCh     chan struct{}
+	doneCh    chan struct{}
+	wait      error  // cmd.Wait result, valid after doneCh closes
+	output    string // full pty output, valid after doneCh closes
 }
 
 // credentialsPath is $HOME/.claude/.credentials.json — the file Claude Code
@@ -299,6 +301,18 @@ func (c *claudeAuth) currentSession(flow string) (*claudeAuthSession, error) {
 		return nil, fmt.Errorf("the claude auth flow currently in progress is %q, which did not issue this code — "+
 			"start the flow you want and paste the code it asks for", c.sess.flow)
 	}
+	// One submit per session. The Enter is a separate write (see
+	// codeEnterDelay), so two submits racing on one pty interleave two codes
+	// into one corrupt string Anthropic can only reject -- blaming the operator
+	// for the daemon's race. Reachable, not theoretical: the card can send a
+	// second POST while the first is still open.
+	c.sess.mu.Lock()
+	defer c.sess.mu.Unlock()
+	if c.sess.submitted {
+		return nil, fmt.Errorf("a code is already being verified for the claude %s flow in progress — "+
+			"wait for it to finish, or cancel and start a new flow", flow)
+	}
+	c.sess.submitted = true
 	return c.sess, nil
 }
 
@@ -351,9 +365,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 // running, so waiting on exit would block for the full budget; detectAuthError on
 // the output is what makes a bad code fail fast.
 func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded func() (bool, error)) error {
-	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
-	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
-	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
+	if err := submitCodeToPty(sess.ptmx, code); err != nil {
 		slog.Error("failed to send the code to the flow", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow,
 			"reason", redact(err.Error()))
 		c.finish(sess)
@@ -764,14 +776,83 @@ func lastLine(s string) string {
 	return ""
 }
 
+// codeEnterDelay separates the code from the Enter that submits it.
+//
+// This is not defensive padding; it is the difference between the flow working
+// and not working at all. The CLI's prompt is a raw-mode TUI, and a chunk that
+// ENDS in the CR is swallowed whole: the characters render as asterisks, so the
+// screen looks right, but the submit never happens and the flow sits there until
+// the deadline printing nothing. That is the prod failure of #1449, twice, and
+// why #1445's mint path never worked against the real binary -- its tests drive
+// a cooked-mode `sh` script, whose line discipline accepts anything.
+//
+// Measured against claude-code 2.1.268 under a pty, with a concurrent reader so
+// the child never blocks on its own output, using well-formed invalid codes
+// ("submitted" = the CLI reached the token exchange and printed its 400):
+//
+//	code + "\r" in one write      0/7
+//	code, then "\r" immediately    0/1
+//	code, then "\r" after 300ms    7/7
+//
+// So the separation is what matters, and the pause is part of it -- an immediate
+// second write fails as reliably as one chunk. A first attempt at this fix typed
+// the code one character at a time; that also works, but it changed two things
+// at once and credited the wrong one. If you touch this, measure against the
+// real binary, not the fake.
+const codeEnterDelay = 300 * time.Millisecond
+
+// maxAuthCodeLen bounds what may be typed into the pty. An authorization code is
+// ~90 characters; the cap exists because the write blocks until the child reads
+// it, so a pasted page of HTML would hold the session's single slot with no
+// deadline covering it (the code timeout starts after the submit).
+const maxAuthCodeLen = 1024
+
+// submitCodeToPty writes the code, waits, then sends the Enter. See
+// codeEnterDelay for why the two cannot share a write.
+//
+// The CR suits either reader the CLI might use: ICRNL turns it into the newline a
+// cooked line reader wants, and a raw-mode TUI reads it as Enter.
+func submitCodeToPty(w io.Writer, code string) error {
+	// Enforced at the handler too (decodeAuthCode); kept here because the
+	// invariant is this function's: the write blocks until the child reads it.
+	if len(code) > maxAuthCodeLen {
+		return fmt.Errorf("code is %d bytes, over the %d-byte limit", len(code), maxAuthCodeLen)
+	}
+	if err := writeAll(w, code); err != nil {
+		return err
+	}
+	time.Sleep(codeEnterDelay)
+	return writeAll(w, "\r")
+}
+
+// writeAll fails on a short write rather than dropping the remainder. os.File
+// reports one as io.ErrShortWrite itself, but this is declared against
+// io.Writer, and half a code is not a code.
+func writeAll(w io.Writer, s string) error {
+	n, err := io.WriteString(w, s)
+	if err != nil {
+		return err
+	}
+	if n != len(s) {
+		return fmt.Errorf("%w: wrote %d of %d bytes", io.ErrShortWrite, n, len(s))
+	}
+	return nil
+}
+
 // oauthCodeRE matches the "code#state" authorization code an operator pastes.
 //
-// The pty ECHOES it: awaitCode writes the code to the master, and the slave tty
-// pty.Start left in cooked mode writes it straight back, so it lands on the
-// newest line of the buffer -- inside every tail window. secretRE does not catch
-// it, because "#" is outside its alphabet: each half is matched alone and a half
-// under 40 characters survives untouched. #1449's review caught an unredeemed
-// code reaching the OTLP sink that way.
+// How much of it reaches the buffer depends on the prompt. The CLI's field is
+// masked, but it renders the last few characters it received, so the buffer
+// holds asterisks plus a short SUFFIX: measured at 6 plaintext characters of the
+// state half with the current submit (the abandoned per-character attempt left
+// 0). A cooked-mode prompt would echo the whole thing, and secretRE would not
+// catch that -- "#" is outside its alphabet, so each half of code#state is
+// matched alone and a half under 40 characters survives.
+//
+// So scrubbing covers whole values, their halves, and the fragments of both
+// (minScrubFragment), by value and by pattern: the prompt's mode and how much
+// it reveals are the CLI's to change, not ours, and #1449's review caught an
+// unredeemed code reaching the OTLP sink this way.
 var oauthCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{8,}#[A-Za-z0-9_-]{2,}`)
 
 // wrappedSecretRE matches an sk-ant- secret a pty wrap split across lines. The
@@ -781,21 +862,33 @@ var oauthCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{8,}#[A-Za-z0-9_-]{2,}`)
 // alphanumeric word; in a failure tail that is the right trade.
 var wrappedSecretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]*(?:\n[A-Za-z0-9_-]+)+`)
 
-// scrubCode removes the exact code awaitCode submitted -- and each half of it --
-// from terminal output. The known value goes first and the pattern second
-// because the echo can be reflowed or partly overwritten, which a pattern alone
-// would then miss. Halves shorter than 6 characters are left alone: too short to
-// be worth hiding, long enough to wreck the tail if replaced.
+// minScrubFragment is the shortest piece of a code worth hiding.
+//
+// Whole-value replacement is not enough: the masked field renders only the last
+// few characters it received, so what lands in the buffer is a short suffix, not
+// the code. Measured at 6 characters -- which the previous 6-character floor let
+// through untouched. Four is the floor because shorter fragments damage the tail
+// more than hiding them is worth.
+const minScrubFragment = 4
+
+// scrubCode removes the code awaitCode submitted from terminal output: the whole
+// value, each half of code#state, and every prefix and suffix of those down to
+// minScrubFragment. The known value goes first and the pattern second because an
+// echo can be reflowed, masked or partly overwritten, which a pattern alone
+// would then miss.
 func scrubCode(out, code string) string {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return out
 	}
 	for _, part := range append([]string{code}, strings.Split(code, "#")...) {
-		if len(part) < 6 {
-			continue
+		r := []rune(part)
+		// Longest first, so the log says "[redacted]" once rather than once per
+		// nested fragment.
+		for n := len(r); n >= minScrubFragment; n-- {
+			out = strings.ReplaceAll(out, string(r[:n]), "[redacted]")
+			out = strings.ReplaceAll(out, string(r[len(r)-n:]), "[redacted]")
 		}
-		out = strings.ReplaceAll(out, part, "[redacted]")
 	}
 	return out
 }
@@ -921,6 +1014,13 @@ func decodeAuthCode(w http.ResponseWriter, r *http.Request) (string, bool) {
 		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
 			"path", r.URL.Path, "reason", "code is required")
 		writeJSONError(w, http.StatusBadRequest, "code is required")
+		return "", false
+	}
+	if len(code) > maxAuthCodeLen {
+		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
+			"path", r.URL.Path, "reason", "longer than an authorization code can be", "code_len", len(code))
+		writeJSONError(w, http.StatusBadRequest,
+			fmt.Sprintf("that is %d characters — an authorization code is about 90. Paste only the code the sign-in page showed you", len(code)))
 		return "", false
 	}
 	return code, true

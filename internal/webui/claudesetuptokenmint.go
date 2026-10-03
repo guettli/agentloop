@@ -131,12 +131,15 @@ func (c *claudeAuth) StartSetupTokenMint() (string, error) {
 // in-flight run reads either the old token or the new one and never a truncated
 // file.
 func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, error) {
+	// Checked BEFORE currentSession, which marks the session as submitted: a
+	// return after that claim without finishing the session leaves it wedged as
+	// InProgress until the reaper, refusing every later code (#1449 review).
+	if c.home == "" {
+		return claudeAuthStatus{}, fmt.Errorf("HOME is not set; cannot locate the Claude credentials directory")
+	}
 	sess, err := c.currentSession(flowSetupToken)
 	if err != nil {
 		return claudeAuthStatus{}, err
-	}
-	if c.home == "" {
-		return claudeAuthStatus{}, fmt.Errorf("HOME is not set; cannot locate the Claude credentials directory")
 	}
 	slog.Info("submitting the authorization code", "component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken, "code_len", len(code))
 

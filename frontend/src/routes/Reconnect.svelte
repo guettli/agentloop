@@ -14,6 +14,7 @@
     expiryIsEstimated,
   } from "../lib/claudeAuth.svelte";
   import { links, navigate } from "../lib/router";
+  import { createVerifyClock } from "../lib/verifyClock.svelte";
   import ClaudeSetupToken from "../lib/ClaudeSetupToken.svelte";
   import GeminiReconnect from "../lib/GeminiReconnect.svelte";
 
@@ -61,8 +62,11 @@
     refreshClaudeAuth();
   });
 
+  const verify = createVerifyClock();
+
   onDestroy(() => {
     if (redirectTimer !== undefined) clearTimeout(redirectTimer);
+    verify.stop();
   });
 
   function goBack() {
@@ -94,9 +98,14 @@
   }
 
   async function submit() {
+    // One submit per flow: the daemon feeds a single pty, and a second code
+    // racing the first interleaves the two into one corrupt code. The button is
+    // disabled while verifying, but the field's Enter handler is not.
+    if (phase === "submitting") return;
     if (!code.trim()) return;
     error = "";
     phase = "submitting";
+    verify.start();
     try {
       result = await api.submitClaudeAuthCode(code.trim());
       code = "";
@@ -111,6 +120,8 @@
     } catch (e) {
       error = e instanceof ApiError ? e.message : String(e);
       phase = "code";
+    } finally {
+      verify.stop();
     }
   }
 
@@ -195,13 +206,14 @@
             autocomplete="off"
             spellcheck="false"
             onkeydown={(e) => e.key === "Enter" && submit()}
+            disabled={phase === "submitting"}
           />
           <button
             class="primary"
             onclick={submit}
             disabled={phase === "submitting" || !code.trim()}
           >
-            {phase === "submitting" ? "Verifying…" : "Submit code"}
+            {phase === "submitting" ? verify.label : "Submit code"}
           </button>
         </div>
       </li>
