@@ -123,6 +123,25 @@
     }
   }
 
+  // How long the daemon will hold the submit open (claudeAuthCodeTimeout in
+  // internal/webui/claudeauth.go). Shown, and counted against, because a bare
+  // "Verifying…" reads as hung after ten seconds -- the operator cannot tell a
+  // CLI exchanging the code from one that will never answer.
+  const verifyBudgetSeconds = 90;
+  let verifySeconds = $state(0);
+  let verifyTimer: ReturnType<typeof setInterval> | undefined;
+
+  function startVerifyClock() {
+    verifySeconds = 0;
+    clearInterval(verifyTimer);
+    verifyTimer = setInterval(() => (verifySeconds += 1), 1000);
+  }
+
+  function stopVerifyClock() {
+    clearInterval(verifyTimer);
+    verifyTimer = undefined;
+  }
+
   async function submitCode() {
     if (!code.trim()) {
       fail("Paste the authorization code from the sign-in page first.");
@@ -130,6 +149,7 @@
     }
     error = "";
     phase = "submitting";
+    startVerifyClock();
     try {
       await api.submitClaudeSetupTokenMintCode(code.trim());
       code = "";
@@ -139,6 +159,8 @@
     } catch (e) {
       fail(e);
       phase = "code";
+    } finally {
+      stopVerifyClock();
     }
   }
 
@@ -232,7 +254,10 @@
         <li>
           Copy the authorization code Anthropic shows you and paste it here. The
           daemon stores the minted token directly — it is never shown, here or
-          anywhere else.
+          anywhere else. Submitting types the code into the CLI and waits for it
+          to exchange it, which can take up to {verifyBudgetSeconds} seconds —
+          leave this page open, and don't start a second attempt, which would
+          kill this one.
           <div class="codebox">
             <input
               type="text"
@@ -247,7 +272,9 @@
               onclick={submitCode}
               disabled={phase === "submitting" || !code.trim()}
             >
-              {phase === "submitting" ? "Verifying…" : "Submit code"}
+              {phase === "submitting"
+                ? `Verifying… ${verifySeconds}s of up to ${verifyBudgetSeconds}s`
+                : "Submit code"}
             </button>
           </div>
         </li>
