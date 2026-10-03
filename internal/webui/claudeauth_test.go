@@ -71,6 +71,11 @@ func newTestClaudeAuth(t *testing.T, expiresAtMs int64, wantCode string) (*claud
 	c := &claudeAuth{
 		binOverride: writeFakeClaude(t, home, expiresAtMs, wantCode),
 		home:        home,
+		// The production budget, deliberately: these tests assert the flow
+		// resolves promptly on its own signals (a refreshed creds file, the
+		// binary's error banner), so a short deadline here could mask a hang by
+		// turning it into the same timeout error the fast paths never reach.
+		codeTimeout: claudeAuthCodeTimeout,
 		now:         func() time.Time { return now },
 	}
 	return c, home

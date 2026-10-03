@@ -46,22 +46,38 @@ import (
 // that file) would appear to hang forever.
 //
 // That is a constraint on this flow, not an argument against setup-token: it
-// needs its own success check and its own delivery path. Both live in
-// claudesetuptoken.go (operator entry points) and internal/agent/setuptoken.go
-// (store, worker delivery, expiry accounting) — see issue #1352.
+// needs its own success check and its own delivery path. Both exist — the pty
+// mint flow in claudesetuptokenmint.go (which succeeds on a token appearing in
+// the pty output, not on a file changing), the paste path and the gate in
+// claudesetuptoken.go, and the store, worker delivery and expiry accounting in
+// internal/agent/setuptoken.go. See issue #1352. The two pty flows share
+// everything up to the pasted code via startFlow/awaitCode below.
 //
-// Only one reconnect is ever in flight: the daemon is a singleton leader with a
-// single credentials file, so a second Start supersedes the first.
+// Only one flow is ever in flight, of either kind: the daemon is a singleton
+// leader writing a single fleet credential, so a second start supersedes the
+// first.
 
 // claudeLoginArgs is the subcommand that runs the subscription sign-in flow.
 var claudeLoginArgs = []string{"auth", "login", "--claudeai"}
+
+// The two pty flows, named. Both drive a `claude` subcommand that prints an
+// authorize URL and waits for a pasted code, and both share the single session
+// slot — so the name is what lets a code submitted to the wrong endpoint be
+// refused by name instead of being fed to a binary that never issued it. The
+// values are the subcommands themselves, because these strings reach the
+// operator in that error and in every log line.
+const (
+	flowLogin      = "auth login"
+	flowSetupToken = "setup-token"
+)
 
 // claudeAuthURLTimeout bounds how long Start waits for the login flow to print
 // its authorize URL before giving up and killing the child.
 const claudeAuthURLTimeout = 45 * time.Second
 
-// claudeAuthCodeTimeout bounds how long SubmitCode waits for the login flow to
-// accept the code before giving up.
+// claudeAuthCodeTimeout bounds how long awaitCode waits for a flow to accept the
+// code before giving up. It is the default for claudeAuth.codeTimeout, which
+// tests shorten so exercising the deadline does not cost 90 seconds.
 const claudeAuthCodeTimeout = 90 * time.Second
 
 // claudeAuthSessionTTL is the maximum lifetime of a started-but-not-completed
@@ -101,8 +117,9 @@ const claudeAuthExpiringSoonWindow = 7 * 24 * time.Hour
 // control byte, so this cannot truncate a legitimate one.
 var authorizeURLRE = regexp.MustCompile(`https://[^\x00-\x20"']*oauth/authorize[^\x00-\x20"']*`)
 
-// claudeAuth manages the single in-flight `claude auth login` reconnect
-// session. The zero value is not usable; call newClaudeAuth.
+// claudeAuth manages the single in-flight pty flow — `claude auth login` to
+// reconnect the subscription session, or `claude setup-token` to mint a
+// long-lived one. The zero value is not usable; call newClaudeAuth.
 type claudeAuth struct {
 	// binOverride, when set (AGENTLOOP_CLAUDE_BIN), pins the claude binary and
 	// skips discovery. Empty falls through to PATH then the npx cache scan.
@@ -111,6 +128,11 @@ type claudeAuth struct {
 	// home is the resolved $HOME whose .claude/ holds the credentials. Read
 	// once at construction so tests can point it at a temp dir.
 	home string
+
+	// codeTimeout bounds awaitCode's wait for the flow to accept the pasted
+	// code. A field rather than the constant so tests can exercise the deadline
+	// path without waiting out the production budget.
+	codeTimeout time.Duration
 
 	mu   sync.Mutex
 	sess *claudeAuthSession
@@ -121,15 +143,19 @@ func newClaudeAuth() *claudeAuth {
 	return &claudeAuth{
 		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
 		home:        os.Getenv("HOME"),
+		codeTimeout: claudeAuthCodeTimeout,
 		now:         time.Now,
 	}
 }
 
-// claudeAuthSession is one live `claude auth login` invocation.
+// claudeAuthSession is one live `claude` flow invocation.
 type claudeAuthSession struct {
 	cmd     *exec.Cmd
 	ptmx    *os.File
 	started time.Time
+	// flow is which kind of flow this is, one of flowLogin / flowSetupToken.
+	// Immutable after construction, so it needs no locking.
+	flow string
 
 	mu     sync.Mutex
 	buf    bytes.Buffer // everything read off the pty so far
@@ -183,6 +209,18 @@ func (c *claudeAuth) resolveBin() (string, error) {
 // it prints. Any prior in-flight session is killed first. The caller must be
 // authenticated (enforced by the HTTP handler).
 func (c *claudeAuth) Start() (string, error) {
+	return c.startFlow(flowLogin, claudeLoginArgs)
+}
+
+// startFlow runs one of the `claude` consent subcommands under a pty and returns
+// the authorize URL it prints, registering it as the single in-flight session.
+// Any prior session is killed first.
+//
+// This is everything the reconnect and the mint flow have in common, which is
+// all of it up to the pasted code: the same binary discovery, the same
+// BROWSER=echo, the same winsize, the same URL scrape. What differs is only how
+// each decides it succeeded afterwards — see awaitCode's callback.
+func (c *claudeAuth) startFlow(flow string, args []string) (string, error) {
 	if c.home == "" {
 		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
@@ -198,14 +236,14 @@ func (c *claudeAuth) Start() (string, error) {
 	}
 	c.mu.Unlock()
 
-	slog.Info("starting the claude login flow", "component", "webui", "subsystem", "claude-auth", "bin", bin, "args", claudeLoginArgs)
-	cmd := exec.Command(bin, claudeLoginArgs...)
+	slog.Info("starting a claude auth flow", "component", "webui", "subsystem", "claude-auth", "flow", flow, "bin", bin, "args", args)
+	cmd := exec.Command(bin, args...)
 	// BROWSER=echo neutralises the auto-open attempt (we surface the URL in the
 	// UI instead); the process prints the URL regardless.
 	cmd.Env = append(os.Environ(), "BROWSER=echo")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
-		return "", fmt.Errorf("start %s %s: %w", bin, strings.Join(claudeLoginArgs, " "), err)
+		return "", fmt.Errorf("start %s %s: %w", bin, strings.Join(args, " "), err)
 	}
 	// A wide terminal stops the line discipline from wrapping the ~250-char
 	// authorize URL across rows, which would otherwise split it with newlines.
@@ -215,6 +253,7 @@ func (c *claudeAuth) Start() (string, error) {
 		cmd:     cmd,
 		ptmx:    ptmx,
 		started: c.now(),
+		flow:    flow,
 		urlCh:   make(chan struct{}),
 		doneCh:  make(chan struct{}),
 	}
@@ -229,17 +268,38 @@ func (c *claudeAuth) Start() (string, error) {
 		c.sess = sess
 		c.mu.Unlock()
 		go c.reap(sess)
-		slog.Info("sign-in URL ready, awaiting code", "component", "webui", "subsystem", "claude-auth", "url_chars", len(url))
+		slog.Info("sign-in URL ready, awaiting code", "component", "webui", "subsystem", "claude-auth", "flow", flow, "url_chars", len(url))
 		return url, nil
 	case <-sess.doneCh:
-		out := sess.snapshot()
-		slog.Error("login flow exited before printing a sign-in URL", "component", "webui", "subsystem", "claude-auth", "detail", redact(lastLine(out)))
-		return "", fmt.Errorf("claude auth login exited before printing a sign-in URL: %s", redact(lastLine(out)))
+		detail := redact(lastLine(sess.snapshot()))
+		slog.Error("the flow exited before printing a sign-in URL", "component", "webui", "subsystem", "claude-auth", "flow", flow, "detail", detail)
+		return "", fmt.Errorf("claude %s exited before printing a sign-in URL: %s", flow, detail)
 	case <-time.After(claudeAuthURLTimeout):
 		sess.kill()
-		slog.Error("timed out waiting for the login flow to print a sign-in URL", "component", "webui", "subsystem", "claude-auth")
-		return "", errors.New("timed out waiting for claude auth login to print a sign-in URL")
+		slog.Error("timed out waiting for the flow to print a sign-in URL", "component", "webui", "subsystem", "claude-auth", "flow", flow)
+		return "", fmt.Errorf("timed out waiting for claude %s to print a sign-in URL", flow)
 	}
+}
+
+// currentSession returns the in-flight session, but only when it is the flow the
+// caller asked for.
+//
+// Both flows share one session slot, and an authorization code is issued by one
+// specific consent screen. Feeding a mint code to the login flow's pty would be
+// rejected by Anthropic and surface as "claude rejected the code", blaming the
+// operator for a mistake the daemon made — so a mismatch is named as such. The
+// message names only the flow that IS running, which is the actionable half.
+func (c *claudeAuth) currentSession(flow string) (*claudeAuthSession, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess == nil {
+		return nil, fmt.Errorf("no claude %s flow is in progress — start one first", flow)
+	}
+	if c.sess.flow != flow {
+		return nil, fmt.Errorf("the claude auth flow currently in progress is %q, which did not issue this code — "+
+			"start the flow you want and paste the code it asks for", c.sess.flow)
+	}
+	return c.sess, nil
 }
 
 // SubmitCode feeds the pasted authorization code to the in-flight session and
@@ -254,62 +314,103 @@ func (c *claudeAuth) Start() (string, error) {
 // `claude auth login` rewrites $HOME/.claude/.credentials.json with a fresh
 // claudeAiOauth block, which is what flips credsExpiresAtMS past `pre`.
 func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
-	c.mu.Lock()
-	sess := c.sess
-	c.mu.Unlock()
-	if sess == nil {
-		return claudeAuthStatus{}, errors.New("no reconnect in progress — start one first")
+	sess, err := c.currentSession(flowLogin)
+	if err != nil {
+		return claudeAuthStatus{}, err
 	}
 
 	// The token expiry before submission; success is a strictly-newer expiry
 	// (the file rewritten with a fresh login), which is robust even when the
 	// old token was still technically valid.
 	pre := c.credsExpiresAtMS()
-	slog.Info("submitting the authorization code", "component", "webui", "subsystem", "claude-auth", "code_len", len(code), "prior_token_expiry_ms", pre)
+	slog.Info("submitting the authorization code", "component", "webui", "subsystem", "claude-auth", "flow", flowLogin, "code_len", len(code), "prior_token_expiry_ms", pre)
 
+	if err := c.awaitCode(sess, code, func() (bool, error) {
+		return c.credsExpiresAtMS() > pre, nil
+	}); err != nil {
+		return claudeAuthStatus{}, err
+	}
+	st := c.Status()
+	slog.Info("reconnect succeeded", "component", "webui", "subsystem", "claude-auth", "account", st.Account, "valid_until", st.ExpiresAt)
+	return st, nil
+}
+
+// awaitCode writes the pasted code to the session's pty and polls until the flow
+// has succeeded, failed, or run out of time. It kills the child and clears the
+// session on every outcome, so a retry always starts from a fresh start.
+//
+// succeeded is the one part each flow owns, and the two answers differ
+// completely: the login flow watches .credentials.json for a newer expiry, while
+// the mint flow scrapes the token out of the pty buffer and stores it (so its
+// callback has side effects, and returns an error when the CLI printed something
+// unusable). A callback error aborts immediately — a flow that has already
+// produced a definitive wrong answer must say so, not wait out the deadline.
+//
+// Completion is deliberately NOT detected by process exit. On a rejected code the
+// real binary prints "OAuth error: Invalid code … Press Enter to retry." and keeps
+// running, so waiting on exit would block for the full budget; detectAuthError on
+// the output is what makes a bad code fail fast.
+func (c *claudeAuth) awaitCode(sess *claudeAuthSession, code string, succeeded func() (bool, error)) error {
 	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
 	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
 	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
 		c.finish(sess)
-		return claudeAuthStatus{}, fmt.Errorf("send code to claude auth login: %w", err)
+		return fmt.Errorf("send the code to claude %s: %w", sess.flow, err)
+	}
+
+	// Checked before every wait and once more after the child exits, so a flow
+	// that finished between two ticks is still seen as the success it was.
+	check := func() (bool, error) {
+		ok, err := succeeded()
+		if err != nil {
+			c.finish(sess)
+			return false, err
+		}
+		if ok {
+			c.finish(sess)
+			return true, nil
+		}
+		return false, nil
 	}
 
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.After(claudeAuthCodeTimeout)
+	deadline := time.After(c.codeTimeout)
 	for {
-		if now := c.credsExpiresAtMS(); now > pre {
-			c.finish(sess)
-			st := c.Status()
-			slog.Info("reconnect succeeded", "component", "webui", "subsystem", "claude-auth", "account", st.Account, "valid_until", st.ExpiresAt)
-			return st, nil
+		ok, err := check()
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
 		}
 		if msg := detectAuthError(sess.snapshot()); msg != "" {
-			slog.Error("login flow rejected the code", "component", "webui", "subsystem", "claude-auth", "detail", msg)
+			slog.Error("the flow rejected the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", msg)
 			c.finish(sess)
-			return claudeAuthStatus{}, fmt.Errorf("claude rejected the code: %s", msg)
+			return fmt.Errorf("claude rejected the code: %s", msg)
 		}
 		select {
 		case <-sess.doneCh:
 			// Exited on its own — one last check, then report the exit output.
-			if now := c.credsExpiresAtMS(); now > pre {
-				c.finish(sess)
-				st := c.Status()
-				slog.Info("reconnect succeeded on exit", "component", "webui", "subsystem", "claude-auth", "account", st.Account)
-				return st, nil
+			ok, err := check()
+			if err != nil {
+				return err
+			}
+			if ok {
+				return nil
 			}
 			detail := redact(lastLine(sess.snapshot()))
 			c.finish(sess)
 			if detail == "" {
 				detail = "the authorization code was not accepted"
 			}
-			slog.Error("login flow exited without refreshing the credentials", "component", "webui", "subsystem", "claude-auth", "detail", detail)
-			return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
+			slog.Error("the flow exited without completing", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow, "detail", detail)
+			return fmt.Errorf("claude %s did not complete: %s", sess.flow, detail)
 		case <-ticker.C:
 		case <-deadline:
 			c.finish(sess)
-			slog.Error("timed out waiting for the login flow to accept the code", "component", "webui", "subsystem", "claude-auth")
-			return claudeAuthStatus{}, errors.New("timed out waiting for claude auth login to accept the code (check the daemon logs)")
+			slog.Error("timed out waiting for the flow to accept the code", "component", "webui", "subsystem", "claude-auth", "flow", sess.flow)
+			return fmt.Errorf("timed out waiting for claude %s to accept the code (check the daemon logs)", sess.flow)
 		}
 	}
 }
@@ -700,6 +801,28 @@ func (s *Server) handleClaudeAuthStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"url": url})
 }
 
+// decodeAuthCode reads the pasted authorization code out of a request body,
+// shared by both flows' code endpoints. It writes the error response and returns
+// ok=false when the body is unusable.
+//
+// The decoder's own message is not surfaced: it can quote the offending input,
+// and the input here is an OAuth authorization code.
+func decodeAuthCode(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "request body is not valid JSON")
+		return "", false
+	}
+	code := strings.TrimSpace(req.Code)
+	if code == "" {
+		writeJSONError(w, http.StatusBadRequest, "code is required")
+		return "", false
+	}
+	return code, true
+}
+
 // handleClaudeAuthCode (POST /api/v1/claude-auth/code) submits the pasted
 // authorization code and returns the refreshed status on success.
 func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
@@ -707,16 +830,8 @@ func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	var req struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	code := strings.TrimSpace(req.Code)
-	if code == "" {
-		writeJSONError(w, http.StatusBadRequest, "code is required")
+	code, ok := decodeAuthCode(w, r)
+	if !ok {
 		return
 	}
 	st, err := s.claudeAuth.SubmitCode(code)

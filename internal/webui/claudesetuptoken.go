@@ -36,12 +36,15 @@ import (
 // the token file's presence, and that file can only exist if someone turned this
 // gate on and used it.
 //
-// This flow is paste-only. `claude setup-token` prints the token to the
+// This file is the PASTE path: `claude setup-token` prints the token to the
 // terminal and saves it nowhere, so the operator runs it wherever they have a
-// browser and pastes the result here. Driving the binary under a pty from the
-// daemon (as the reconnect flow does for `auth login`) is a separate, droppable
-// follow-up: paste cannot fail for environmental reasons, so it is the path
-// that guarantees a token can always be supplied.
+// browser and pastes the result here. It exists, and shipped first, because it
+// cannot fail for environmental reasons — it is the path that guarantees a token
+// can always be supplied. Driving the binary under a pty from the daemon (as the
+// reconnect flow does for `auth login`) is the other way in and lives in
+// claudesetuptokenmint.go; it is better when it works, because the CLI reports
+// the token's real validity and the token never passes through a clipboard.
+// Both share the gate and the operator check below via setupTokenEntryAllowed.
 
 // claudeSetupTokenGateEnvVar opts the daemon into the experimental setup-token
 // entry points. It must equal claudeSetupTokenGateValue exactly — a bare
@@ -167,19 +170,31 @@ func (c *claudeAuth) RemoveSetupToken() (claudeAuthStatus, error) {
 
 // --- HTTP handlers -----------------------------------------------------------
 
-// handleClaudeSetupToken routes the experimental setup-token entry points:
-// POST stores a pasted token, DELETE removes it. Both are operator-only and
-// both 404 while the experimental gate is closed — a 404 rather than a 403
-// because with the gate closed the feature genuinely is not part of this
-// daemon's surface.
-func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) {
+// setupTokenEntryAllowed enforces the two gates every setup-token entry point
+// shares — paste, remove, and the pty mint flow in claudesetuptokenmint.go — so
+// a new entry point cannot be added with only one of them.
+//
+// An authenticated operator, and the experimental opt-in. The gate answers 404
+// rather than 403 because with it closed the feature genuinely is not part of
+// this daemon's surface. It writes the response and returns false when either
+// check fails.
+func (s *Server) setupTokenEntryAllowed(w http.ResponseWriter, r *http.Request) bool {
 	if _, ok := s.authenticatedPrincipal(r); !ok {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-		return
+		return false
 	}
 	if !claudeSetupTokenEnabled() {
 		writeJSONError(w, http.StatusNotFound, "the long-lived setup-token auth mode is experimental and not enabled on this daemon "+
 			"(set "+claudeSetupTokenGateEnvVar+"="+claudeSetupTokenGateValue+" to enable it)")
+		return false
+	}
+	return true
+}
+
+// handleClaudeSetupToken routes the experimental setup-token entry points:
+// POST stores a pasted token, DELETE removes it.
+func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) {
+	if !s.setupTokenEntryAllowed(w, r) {
 		return
 	}
 	switch r.Method {
