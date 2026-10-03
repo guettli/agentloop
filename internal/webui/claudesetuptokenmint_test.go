@@ -96,11 +96,6 @@ func newMintServer(t *testing.T, now time.Time, wantCode, successPayload string)
 	s, home := newSetupTokenServer(t, now)
 	s.claudeAuth.binOverride = writeFakeMintClaude(t, wantCode, successPayload)
 	s.claudeAuth.codeTimeout = 3 * time.Second
-	// The real pacing (see codeCharDelay) would add ~1s to every submit here and
-	// proves nothing against a cooked-mode fake, which takes the whole line
-	// either way. typeCode's own test covers the pacing.
-	s.claudeAuth.codeCharDelay = 0
-	s.claudeAuth.codeEnterDelay = 0
 	return s, home
 }
 
@@ -597,4 +592,51 @@ func TestMintFailureLogsThePtyTail(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestOversizedCodeIsRejectedBeforeThePty: a write to the pty blocks until the
+// child reads it, and no deadline covers the submit phase (codeTimeout starts
+// after it), so a pasted page of HTML would hold the single session slot until
+// the reaper. Refuse it at the handler.
+func TestOversizedCodeIsRejectedBeforeThePty(t *testing.T) {
+	s, _ := newMintServer(t, time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC), "goodcode", "")
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+
+	w := mintCode(t, s, strings.Repeat("A", maxAuthCodeLen+1))
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400, body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "about 90") {
+		t.Errorf("the error does not say what a code looks like: %s", w.Body.String())
+	}
+	// Refused before the pty, so the session is still usable for a real code.
+	if !s.claudeAuth.Status().InProgress {
+		t.Error("the oversized paste killed the flow")
+	}
+}
+
+// TestOneCodePerSession: the Enter is a separate write, so two submits racing on
+// one pty would interleave two codes into one corrupt string that Anthropic can
+// only reject — blaming the operator for the daemon's race. The card can send
+// the second POST (its Enter handler stays live while the first is open).
+func TestOneCodePerSession(t *testing.T) {
+	s, _ := newMintServer(t, time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC), "goodcode", "")
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+
+	if _, err := s.claudeAuth.currentSession(flowSetupToken); err != nil {
+		t.Fatalf("the first submit was refused: %v", err)
+	}
+	_, err := s.claudeAuth.currentSession(flowSetupToken)
+
+	if err == nil {
+		t.Fatal("a second code was allowed onto the same pty")
+	}
+	if !strings.Contains(err.Error(), "already being verified") {
+		t.Errorf("the error does not name the reason: %v", err)
+	}
 }

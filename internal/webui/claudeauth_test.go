@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -710,61 +711,87 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-// recordingWriter keeps every Write as its own entry, which is the whole point
-// of the assertion below: what typeCode must NOT do is one big write.
+// recordingWriter keeps every Write as its own entry, with the time it arrived:
+// what submitCodeToPty must NOT do is put the code and the Enter in one write,
+// or send them back to back.
 type recordingWriter struct {
 	writes []string
+	at     []time.Time
+	calls  int
+	// err is returned on the call whose index (0-based) is failAt. Counted on
+	// calls, not on recorded writes, so the failure happens exactly once -- a
+	// sticky failure would make "stopped after the error" unfalsifiable.
 	err    error
 	failAt int
+	short  bool
 }
 
 func (w *recordingWriter) Write(p []byte) (int, error) {
-	if w.err != nil && len(w.writes) == w.failAt {
+	defer func() { w.calls++ }()
+	if w.err != nil && w.calls == w.failAt {
 		return 0, w.err
 	}
+	if w.short {
+		return len(p) - 1, nil
+	}
 	w.writes = append(w.writes, string(p))
+	w.at = append(w.at, time.Now())
 	return len(p), nil
 }
 
-// TestTypeCodeTypesOneCharacterAtATime: the CLI's raw-mode prompt silently
-// swallows the code when it arrives as a single write -- the characters render
-// but never reach the input's value, so the Enter submits an empty field and the
-// flow hangs to the deadline with nothing printed. That was the prod failure in
-// #1449 and the reason #1445's mint path never worked against the real binary.
-// Measured: bulk 0/3, per-character 6/6.
-func TestTypeCodeTypesOneCharacterAtATime(t *testing.T) {
+// TestSubmitCodeToPtySendsTheEnterSeparately is the regression test for #1449's
+// real cause. The CLI's raw-mode prompt swallows a chunk that ends in the CR:
+// the code renders as asterisks but never submits, and the flow hangs to the
+// deadline printing nothing. Measured against the real binary: one chunk 0/7,
+// code then CR after a pause 7/7, code then CR immediately 0/1 -- so both the
+// separate write AND the pause are load-bearing.
+func TestSubmitCodeToPtySendsTheEnterSeparately(t *testing.T) {
 	w := &recordingWriter{}
 
-	if err := typeCode(w, "ab#dé", 0, 0); err != nil {
-		t.Fatalf("typeCode: %v", err)
+	if err := submitCodeToPty(w, "ac_abc#state"); err != nil {
+		t.Fatalf("submitCodeToPty: %v", err)
 	}
 
-	want := []string{"a", "b", "#", "d", "é", "\r"}
-	if len(w.writes) != len(want) {
-		t.Fatalf("made %d writes (%q), want %d (%q)", len(w.writes), w.writes, len(want), want)
+	if len(w.writes) != 2 {
+		t.Fatalf("made %d writes (%q), want 2: the code, then the Enter", len(w.writes), w.writes)
 	}
-	for i := range want {
-		if w.writes[i] != want[i] {
-			t.Errorf("write %d = %q, want %q", i, w.writes[i], want[i])
-		}
+	if w.writes[0] != "ac_abc#state" {
+		t.Errorf("first write = %q, want the code alone", w.writes[0])
 	}
-	// A multi-byte rune must go out whole: half a rune is not a keystroke.
-	if w.writes[4] != "é" {
-		t.Errorf("multi-byte rune was split: %q", w.writes[4])
+	if w.writes[1] != "\r" {
+		t.Errorf("second write = %q, want the Enter alone", w.writes[1])
+	}
+	// The pause is the other half of the fix, so assert it happened. The bound
+	// is well under codeEnterDelay so a loaded machine cannot fail it, but it
+	// does fail if the sleep is removed.
+	if gap := w.at[1].Sub(w.at[0]); gap < 100*time.Millisecond {
+		t.Errorf("the Enter followed the code after %s, want a pause near %s", gap, codeEnterDelay)
 	}
 }
 
-// TestTypeCodeReportsAWriteFailure: a pty that has gone away must surface, not
-// be typed into for another ninety characters.
-func TestTypeCodeReportsAWriteFailure(t *testing.T) {
-	w := &recordingWriter{err: errors.New("pty is closed"), failAt: 3}
+// TestSubmitCodeToPtyReportsAWriteFailure: a pty that has gone away must
+// surface, not be followed by an Enter into nothing.
+func TestSubmitCodeToPtyReportsAWriteFailure(t *testing.T) {
+	w := &recordingWriter{err: errors.New("pty is closed"), failAt: 0}
 
-	err := typeCode(w, "abcdefgh", 0, 0)
+	err := submitCodeToPty(w, "ac_abc#state")
 
 	if err == nil {
 		t.Fatal("a failed write was not reported")
 	}
-	if len(w.writes) != 3 {
-		t.Errorf("kept typing after the failure: %q", w.writes)
+	if w.calls != 1 {
+		t.Errorf("made %d write calls after the failure, want 1", w.calls)
+	}
+}
+
+// TestSubmitCodeToPtyRejectsAShortWrite: half a code is not a code, and
+// io.Writer is allowed to report a short write with no error at all.
+func TestSubmitCodeToPtyRejectsAShortWrite(t *testing.T) {
+	w := &recordingWriter{short: true}
+
+	err := submitCodeToPty(w, "ac_abc#state")
+
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("err = %v, want io.ErrShortWrite", err)
 	}
 }
