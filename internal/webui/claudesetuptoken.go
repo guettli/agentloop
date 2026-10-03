@@ -63,6 +63,10 @@ const claudeSetupTokenGateValue = "experimental"
 // the whole fleet starts failing auth.
 var setupTokenRE = regexp.MustCompile(`^sk-ant-oat01[A-Za-z0-9_-]{20,500}$`)
 
+// setupTokenPrefix is what every minted token starts with. Named because both
+// the validator and the rejection log report on it.
+const setupTokenPrefix = "sk-ant-oat01"
+
 // claudeSetupTokenEnabled reports whether the experimental entry points are
 // open on this daemon.
 func claudeSetupTokenEnabled() bool {
@@ -82,7 +86,7 @@ func validateSetupTokenShape(token string) error {
 	if strings.ContainsAny(token, " \t\r\n") {
 		return errors.New("token must not contain whitespace — paste only the token itself")
 	}
-	if !strings.HasPrefix(token, "sk-ant-oat01") {
+	if !strings.HasPrefix(token, setupTokenPrefix) {
 		return errors.New(`token does not look like a setup-token: expected it to start with "sk-ant-oat01". ` +
 			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code")
 	}
@@ -91,6 +95,25 @@ func validateSetupTokenShape(token string) error {
 			"Copy the whole line `claude setup-token` printed, with nothing around it")
 	}
 	return nil
+}
+
+// pastedTokenShape describes a rejected paste for the log WITHOUT echoing it.
+//
+// A rejected paste is still a secret (it may be the right token with one stray
+// character), so the log gets only the facts that tell the mistakes we have
+// actually seen apart: the sign-in URL, the authorization code (which carries
+// the "#state" suffix), a copy that wrapped across lines, and a truncated one.
+// That is the difference between "the operator pasted the wrong thing" and "the
+// daemon is broken" — the question the empty log of #1449 could not answer.
+func pastedTokenShape(token string) []any {
+	t := strings.TrimSpace(token)
+	return []any{
+		"token_len", len(t),
+		"has_oat_prefix", strings.HasPrefix(t, setupTokenPrefix),
+		"has_inner_whitespace", strings.ContainsAny(t, " \t\r\n"),
+		"has_hash", strings.Contains(t, "#"),
+		"looks_like_url", strings.HasPrefix(t, "http"),
+	}
 }
 
 // parseSetupTokenExpiry parses the optional expiry an operator typed in, as
@@ -180,10 +203,14 @@ func (c *claudeAuth) RemoveSetupToken() (claudeAuthStatus, error) {
 // check fails.
 func (s *Server) setupTokenEntryAllowed(w http.ResponseWriter, r *http.Request) bool {
 	if _, ok := s.authenticatedPrincipal(r); !ok {
+		slog.Warn("rejected an unauthenticated setup-token request", "component", "webui", "subsystem", "claude-auth",
+			"method", r.Method, "path", r.URL.Path)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
 	if !claudeSetupTokenEnabled() {
+		slog.Warn("rejected a setup-token request: the experimental gate is closed", "component", "webui", "subsystem", "claude-auth",
+			"method", r.Method, "path", r.URL.Path, "gate_value", os.Getenv(claudeSetupTokenGateEnvVar))
 		writeJSONError(w, http.StatusNotFound, "the long-lived setup-token auth mode is experimental and not enabled on this daemon "+
 			"(set "+claudeSetupTokenGateEnvVar+"="+claudeSetupTokenGateValue+" to enable it)")
 		return false
@@ -201,6 +228,8 @@ func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) 
 	case http.MethodDelete:
 		st, err := s.claudeAuth.RemoveSetupToken()
 		if err != nil {
+			slog.Error("failed to remove the stored setup-token", "component", "webui", "subsystem", "claude-auth",
+				"reason", redact(err.Error()))
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -214,11 +243,20 @@ func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) 
 			// The decoder's message can quote the offending input, which for
 			// this body is the token itself. Report only that the body was not
 			// usable JSON.
+			slog.Error("rejected a pasted setup-token", "component", "webui", "subsystem", "claude-auth",
+				"reason", "request body is not valid JSON")
 			writeJSONError(w, http.StatusBadRequest, "request body is not valid JSON")
 			return
 		}
 		st, err := s.claudeAuth.SetSetupToken(req.Token, req.ExpiresAt)
 		if err != nil {
+			// The shape attrs say what was pasted; the token itself never gets
+			// here (pastedTokenShape) and the message never echoes it either
+			// (validateSetupTokenShape).
+			slog.Error("rejected a pasted setup-token", append(pastedTokenShape(req.Token),
+				"component", "webui", "subsystem", "claude-auth",
+				"expiry_given", strings.TrimSpace(req.ExpiresAt) != "",
+				"reason", redact(err.Error()))...)
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
