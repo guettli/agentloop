@@ -50,7 +50,7 @@ func TestStartupPreflightFailureTagsTheActualCause(t *testing.T) {
 			dir := t.TempDir()
 			out := filepath.Join(dir, "output.json")
 			cause := &testCause{msg: tc.name + " blew up"}
-			if err := writeStartupPreflightFailure(out, filepath.Join(dir, "stderr"), tc.kind, cause); err != nil {
+			if err := writeStartupPreflightFailure(out, filepath.Join(dir, "stderr"), tc.kind, cause, ""); err != nil {
 				t.Fatalf("writeStartupPreflightFailure: %v", err)
 			}
 			got, msg := readStagedErrorKind(t, dir)
@@ -117,7 +117,7 @@ func TestEnsureSessionIsBoundedIndependentlyOfTheRunBudget(t *testing.T) {
 		Session:  "s",
 	}
 	start := time.Now()
-	err := ensureSession(ctx, hang, spec)
+	_, err := ensureSession(ctx, hang, spec)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("a hanging ensure returned nil")

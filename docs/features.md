@@ -153,6 +153,27 @@ There is no subscription/OAuth option: Google ended consumer Gemini CLI
 drive a headless agent — use an API key (or Vertex AI), which is also what
 OpenClaw recommends for the same acpx launcher.
 
+#### Reading a gemini failure
+
+Gemini's ACP layer flattens **every** unexpected handler exception to exactly
+`message: "Internal error"` and puts the real text in the JSON-RPC error's
+`data.details`. acpx keeps `data` but its default *text* output prints only
+`message` — so a bare `Internal error` means "gemini threw, and nobody printed
+what". Every `acpx sessions ensure` agentloop runs therefore passes
+`--verbose --format json` (unless your `globalArgs` already set either), which
+emits the whole error object and passes gemini's own stderr through. The
+extracted cause is quoted into the issue comment; the untruncated output is on
+the run's stderr page under `--- agentloop preflight agent output ---`.
+
+One thing to know when pinning a model: the pin does not apply to `sessions
+ensure`. agentloop passes the config's `globalArgs` to `ensure` but not its
+`promptArgs` — and on acpx 0.19.2 `ensure` ignores `--model` even when it is in
+`globalArgs` (verified: an ensure with a deliberately bogus id still created the
+session). So `ensure` creates the session on the **agent's own default model**
+and the pin takes effect at prompt dispatch. If that default is retired or
+unavailable in the worker, `ensure` is where it surfaces — and it will surface
+as the flattened `Internal error` above, not as a model-name error.
+
 Routing rules:
 
 - An issue that carries a tool's `label` is dispatched with that tool's
@@ -198,13 +219,29 @@ provider earns its keep.
 
 Naming a tool the acpx-config does not declare is rejected at config load —
 never a silent fallback to the base agent, because a review that quietly ran
-on the model that wrote the code is worth less than no review.
+on the model that wrote the code is worth less than no review. The same rule is
+enforced at runtime: a `reviewsPR` prompt whose `tool:` stops resolving (the
+acpx-config changed under a running loop) does not fall back to the base agent
+either — it parks the review lane, see
+[a reviewer that cannot start](label-state-machine.md#when-the-reviewer-cannot-start).
 
-Watch the model when the tool switches agent. A tool replaces `globalArgs`
-wholesale, so a `--model opus[1m]` pinned there does not follow the tool — but
-a **top-level `model:`** is inherited by a tool that sets none of its own, and
-is then appended as `--model` to whatever agent the tool selected. Give the
-tool its own `model:` (or its own `promptArgs`) whenever it changes agent.
+And the case validation cannot reject: a `reviewsPR` prompt that declares **no**
+`tool:` at all runs on the base config — i.e. on the model that wrote the code.
+The built-in review prompt is in exactly that shape, because tool names are
+yours and it cannot hard-code one. Config load therefore logs a warning naming
+the review prompt, the prompt feeding it and the shared agent. Give the review
+prompt a `tool:`; the warning is the only signal, since rejecting the config
+would take down every fleet that adopted the built-in prompt as-is.
+
+Watch the model when the tool switches agent. Anthropic model ids are not
+portable — handing `opus[1m]` to `gemini --acp` makes the run fail before the
+agent does any work (`Cannot apply --model "opus[1m]": …`). Both routes that
+used to leak the base's model into another agent's run are now closed
+automatically: a top-level `model:` field, and a `--model` left in inherited
+`globalArgs`/`promptArgs`, are dropped (with a warning) for a tool that selects
+a different `agent:` and names no model of its own. Still give the tool its own
+`model:` (or `promptArgs`) rather than relying on that — the drop leaves the
+agent on *its* default model, which is a choice you should be making.
 
 The run footer agentloop appends to every posted result names the agent and
 account that produced it, so which model wrote a given review is visible on

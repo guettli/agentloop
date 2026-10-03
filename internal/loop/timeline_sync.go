@@ -78,6 +78,14 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	// the block, so we fall back to no-cooldown and let the timeline-derived
 	// chip render as normal.
 	cd := r.effectiveCooldown(ctx)
+	// An issue queued behind a parked review lane is waiting too, but on nothing
+	// the loop-wide cooldown knows about — the park deliberately leaves dispatch
+	// alone so coding continues (issue #1411). Only the issues actually carrying
+	// the marker get the chip, and only when no real cooldown is in effect: a
+	// fleet-wide pause outranks one lane's.
+	if cd.Until.IsZero() && hasLabel(*issue, ReviewBlockedLabel) {
+		cd = r.effectiveReviewerHold(ctx)
+	}
 	// Force-top ui-link first so applyWaitStateNote's own force-top lands the
 	// wait-state block above it — the settled order is wait-state → ui-link →
 	// body → timeline (#900). Doing both blocks in one pass keeps the write

@@ -140,8 +140,14 @@ func waitingForAgentNext(segs []Segment, hasLoopLabel bool) bool {
 // the auth variant carries no timestamp because the backstop is not the
 // primary release signal (an operator reconnect is).
 func renderCooldownChip(cd waitStateCooldown) string {
-	if cd.Reason == cooldownReasonAuth {
+	switch cd.Reason {
+	case cooldownReasonAuth:
 		return "🔐 paused — Claude subscription needs re-authentication"
+	case cooldownReasonReviewerDown:
+		// No timestamp, for the auth variant's reason: the backstop is not the
+		// release signal — a review run that starts is — so a pinned deadline
+		// would read as a promise the loop has not made (issue #1411).
+		return "🔧 paused — the reviewing agent cannot start"
 	}
 	return fmt.Sprintf("🚦 paused — Anthropic quota resumes at %s", cd.Until.UTC().Format(time.RFC3339))
 }

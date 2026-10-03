@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 
 	"github.com/guettli/agentloop/internal/agent"
@@ -132,7 +133,105 @@ func (r *Repo) validate() error {
 				p.Name, p.CIPassLabel)
 		}
 	}
-	return r.validatePromptTools()
+	if err := r.validatePromptTools(); err != nil {
+		return err
+	}
+	r.warnSameAgentReview()
+	return nil
+}
+
+// warnSameAgentReview logs a finding when a reviewsPR prompt would run on the
+// same agent as the prompt that feeds it — i.e. when the reviewer is the model
+// that wrote the code, which docs/features.md rules out: "a review that quietly
+// ran on the model that wrote the code is worth less than no review".
+//
+// It is a warning, not a validation error, and both halves of that are
+// deliberate:
+//
+//   - A warning, because the built-in review prompt (internal/config/defaults/
+//     review.md) cannot declare a `tool:` — tool names are the operator's, not
+//     ours — so every repo that adopts the built-in prompt without adding its
+//     own tool lands in exactly this shape. Rejecting the config would take such
+//     a fleet down on upgrade; the fix is a config edit the operator has to make
+//     knowingly.
+//   - Here rather than in internal/doctor (issue #1411 planned it there),
+//     because a repo's prompts live in config-DB rows, not in a file the doctor
+//     can be pointed at. This is the one place that holds both the prompts and
+//     the acpx-config.
+func (r *Repo) warnSameAgentReview() {
+	var reviewers []*Prompt
+	for _, p := range r.Prompts {
+		if p.ReviewsPR {
+			reviewers = append(reviewers, p)
+		}
+	}
+	if len(reviewers) == 0 {
+		return
+	}
+	cfg, err := agent.ParseConfig([]byte(r.AcpxConfigYAML))
+	if err != nil {
+		// An absent or unparseable acpx-config is reported by validatePromptTools
+		// (when a prompt names a tool) and by the tick engine regardless. Staying
+		// quiet here keeps one fault to one message.
+		return
+	}
+	for _, p := range reviewers {
+		reviewAgent, err := promptAgent(cfg, p)
+		if err != nil {
+			continue
+		}
+		for _, feeder := range feedersOf(r.Prompts, p) {
+			codeAgent, err := promptAgent(cfg, feeder)
+			if err != nil || codeAgent != reviewAgent {
+				continue
+			}
+			slog.Warn("review prompt runs on the same agent as the prompt it reviews; the review is worth little",
+				"component", "config", "repo", r.Name, "reviewPrompt", p.Name, "codePrompt", feeder.Name,
+				"agent", reviewAgent, "reviewTool", p.Tool, "codeTool", feeder.Tool,
+				"remediation", "give the review prompt a tool: naming a different agent in this repo's acpx-config "+
+					"(see docs/features.md: a review that ran on the model that wrote the code is worth less than no review)")
+		}
+	}
+}
+
+// promptAgent names the agent binary a run of p would use: its tool's agent when
+// it declares a `tool:`, otherwise the acpx-config's base agent (which
+// ParseConfig always defaults, so this is never empty on a parsed config).
+func promptAgent(cfg *agent.Config, p *Prompt) (string, error) {
+	if p.Tool == "" {
+		return cfg.Agent, nil
+	}
+	resolved, err := cfg.ResolveTool(p.Tool)
+	if err != nil {
+		return "", err
+	}
+	return resolved.Agent, nil
+}
+
+// feedersOf returns the prompts that hand work to p: one whose ciPassLabel moves
+// an issue to p's input label (the review step's documented wiring — the code
+// prompt waits for CI, then hands the green PR to the reviewer), or one that
+// routes there directly. Self-references are skipped: a review prompt whose
+// changes-requested route points at its own input would otherwise compare
+// against itself.
+func feedersOf(prompts []*Prompt, p *Prompt) []*Prompt {
+	var out []*Prompt
+	for _, q := range prompts {
+		if q == p {
+			continue
+		}
+		if q.CIPassLabel == p.InputLabel {
+			out = append(out, q)
+			continue
+		}
+		for _, target := range q.Routes {
+			if target == p.InputLabel {
+				out = append(out, q)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // validatePromptTools checks every prompt's `tool:` against the tools declared
