@@ -210,7 +210,7 @@ func (s *Server) setupTokenEntryAllowed(w http.ResponseWriter, r *http.Request) 
 	}
 	if !claudeSetupTokenEnabled() {
 		slog.Warn("rejected a setup-token request: the experimental gate is closed", "component", "webui", "subsystem", "claude-auth",
-			"method", r.Method, "path", r.URL.Path, claudeSetupTokenGateEnvVar, os.Getenv(claudeSetupTokenGateEnvVar))
+			"method", r.Method, "path", r.URL.Path, "gate_value", os.Getenv(claudeSetupTokenGateEnvVar))
 		writeJSONError(w, http.StatusNotFound, "the long-lived setup-token auth mode is experimental and not enabled on this daemon "+
 			"(set "+claudeSetupTokenGateEnvVar+"="+claudeSetupTokenGateValue+" to enable it)")
 		return false

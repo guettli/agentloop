@@ -594,7 +594,7 @@ func TestPtyTailIsReadableAndRedacted(t *testing.T) {
 		"OAuth error: Invalid code\n" +
 		token + "\n"
 
-	tail := ptyTail(raw)
+	tail := ptyTail(raw, "")
 
 	if strings.Contains(tail, "\x1b") || strings.Contains(tail, "\x1b[") {
 		t.Errorf("the tail carries escape bytes: %q", tail)
@@ -623,26 +623,79 @@ func TestPtyTailIsReadableAndRedacted(t *testing.T) {
 // readable record — bounded by lines and by runes, cut without splitting a
 // multi-byte character.
 func TestPtyTailIsBounded(t *testing.T) {
+	// Long enough that eight of these lines exceed the rune cap -- otherwise the
+	// truncation branch never runs and the assertions below pass vacuously.
 	var sb strings.Builder
 	for i := range 40 {
-		fmt.Fprintf(&sb, "line %d: %s\n", i, strings.Repeat("ü", 60))
+		fmt.Fprintf(&sb, "line %d: %s END%d\n", i, strings.Repeat("ü", 300), i)
 	}
 
-	tail := ptyTail(sb.String())
+	tail := ptyTail(sb.String(), "")
 
 	if n := strings.Count(tail, " | ") + 1; n > ptyTailLines {
 		t.Errorf("kept %d lines, want at most %d", n, ptyTailLines)
 	}
-	if n := len([]rune(tail)); n > ptyTailMaxRunes {
-		t.Errorf("tail is %d runes, want at most %d", n, ptyTailMaxRunes)
+	if n := len([]rune(tail)); n != ptyTailMaxRunes {
+		t.Fatalf("tail is %d runes, want exactly the cap %d -- the cut did not fire", n, ptyTailMaxRunes)
 	}
 	if !utf8.ValidString(tail) {
 		t.Errorf("the rune cap split a character: %q", tail)
 	}
 	// The newest output is what explains a failure, so that is the end that
-	// survives the cut.
-	if !strings.Contains(tail, "line 39") {
+	// survives the cut -- and the oldest is what goes.
+	if !strings.Contains(tail, "END39") {
 		t.Errorf("the newest line was cut: %q", tail)
+	}
+	if strings.Contains(tail, "END30") {
+		t.Errorf("the cut kept the oldest end instead of the newest: %q", tail)
+	}
+}
+
+// TestPtyTailHidesTheSubmittedCode: the pty echoes the authorization code back
+// into the buffer, and secretRE cannot match it -- "#" is outside its alphabet,
+// so each half is matched alone and a half under 40 characters survives. Both
+// the known value and the pattern must hide it (#1449).
+func TestPtyTailHidesTheSubmittedCode(t *testing.T) {
+	const code = "3f8e9b2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b#st"
+
+	// Proof the scrubbing is load-bearing rather than shadowed by redact(): the
+	// generic redaction leaves this value completely untouched.
+	if redact(code) != code {
+		t.Fatalf("secretRE now redacts %q on its own — this test no longer proves anything", code)
+	}
+
+	// The shape the real flow produces: the prompt, then the echo of the code.
+	tail := ptyTail("Paste code here if prompted > "+code+"\n", code)
+
+	for _, leak := range []string{code, "3f8e9b2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b", "0c1d2e3f4a5b"} {
+		if strings.Contains(tail, leak) {
+			t.Errorf("the tail carries the code (%q): %q", leak, tail)
+		}
+	}
+	if !strings.Contains(tail, "Paste code here") {
+		t.Errorf("scrubbing ate the diagnostic text: %q", tail)
+	}
+
+	// And with no code to scrub by value, the pattern alone must still catch an
+	// echo -- a flow can fail before the caller knows what was submitted.
+	if blind := ptyTail("> ac_0123456789abcdef#AbCdEf0123456789\n", ""); strings.Contains(blind, "ac_0123456789abcdef") {
+		t.Errorf("the pattern missed an unscrubbed echo: %q", blind)
+	}
+}
+
+// TestPtyTailHidesAWrappedToken: a token the pty wrapped across two lines used
+// to leak its tail -- secretRE cannot match across the newline, so it redacted
+// only the first half (#1449 review).
+func TestPtyTailHidesAWrappedToken(t *testing.T) {
+	const token = "sk-ant-oat01-AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH_iiii-jjjj"
+
+	tail := ptyTail(token[:30]+"\n"+token[30:]+"\n", "")
+
+	if strings.Contains(tail, token[30:]) {
+		t.Errorf("the wrapped half of the token leaked: %q", tail)
+	}
+	if strings.Contains(tail, token[:24]) {
+		t.Errorf("the first half of the token leaked: %q", tail)
 	}
 }
 
