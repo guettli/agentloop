@@ -420,7 +420,11 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 	ciGates := h.s.cfg.Data.ciGatesFor(loop)
 	agentLabels := h.s.cfg.Data.agentLabelsForLoop(loop)
 	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
-		Issue:     toAPIIssueView(d.IssueView, ciGates[d.Prompt], agentLabels),
+		Issue: toAPIIssueView(d.IssueView, ciGates[d.Prompt], agentLabels),
+		// The full markdown rides here, not on IssueView: this endpoint serves
+		// one issue, while IssueView is marshalled once per issue by the list
+		// endpoint and the SSE event stream. See apiv1.IssueView.BodyPreview.
+		Body:      d.Body,
 		Runs:      runs,
 		TotalRuns: int32(d.TotalRuns),
 		Timeline:  timeline,
@@ -848,6 +852,52 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 	}
 }
 
+// bodyPreviewMaxRunes caps the one-line preview carried on apiv1.IssueView.
+// 140 matches what the SPA used to truncate to client-side, so moving the work
+// to the server does not change what a loop-view row renders.
+const bodyPreviewMaxRunes = 140
+
+// bodyPreview reduces an issue body to the single line the loop-view row shows:
+// the first non-empty line that is not an HTML comment, with leading markdown
+// heading/quote/list markers stripped, capped at bodyPreviewMaxRunes.
+//
+// This is a port of the bodyPreview() the SPA ran over the full body it used to
+// receive (frontend/src/routes/LoopIssues.svelte). It moved server-side so the
+// full markdown stops being marshalled once per issue by the list endpoint and
+// the SSE event stream -- ~6.7 GB of encoding/json.Marshal per 45 minutes of
+// daemon uptime, plus the bandwidth of shipping every plan to the browser on
+// every render (issue #1451).
+//
+// Two deliberate differences from the TypeScript it replaces, both of which a
+// reviewer should see rather than discover:
+//
+//   - Truncation counts RUNES where the TypeScript counted UTF-16 code units.
+//     Slicing bytes or code units can split a multi-byte character and emit
+//     invalid UTF-8 into the JSON payload.
+//   - A line that is ONLY markers (a "---" horizontal rule, a bare "#") no
+//     longer blanks the preview. The TypeScript picked the first non-empty
+//     line, stripped its markers, and returned the empty result; this skips to
+//     the next line with prose on it. Agent-written plans do open with a rule
+//     often enough that the old behaviour showed an empty preview for them.
+func bodyPreview(body string) string {
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "<!--") {
+			continue
+		}
+		line = strings.TrimLeft(line, "#>-*")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if r := []rune(line); len(r) > bodyPreviewMaxRunes {
+			return string(r[:bodyPreviewMaxRunes-3]) + "\u2026"
+		}
+		return line
+	}
+	return ""
+}
+
 func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool) apiv1.IssueView {
 	labels := v.Labels
 	if labels == nil {
@@ -863,7 +913,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool
 		Prompt:                 v.Prompt,
 		Title:                  v.Title,
 		Labels:                 labels,
-		Body:                   v.Body,
+		BodyPreview:            bodyPreview(v.Body),
 		HasLock:                v.HasLock,
 		LockLive:               v.LockLive,
 		LockPID:                int32(v.LockPID),

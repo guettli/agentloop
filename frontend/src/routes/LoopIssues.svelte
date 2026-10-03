@@ -341,17 +341,6 @@
   // has some prose context beyond labels/prompt. Leading markdown decoration
   // is stripped; the result is truncated so a long opening paragraph does not
   // dominate the row.
-  function bodyPreview(body: string): string {
-    if (!body) return "";
-    const line = body
-      .split("\n")
-      .map((l) => l.trim())
-      .find((l) => l.length > 0 && !l.startsWith("<!--"));
-    if (!line) return "";
-    const stripped = line.replace(/^[#>\-*]+\s*/, "");
-    return stripped.length > 140 ? stripped.slice(0, 137) + "…" : stripped;
-  }
-
   // prBadgeClass maps a PR's lifecycle state to a shared .badge.<colour>
   // class so open/merged/closed PRs are visually distinct at a glance.
   // Empty (mirror has not synced the PR yet) falls back to the grey used
@@ -509,7 +498,6 @@
       {#each issues as iv (iv.number)}
         {@const st = statusOf(iv)}
         {@const loopLabel = iv.labels.find((l) => l.startsWith("loop/"))}
-        {@const preview = bodyPreview(iv.body)}
         <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number))}>
           <td>{iv.number}</td>
           <td>
@@ -519,7 +507,7 @@
               {#if iv.labels.includes("Urgent")}<span class="badge amber">Urgent</span>{/if}
               {#if iv.prompt && iv.title}<span class="muted">{iv.prompt}</span>{/if}
             </div>
-            {#if preview}<div class="preview muted">{preview}</div>{/if}
+            {#if iv.bodyPreview}<div class="preview muted">{iv.bodyPreview}</div>{/if}
           </td>
           <td class="pr-cell">
             {#if iv.planPRNumber}

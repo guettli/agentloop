@@ -3194,7 +3194,7 @@ components:
         - hasPlanDiff
         - hasSession
         - labels
-        - body
+        - bodyPreview
         - title
         - stub
         - blockedReason
@@ -3337,11 +3337,22 @@ components:
             no forge mirror is available (e.g. `agentloop serve`, or a fresh
             pod before the first sync). The SPA reads it to show
             state-appropriate action buttons.
-        body:
+        bodyPreview:
           type: string
           description: |
-            The issue's current body markdown (the plan lives here). Empty when
-            no forge mirror is available.
+            One-line preview of the issue body, for the loop-view row. The
+            first non-empty line that is not an HTML comment, with leading
+            markdown list/heading/quote markers stripped, capped at 140
+            characters (longer previews end in a horizontal ellipsis). Empty
+            when no forge mirror is available or the body has no prose.
+
+            Deliberately NOT the full body. The list endpoint and the SSE
+            issue events both marshal one of these per issue, so carrying the
+            whole plan markdown here cost ~6.7 GB of `encoding/json.Marshal`
+            per 45 minutes of daemon uptime plus the bandwidth of shipping
+            every plan to the browser on every render (issue #1451). The full
+            markdown is on `IssueDetail.body`, which is fetched for one issue
+            at a time.
         stub:
           type: boolean
           description: |
@@ -3402,10 +3413,16 @@ components:
         is the per-issue history of label and run events, classified by what
         the issue was waiting on at each step (issue #502).
       additionalProperties: false
-      required: [issue, runs, totalRuns, timeline]
+      required: [issue, body, runs, totalRuns, timeline]
       properties:
         issue:
           $ref: "#/components/schemas/IssueView"
+        body:
+          type: string
+          description: |
+            The issue's current body markdown (the plan lives here). Empty when
+            no forge mirror is available. Lives here rather than on `IssueView`
+            because only this endpoint needs it: see `IssueView.bodyPreview`.
         runs:
           type: array
           items:

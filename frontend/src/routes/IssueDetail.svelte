@@ -72,7 +72,7 @@
   // The planning prompt puts open questions in a `## Questions` list at the
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
-  let extracted = $derived(extractQuestions(detail?.issue.body ?? ""));
+  let extracted = $derived(extractQuestions(detail?.body ?? ""));
   // The forge repo HTML root, recovered from the issue URL (built server-side
   // as <repoURL>/issues/<number>). Passed to renderMarkdown so bare `#NNN`
   // references in the body become hyperlinks to the forge (issue #986).

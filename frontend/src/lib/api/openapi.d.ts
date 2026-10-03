@@ -1900,10 +1900,21 @@ export interface components {
              */
             labels: string[];
             /**
-             * @description The issue's current body markdown (the plan lives here). Empty when
-             *     no forge mirror is available.
+             * @description One-line preview of the issue body, for the loop-view row. The
+             *     first non-empty line that is not an HTML comment, with leading
+             *     markdown list/heading/quote markers stripped, capped at 140
+             *     characters (longer previews end in a horizontal ellipsis). Empty
+             *     when no forge mirror is available or the body has no prose.
+             *
+             *     Deliberately NOT the full body. The list endpoint and the SSE
+             *     issue events both marshal one of these per issue, so carrying the
+             *     whole plan markdown here cost ~6.7 GB of `encoding/json.Marshal`
+             *     per 45 minutes of daemon uptime plus the bandwidth of shipping
+             *     every plan to the browser on every render (issue #1451). The full
+             *     markdown is on `IssueDetail.body`, which is fetched for one issue
+             *     at a time.
              */
-            body: string;
+            bodyPreview: string;
             /**
              * @description True when this row was first written by the webhook layer before
              *     any tick adopted the issue (no agent.lock, no runs, no prompt).
@@ -1964,6 +1975,12 @@ export interface components {
          */
         IssueDetail: {
             issue: components["schemas"]["IssueView"];
+            /**
+             * @description The issue's current body markdown (the plan lives here). Empty when
+             *     no forge mirror is available. Lives here rather than on `IssueView`
+             *     because only this endpoint needs it: see `IssueView.bodyPreview`.
+             */
+            body: string;
             runs: components["schemas"]["RunView"][];
             /** Format: int32 */
             totalRuns: number;
