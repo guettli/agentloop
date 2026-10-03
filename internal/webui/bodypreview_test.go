@@ -1,6 +1,10 @@
 package webui
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 // TestBodyPreview pins the behaviour ported from the SPA's client-side
 // bodyPreview() (issue #1451), including the two places this deliberately
@@ -29,6 +33,16 @@ func TestBodyPreview(t *testing.T) {
 		// reach the second "-"), so the remaining "-" is part of the text.
 		{"marker run stops at the first space", "#> - mixed", "- mixed"},
 		{"inner whitespace kept", "  a  b  ", "a  b"},
+		{"crlf line ending", "a\r\nb", "a"},
+		{"tab after marker", "#\thello", "hello"},
+		// Again the marker run cannot cross the space, so only the first ">"
+		// is stripped -- matching the TypeScript.
+		{"nested quote markers", "> > x", "> x"},
+		{"list marker then dash", "- - a", "- a"},
+		// Both this and the TypeScript strip a leading "*" as a list marker, so
+		// markdown emphasis gets mangled. Pinned as a known wart rather than
+		// silently changed: fixing it is a rendering change of its own.
+		{"emphasis is mangled, as before", "**emphasis** text", "emphasis** text"},
 		// Deliberate difference 1: a marker-only line no longer blanks the
 		// preview; the TypeScript returned "" here.
 		{"horizontal rule skips to prose", "---\nactual plan text", "actual plan text"},
@@ -46,21 +60,30 @@ func TestBodyPreview(t *testing.T) {
 	}
 }
 
-// Deliberate difference 2: truncation is rune-based, so it never splits a
-// multi-byte character into invalid UTF-8.
-func TestBodyPreviewTruncatesOnRuneBoundaries(t *testing.T) {
-	in := ""
-	for range 200 {
-		in += "ä" // 2 bytes, 1 rune
+// TestBodyPreviewCountsRunesNotUTF16Units pins the first documented divergence
+// from the TypeScript. It needs an ASTRAL character to say anything: "ä" is one
+// rune AND one UTF-16 code unit, so a test built on it passes identically under
+// both semantics and pins nothing. An emoji is two UTF-16 units, so the old JS
+// `.length > 140` tripped at 70 emoji where this keeps 140.
+func TestBodyPreviewCountsRunesNotUTF16Units(t *testing.T) {
+	// 140 runes = 280 UTF-16 units. The TypeScript truncated here; this must not.
+	in := strings.Repeat("\U0001F600", 140)
+	if got := bodyPreview(in); got != in {
+		t.Errorf("140 runes should pass through untruncated, got %d runes",
+			utf8.RuneCountInString(got))
 	}
-	got := bodyPreview(in)
-	wantRunes := 137 + 1 // 137 kept + the ellipsis
-	if n := len([]rune(got)); n != wantRunes {
-		t.Errorf("got %d runes, want %d", n, wantRunes)
+	// 141 runes must truncate to 137 kept + one ellipsis rune.
+	got := bodyPreview(strings.Repeat("\U0001F600", 141))
+	if n := utf8.RuneCountInString(got); n != 138 {
+		t.Errorf("got %d runes, want 138 (137 + ellipsis)", n)
 	}
-	for i, r := range got {
-		if r == '�' {
-			t.Fatalf("invalid UTF-8 produced at byte %d: %q", i, got)
-		}
+	if !strings.HasSuffix(got, "\u2026") {
+		t.Errorf("truncated preview should end in U+2026, got %q", got)
+	}
+	// The point of counting runes: never emit a split character. Checked with
+	// utf8.ValidString rather than scanning for U+FFFD, which ranging a string
+	// yields only for already-invalid input and so could never fail here.
+	if !utf8.ValidString(got) {
+		t.Errorf("truncation produced invalid UTF-8: %q", got)
 	}
 }

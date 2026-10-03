@@ -337,10 +337,8 @@
     return () => window.clearInterval(id);
   });
 
-  // bodyPreview returns a single-line snippet of the issue body so each row
-  // has some prose context beyond labels/prompt. Leading markdown decoration
-  // is stripped; the result is truncated so a long opening paragraph does not
-  // dominate the row.
+  // The row's one-line body snippet now arrives as iv.bodyPreview, computed
+  // server-side (issue #1451) so a row no longer carries the whole plan.
   // prBadgeClass maps a PR's lifecycle state to a shared .badge.<colour>
   // class so open/merged/closed PRs are visually distinct at a glance.
   // Empty (mirror has not synced the PR yet) falls back to the grey used

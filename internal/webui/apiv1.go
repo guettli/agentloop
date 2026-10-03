@@ -420,11 +420,7 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 	ciGates := h.s.cfg.Data.ciGatesFor(loop)
 	agentLabels := h.s.cfg.Data.agentLabelsForLoop(loop)
 	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
-		Issue: toAPIIssueView(d.IssueView, ciGates[d.Prompt], agentLabels),
-		// The full markdown rides here, not on IssueView: this endpoint serves
-		// one issue, while IssueView is marshalled once per issue by the list
-		// endpoint and the SSE event stream. See apiv1.IssueView.BodyPreview.
-		Body:      d.Body,
+		Issue:     toAPIIssueView(d.IssueView, ciGates[d.Prompt], agentLabels),
 		Runs:      runs,
 		TotalRuns: int32(d.TotalRuns),
 		Timeline:  timeline,
@@ -862,11 +858,9 @@ const bodyPreviewMaxRunes = 140
 // heading/quote/list markers stripped, capped at bodyPreviewMaxRunes.
 //
 // This is a port of the bodyPreview() the SPA ran over the full body it used to
-// receive (frontend/src/routes/LoopIssues.svelte). It moved server-side so the
-// full markdown stops being marshalled once per issue by the list endpoint and
-// the SSE event stream -- ~6.7 GB of encoding/json.Marshal per 45 minutes of
-// daemon uptime, plus the bandwidth of shipping every plan to the browser on
-// every render (issue #1451).
+// receive (frontend/src/routes/LoopIssues.svelte), moved server-side so a row
+// no longer needs the whole plan markdown to render a one-line label
+// (issue #1451).
 //
 // Two deliberate differences from the TypeScript it replaces, both of which a
 // reviewer should see rather than discover:
@@ -879,6 +873,11 @@ const bodyPreviewMaxRunes = 140
 //     line, stripped its markers, and returned the empty result; this skips to
 //     the next line with prose on it. Agent-written plans do open with a rule
 //     often enough that the old behaviour showed an empty preview for them.
+//   - Whitespace trimming follows Go's unicode.IsSpace rather than JavaScript's
+//     String.trim(). The two disagree on exactly two code points: U+FEFF
+//     (ZWNBSP) which JS trims and Go does not, and U+0085 (NEL) which Go trims
+//     and JS does not. Both only matter for a body whose first line consists of
+//     one of them, which is why this is noted rather than worked around.
 func bodyPreview(body string) string {
 	for line := range strings.SplitSeq(body, "\n") {
 		line = strings.TrimSpace(line)
@@ -890,8 +889,24 @@ func bodyPreview(body string) string {
 		if line == "" {
 			continue
 		}
-		if r := []rune(line); len(r) > bodyPreviewMaxRunes {
-			return string(r[:bodyPreviewMaxRunes-3]) + "\u2026"
+		// Cut at 137 and append one ellipsis rune, so a truncated preview is
+		// 138 runes. The 137 is inherited from the TypeScript, which appended a
+		// three-character "..." before it became a single U+2026; kept so the
+		// rendered width does not change.
+		//
+		// Walks rune boundaries instead of building []rune(line): a single-line
+		// machine-written paragraph can be tens of kilobytes, and converting it
+		// whole would allocate 4 bytes per rune on a path the event poller runs
+		// for every issue -- the same waste this function exists to remove.
+		cut, n := -1, 0
+		for i := range line {
+			if n == bodyPreviewMaxRunes-3 {
+				cut = i
+			}
+			n++
+			if n > bodyPreviewMaxRunes {
+				return line[:cut] + "\u2026"
+			}
 		}
 		return line
 	}
@@ -913,6 +928,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool
 		Prompt:                 v.Prompt,
 		Title:                  v.Title,
 		Labels:                 labels,
+		Body:                   v.Body,
 		BodyPreview:            bodyPreview(v.Body),
 		HasLock:                v.HasLock,
 		LockLive:               v.LockLive,

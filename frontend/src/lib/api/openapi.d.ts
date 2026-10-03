@@ -1900,19 +1900,21 @@ export interface components {
              */
             labels: string[];
             /**
-             * @description One-line preview of the issue body, for the loop-view row. The
-             *     first non-empty line that is not an HTML comment, with leading
-             *     markdown list/heading/quote markers stripped, capped at 140
-             *     characters (longer previews end in a horizontal ellipsis). Empty
-             *     when no forge mirror is available or the body has no prose.
+             * @description The issue's current body markdown (the plan lives here). Empty when
+             *     no forge mirror is available.
+             */
+            body: string;
+            /**
+             * @description One-line preview of the issue body, for the loop-view row: the
+             *     first non-empty line that is not an HTML comment, with one leading
+             *     run of markdown heading/quote/list markers stripped, capped at 140
+             *     runes (a truncated preview ends in a horizontal ellipsis and is
+             *     therefore 138). Empty when no forge mirror is available or the body
+             *     has no prose.
              *
-             *     Deliberately NOT the full body. The list endpoint and the SSE
-             *     issue events both marshal one of these per issue, so carrying the
-             *     whole plan markdown here cost ~6.7 GB of `encoding/json.Marshal`
-             *     per 45 minutes of daemon uptime plus the bandwidth of shipping
-             *     every plan to the browser on every render (issue #1451). The full
-             *     markdown is on `IssueDetail.body`, which is fetched for one issue
-             *     at a time.
+             *     Added so a row does not have to carry the whole plan markdown to
+             *     render a one-line label. `body` stays for now because `v1` is
+             *     frozen; it is marked deprecated and goes away in `v2`.
              */
             bodyPreview: string;
             /**
@@ -1975,12 +1977,6 @@ export interface components {
          */
         IssueDetail: {
             issue: components["schemas"]["IssueView"];
-            /**
-             * @description The issue's current body markdown (the plan lives here). Empty when
-             *     no forge mirror is available. Lives here rather than on `IssueView`
-             *     because only this endpoint needs it: see `IssueView.bodyPreview`.
-             */
-            body: string;
             runs: components["schemas"]["RunView"][];
             /** Format: int32 */
             totalRuns: number;
