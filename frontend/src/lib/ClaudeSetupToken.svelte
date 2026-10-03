@@ -51,6 +51,17 @@
   const estimated = $derived(expiryIsEstimated(status));
   const enabled = $derived(status?.setupTokenEnabled ?? false);
 
+  // The alert sits at the top of a card that is taller than a phone screen,
+  // while both submit buttons are at the bottom. A rejected paste therefore
+  // rendered its error where the operator could not see it, and the only
+  // visible effect of pressing the button was the field emptying — reported,
+  // accurately, as "nothing happens" (#1449). Bring the alert to the operator.
+  let errorEl: HTMLDivElement | undefined = $state();
+  $effect(() => {
+    if (!error || !errorEl) return;
+    errorEl.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  });
+
   function fmtDate(iso: string | undefined): string {
     if (!iso) return "unknown";
     const d = new Date(iso);
@@ -58,7 +69,10 @@
   }
 
   async function save() {
-    if (!token.trim()) return;
+    if (!token.trim()) {
+      error = "Paste the token `claude setup-token` printed (sk-ant-oat01…) first.";
+      return;
+    }
     error = "";
     phase = "saving";
     try {
@@ -70,7 +84,11 @@
       await refreshClaudeAuth();
       phase = "done";
     } catch (e) {
-      token = "";
+      // Keep the pasted token on failure. The common rejections are a mistyped
+      // expiry or a clipboard that wrapped the token across lines, and wiping
+      // the field cost a re-paste on the device least able to afford one — on
+      // top of hiding that anything had happened at all (#1449). It is still
+      // cleared on success, on Remove and on Cancel.
       error = e instanceof ApiError ? e.message : String(e);
       phase = "idle";
     }
@@ -93,7 +111,10 @@
   }
 
   async function submitCode() {
-    if (!code.trim()) return;
+    if (!code.trim()) {
+      error = "Paste the authorization code from the sign-in page first.";
+      return;
+    }
     error = "";
     phase = "submitting";
     try {
@@ -171,7 +192,7 @@
     {/if}
 
     {#if error}
-      <div class="error" role="alert">{error}</div>
+      <div class="error" role="alert" bind:this={errorEl}>{error}</div>
     {/if}
 
     {#if phase === "done"}
