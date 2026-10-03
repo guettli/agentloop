@@ -110,9 +110,23 @@ the session lapses" with one rotation a year.
 It is **experimental and not the recommended path**. The card renders —
 and its endpoints answer — only when the daemon sets
 `AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental`; otherwise it is absent
-entirely. Minting needs a browser and a one-time consent, so the operator
-runs `claude setup-token` themselves and pastes the result; the daemon
-cannot do it for them.
+entirely.
+
+Minting always needs a browser and a one-time consent — that part cannot
+be automated — but the card offers two ways to get through it:
+
+- **Mint on the daemon** (preferred). The daemon runs
+  `claude setup-token` under a pty, the same way the reconnect flow drives
+  `claude auth login`: it hands you the Anthropic sign-in link and takes
+  the authorization code back. The minted token is never displayed, so it
+  does not pass through a clipboard or a terminal scrollback — and where
+  the CLI prints a "valid for …" line, that gives the stored expiry a real
+  source instead of an estimate (if it does not, the expiry falls back to
+  the labelled estimate and nothing else changes).
+- **Paste one you minted elsewhere.** Run the command wherever you have a
+  browser and paste the token. Slightly worse on both counts, but it
+  cannot fail for environmental reasons, so it is the path that always
+  works.
 
 What changes in the UI while a token is active:
 
@@ -125,11 +139,12 @@ What changes in the UI while a token is active:
 - The expiring-soon window is **30 days**, not 7: rotating needs a
   browser and a subscription login, so the heads-up has to be long enough
   to schedule the chore.
-- An expiry marked **estimated** was never confirmed by anyone — the CLI
-  does not print one, so it is mint-time plus a year. Such a token can
-  lapse earlier with no warning, which is why the label is shown rather
-  than implied. Entering the date Anthropic showed you replaces the
-  guess.
+- An expiry marked **estimated** was never confirmed by anyone: it is
+  mint-time plus a year, and such a token can lapse earlier with no
+  warning at all, which is why the label is shown rather than implied.
+  Minting on the daemon avoids it — the CLI reports the validity of the
+  credential it just created — and so does typing in the date Anthropic
+  showed you when pasting.
 
 `authHold` stays mode-independent: it reports that runs are failing right
 now, which is the honest signal regardless of which credential they were

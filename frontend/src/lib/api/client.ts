@@ -526,6 +526,19 @@ export const api = {
   removeClaudeSetupToken: () =>
     request<ClaudeAuthStatus>("DELETE", "/api/v1/claude-auth/setup-token"),
 
+  // Minting a setup-token from the daemon instead of pasting one
+  // (internal/webui/claudesetuptokenmint.go). Same two-step shape as the
+  // reconnect flow — start returns the authorize URL, then the pasted code
+  // completes it — but it drives `claude setup-token`, so the operator needs no
+  // claude binary of their own and the stored expiry comes from the CLI rather
+  // than from an estimate. Behind the same experimental gate as the paste calls.
+  startClaudeSetupTokenMint: () =>
+    request<{ url: string }>("POST", "/api/v1/claude-auth/setup-token/start"),
+  submitClaudeSetupTokenMintCode: (code: string) =>
+    request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/setup-token/code", {
+      code,
+    }),
+
   // Gemini reconnect (internal/webui/geminiauth.go). getGeminiAuth powers the
   // page; setGeminiAuthKey stores + validates a pasted AI Studio API key;
   // disconnectGeminiAuth removes it.

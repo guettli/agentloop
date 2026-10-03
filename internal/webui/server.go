@@ -540,12 +540,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
 
-	// Long-lived setup-token auth (issue #1352), EXPERIMENTAL: both verbs 404
-	// unless the daemon opts in via AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental.
-	// One handler for both so the gate and the auth check cannot drift apart
-	// between them. See claudesetuptoken.go.
+	// Long-lived setup-token auth (issue #1352), EXPERIMENTAL: every one of these
+	// 404s unless the daemon opts in via AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental.
+	// They all route through setupTokenEntryAllowed so the gate and the auth check
+	// cannot drift apart between them. The first two are the paste path
+	// (claudesetuptoken.go); the two under /setup-token/ drive `claude setup-token`
+	// under a pty to mint one (claudesetuptokenmint.go).
 	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token", s.handleClaudeSetupToken)
 	s.mux.HandleFunc("DELETE /api/v1/claude-auth/setup-token", s.handleClaudeSetupToken)
+	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token/start", s.handleClaudeSetupTokenMintStart)
+	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token/code", s.handleClaudeSetupTokenMintCode)
 
 	// Gemini reconnect: hand-registered exact paths (not codegen'd), mirroring
 	// claude-auth. Gemini has no scriptable OAuth, so this manages the API key
