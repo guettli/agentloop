@@ -859,11 +859,15 @@ func decodeAuthCode(w http.ResponseWriter, r *http.Request) (string, bool) {
 		Code string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
+			"path", r.URL.Path, "reason", "request body is not valid JSON")
 		writeJSONError(w, http.StatusBadRequest, "request body is not valid JSON")
 		return "", false
 	}
 	code := strings.TrimSpace(req.Code)
 	if code == "" {
+		slog.Warn("rejected an authorization code submission", "component", "webui", "subsystem", "claude-auth",
+			"path", r.URL.Path, "reason", "code is required")
 		writeJSONError(w, http.StatusBadRequest, "code is required")
 		return "", false
 	}
