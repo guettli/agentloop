@@ -380,14 +380,13 @@ func (r *mirrorRegistry) sharedStore() (*forgemirror.Store, error) {
 			return
 		}
 		r.store = st
-		// Close the shared database when the daemon context ends, so WAL is
-		// checkpointed on a clean shutdown instead of left for recovery.
-		go func() {
-			<-r.ctx.Done()
-			if err := st.Close(); err != nil {
-				slog.Warn("closing the shared mirror database failed", "component", "forgemirror", "err", err)
-			}
-		}()
+		// Deliberately NO ctx-done closer here. An earlier version spawned one
+		// "so WAL is checkpointed on shutdown", but `defer mirrors.Close()` in
+		// the daemon already does that at the right point in the unwind. The
+		// goroutine only added a race: it closed the database the instant ctx
+		// was cancelled, concurrently with the webui's graceful drain, the
+		// in-flight-run drain and eleven reconcilers mid-transaction, handing
+		// them "sql: database is closed" where they used to get their data.
 		// Import before any loop reads: the legacy files are left in place, so
 		// this is replayable and a rollback needs no data move. A failure here
 		// is logged, not fatal -- the affected loops just start cold.
@@ -810,16 +809,20 @@ func resyncJitter(name string) time.Duration {
 	return time.Duration(h.Sum32()%uint32(resyncJitterWindow.Milliseconds())) * time.Millisecond
 }
 
-// Close closes every open mirror DB.
+// Close releases the shared mirror database. Called from the daemon's defer
+// on shutdown, which is the right point in the unwind: closing earlier would
+// cut off readers that are still draining.
 func (r *mirrorRegistry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for name, lm := range r.loops {
-		if lm.mirror != nil {
-			if err := lm.mirror.Close(); err != nil {
-				slog.ErrorContext(r.ctx, "close failed", "component", "forgemirror", "loop", name, "err", err)
-			}
-		}
+	// ONE database now, so one Close -- not one per loop. Closing per handle
+	// would close the shared file on the first iteration and leave the other
+	// ten loops reading a closed database (issue #1452).
+	if r.store == nil {
+		return
+	}
+	if err := r.store.Close(); err != nil {
+		slog.ErrorContext(r.ctx, "closing the shared mirror database failed", "component", "forgemirror", "err", err)
 	}
 }
 

@@ -111,11 +111,10 @@ var (
 
 func cachedCondClient(t *testing.T) (*CachedClient, *condStub, *forgemirror.Mirror) {
 	t.Helper()
-	m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(t, filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
 	under := newCondStub()
 	return NewCachedClient(under, m), under, m
 }
@@ -525,11 +524,10 @@ func TestFetchIssuesByLabelConditionalPersistsAndSkipsOn304(t *testing.T) {
 // in-memory slot as an empty result. Instead the first post-restart call is a
 // plain GET that repopulates the slot.
 func TestListWorkflowRunsNoStaleETagAfterRestart(t *testing.T) {
-	m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(t, filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
 	base := time.Unix(1_700_000_000, 0)
 
 	// First process: seed the cache and persist the ETag.

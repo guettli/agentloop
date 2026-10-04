@@ -12,7 +12,7 @@ import (
 func seedLegacyLoop(t *testing.T, dataDir, loop string, issueNum int, title string) {
 	t.Helper()
 	dir := filepath.Join(dataDir, loop)
-	if err := mkdirAll(dir); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	db := newV5LegacyDB(t, filepath.Join(dir, "forge.db"))
@@ -56,12 +56,6 @@ func newV5LegacyDB(t *testing.T, path string) *sql.DB {
 	}
 	return db
 }
-
-func mkdirAll(dir string) error { return os.MkdirAll(dir, 0o755) }
-
-func osMkdirAll(dir string) error { return os.MkdirAll(dir, 0o755) }
-
-func writeFile(path string, b []byte) error { return os.WriteFile(path, b, 0o644) }
 
 // TestImportPerLoopFiles is the migration's correctness test: two legacy files
 // with OVERLAPPING identifiers must land in the shared database separated by
@@ -154,10 +148,10 @@ func TestImportPerLoopFilesSkipsUnreadable(t *testing.T) {
 	dataDir := t.TempDir()
 	seedLegacyLoop(t, dataDir, loopA, 7, "A title")
 	bad := filepath.Join(dataDir, loopB)
-	if err := osMkdirAll(bad); err != nil {
+	if err := os.MkdirAll(bad, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeFile(filepath.Join(bad, "forge.db"), []byte("this is not a database")); err != nil {
+	if err := os.WriteFile(filepath.Join(bad, "forge.db"), []byte("this is not a database"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	st, err := OpenStore(filepath.Join(dataDir, "forge.db"))
@@ -170,5 +164,47 @@ func TestImportPerLoopFilesSkipsUnreadable(t *testing.T) {
 	}
 	if _, err := st.Loop(loopA).GetIssue(7); err != nil {
 		t.Errorf("the good loop was not imported: %v", err)
+	}
+}
+
+// TestImportRetriesAfterAFailedLoop is the regression test for the marker bug:
+// the marker used to be ONE global row written after the whole pass regardless
+// of failures, so a transient error on one legacy file permanently marked that
+// loop imported-with-nothing -- its comments, label events and etags gone with
+// no retry. It is now per loop and written inside that loop's transaction.
+func TestImportRetriesAfterAFailedLoop(t *testing.T) {
+	dataDir := t.TempDir()
+	seedLegacyLoop(t, dataDir, loopA, 7, "A title")
+	bad := filepath.Join(dataDir, loopB)
+	if err := os.MkdirAll(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(bad, "forge.db")
+	if err := os.WriteFile(badPath, []byte("not a database"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := OpenStore(filepath.Join(dataDir, "forge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := ImportPerLoopFiles(st, dataDir, []string{loopA, loopB}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repair the file the way an operator would, then re-run: the failed loop
+	// must still be retried, while the one that succeeded is not re-imported.
+	if err := os.Remove(badPath); err != nil {
+		t.Fatal(err)
+	}
+	seedLegacyLoop(t, dataDir, loopB, 9, "B title")
+	if err := ImportPerLoopFiles(st, dataDir, []string{loopA, loopB}); err != nil {
+		t.Fatal(err)
+	}
+	if iss, err := st.Loop(loopB).GetIssue(9); err != nil {
+		t.Errorf("the loop that failed first time was never retried: %v", err)
+	} else if iss.Title != "B title" {
+		t.Errorf("retried import brought the wrong row: %+v", iss)
 	}
 }

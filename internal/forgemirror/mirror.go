@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,17 +40,41 @@ const openPragmas = "?_pragma=journal_mode(wal)&_pragma=foreign_keys(on)&_pragma
 // handle shape is deliberate -- it kept the ~45 call sites unchanged while the
 // storage went from a file per loop to one file for all of them.
 type Mirror struct {
-	db         *sql.DB
-	loop       string
-	now        func() time.Time
-	metrics    Metrics   // nil-tolerant; set via AttachMetrics
-	lastVacuum time.Time // gates Compact's VACUUM to once per vacuumInterval
+	db      *sql.DB
+	loop    string
+	store   *Store // file-scoped state shared by every handle (see vacuumDue)
+	now     func() time.Time
+	metrics Metrics // nil-tolerant; set via AttachMetrics
 }
 
 // Store is the shared mirror database: one file holding every loop's rows.
 // Hand it to Loop to get the per-loop handle the rest of the package speaks.
+//
+// It also owns the state that is about the FILE rather than about one loop.
+// That distinction matters: lastVacuum used to live on the per-loop handle,
+// which was correct when each loop had its own file and became a bug the
+// moment they shared one. VACUUM rewrites the whole database, so eleven
+// per-loop handles each believing "I have not vacuumed this interval" meant
+// eleven full-file VACUUMs, each taking an EXCLUSIVE lock that stalls every
+// other loop's reads and writes through the shared connection.
 type Store struct {
 	db *sql.DB
+
+	vacuumMu   sync.Mutex
+	lastVacuum time.Time
+}
+
+// vacuumDue reports whether a whole-file VACUUM is due, and claims the slot if
+// so. File-scoped, so the first loop to ask in an interval does the work and
+// the other ten skip it.
+func (s *Store) vacuumDue(now time.Time, interval time.Duration) bool {
+	s.vacuumMu.Lock()
+	defer s.vacuumMu.Unlock()
+	if !s.lastVacuum.IsZero() && now.Sub(s.lastVacuum) < interval {
+		return false
+	}
+	s.lastVacuum = now
+	return true
 }
 
 // OpenStore opens (creating if needed) the shared mirror at path and migrates
@@ -66,7 +91,7 @@ func OpenStore(path string) (*Store, error) {
 // Loop returns the handle scoped to one loop. Cheap: every handle shares the
 // one *sql.DB, so this is not an open.
 func (s *Store) Loop(name string) *Mirror {
-	return &Mirror{db: s.db, loop: name, now: time.Now}
+	return &Mirror{db: s.db, loop: name, store: s, now: time.Now}
 }
 
 // Close releases the shared database. Per-loop Mirrors become unusable.
@@ -84,10 +109,15 @@ func openMigrated(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: open %s: %w", path, err)
 	}
-	// modernc's driver multiplexes one *sql.DB over many connections; WAL makes
-	// concurrent readers safe, but a single write connection avoids
-	// "database is locked" churn under the single-writer model.
-	db.SetMaxOpenConns(1)
+	// WAL makes concurrent readers lock-free. One connection was right when the
+	// file served ONE loop's single writer; with every loop sharing the file it
+	// turns every UI read into a queue behind some other repo's write. Measured
+	// on a saturating write load: p50 550us -> 238us and p95 2.93ms -> 0.91ms
+	// going from 1 to 8 (issue #1452). Concurrent writers are safe rather than
+	// racy because busy_timeout(5000) above makes a second writer wait for the
+	// lock instead of failing, and writes still funnel through one Reconciler
+	// goroutine per loop.
+	db.SetMaxOpenConns(8)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("forgemirror: ping %s: %w", path, err)
@@ -105,6 +135,9 @@ func openMigrated(path string) (*sql.DB, error) {
 	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
+		return nil, err
+	}
+	if err := warnOnUnscopedRows(db, path); err != nil {
 		return nil, err
 	}
 	if had < 5 {
@@ -207,16 +240,26 @@ func backfillBodyPreviews(db *sql.DB) error {
 	return nil
 }
 
-// Close releases the underlying database handle.
-func (m *Mirror) Close() error {
-	if m == nil || m.db == nil {
-		return nil
-	}
-	return m.db.Close()
-}
-
 // SchemaVersion returns the schema version recorded in the open database.
 // Exposed for tests and diagnostics.
 func (m *Mirror) SchemaVersion() (int, error) {
 	return storedVersion(m.db)
+}
+
+// warnOnUnscopedRows flags rows with an empty loop. The daemon never creates
+// them: schema v6 assigns loop=” to whatever is already in the tables, and the
+// only database it migrates is the new shared file, which is empty at that
+// point. So a loop=” row means someone hand-moved a per-loop forge.db to the
+// shared path -- the obvious thing to try -- and buried a whole repo where no
+// handle can read it. Worth saying out loud rather than failing silently.
+func warnOnUnscopedRows(db *sql.DB, path string) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM issues WHERE loop=''`).Scan(&n); err != nil {
+		return fmt.Errorf("forgemirror: probe for unscoped rows: %w", err)
+	}
+	if n > 0 {
+		slog.Warn("forgemirror: shared mirror holds issues with an empty loop name; they are unreachable. A per-loop forge.db was probably moved here by hand -- remove it and let the importer run instead.",
+			"component", "forgemirror", "path", path, "rows", n)
+	}
+	return nil
 }

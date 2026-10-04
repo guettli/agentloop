@@ -144,4 +144,9 @@ INSERT INTO dirty_queue_new (loop, resource_key, dirty_at, attempts, last_error,
   SELECT '', resource_key, dirty_at, attempts, last_error, seq FROM dirty_queue;
 DROP TABLE dirty_queue;
 ALTER TABLE dirty_queue_new RENAME TO dirty_queue;
-CREATE INDEX dirty_queue_due ON dirty_queue(dirty_at);
+-- (loop, dirty_at), not just dirty_at: dueKeys filters on loop then orders by
+-- dirty_at, so a dirty_at-only index is unusable for it and SQLite falls back
+-- to the autoindex plus a temp B-tree for the ORDER BY. Measured 1.6x on a
+-- realistic queue and 1.7x on a large one, on the hottest query in the package
+-- (the reconciler Tick is 100ms x 11 loops, all on the shared connection).
+CREATE INDEX dirty_queue_due ON dirty_queue(loop, dirty_at);

@@ -34,12 +34,13 @@ func (m *Mirror) Compact(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if m.now().Sub(m.lastVacuum) < vacuumInterval {
+	// File-scoped, not per-loop: VACUUM rewrites the whole shared database, so
+	// the first loop to reach this in an interval does it and the rest skip.
+	if !m.store.vacuumDue(m.now(), vacuumInterval) {
 		return nil
 	}
 	if _, err := m.db.ExecContext(ctx, `VACUUM`); err != nil {
 		return fmt.Errorf("forgemirror: vacuum: %w", err)
 	}
-	m.lastVacuum = m.now()
 	return nil
 }
