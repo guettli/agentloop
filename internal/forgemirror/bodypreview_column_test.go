@@ -11,7 +11,7 @@ import (
 // both writes that can change a body also set the derived preview. If one ever
 // stops doing so, a row renders a stale first line against a fresh body.
 func TestBodyPreviewFilledOnWrite(t *testing.T) {
-	m, err := Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openTestLoop(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestBodyPreviewFilledOnWrite(t *testing.T) {
 // carry the markdown, since that read is what the event poller does once per
 // issue per sweep (issue #1452).
 func TestGetIssueSummaryOmitsBody(t *testing.T) {
-	m, err := Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openTestLoop(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,13 +161,19 @@ func TestBodyPreviewBackfillOnUpgrade(t *testing.T) {
 	}
 
 	before := backfillRuns.Load()
-	m, err := Open(path)
+	st, err := OpenStore(path)
 	if err != nil {
 		t.Fatalf("upgrade open: %v", err)
 	}
-	defer func() { _ = m.Close() }()
+	defer func() { _ = st.Close() }()
+	// Rows that predate the shared database land under loop='' (schema v6
+	// assigns that to anything already present). Real per-loop files are
+	// IMPORTED under their loop name rather than migrated, so '' rows only
+	// appear in this synthetic upgrade -- which is the path the backfill still
+	// has to handle.
+	m := st.Loop("")
 	if backfillRuns.Load() != before+1 {
-		t.Error("backfill did not run on the v4->v5 upgrade")
+		t.Error("backfill did not run on the upgrade")
 	}
 	sum, err := m.GetIssueSummary(3)
 	if err != nil {
@@ -185,7 +191,7 @@ func TestBodyPreviewBackfillOnUpgrade(t *testing.T) {
 // cost in the change whose whole point is removing it.
 func TestBodyPreviewBackfillSkippedOnceMigrated(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path) // creates at v5
+	m, err := openTestLoop(path) // creates at v5
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +200,7 @@ func TestBodyPreviewBackfillSkippedOnceMigrated(t *testing.T) {
 	}
 
 	before := backfillRuns.Load()
-	m2, err := Open(path)
+	m2, err := openTestLoop(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,11 +226,12 @@ func TestBodyPreviewBackfillLeavesDecorationOnlyBodiesAlone(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m, err := Open(path)
+	st, err := OpenStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = m.Close() }()
+	defer func() { _ = st.Close() }()
+	m := st.Loop("") // see TestBodyPreviewBackfillOnUpgrade
 	sum, err := m.GetIssueSummary(4)
 	if err != nil {
 		t.Fatal(err)

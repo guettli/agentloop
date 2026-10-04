@@ -50,7 +50,7 @@ func TestCompactVacuumSelfLimits(t *testing.T) {
 	if err := m.Compact(context.Background()); err != nil {
 		t.Fatalf("first compact: %v", err)
 	}
-	first := m.lastVacuum
+	first := m.store.lastVacuum
 	if first.IsZero() {
 		t.Fatal("VACUUM did not run on first Compact")
 	}
@@ -59,7 +59,7 @@ func TestCompactVacuumSelfLimits(t *testing.T) {
 	if err := m.Compact(context.Background()); err != nil {
 		t.Fatalf("second compact: %v", err)
 	}
-	if !m.lastVacuum.Equal(first) {
+	if !m.store.lastVacuum.Equal(first) {
 		t.Fatal("VACUUM re-ran within vacuumInterval")
 	}
 	// Past the interval it vacuums again.
@@ -67,7 +67,37 @@ func TestCompactVacuumSelfLimits(t *testing.T) {
 	if err := m.Compact(context.Background()); err != nil {
 		t.Fatalf("third compact: %v", err)
 	}
-	if m.lastVacuum.Equal(first) {
+	if m.store.lastVacuum.Equal(first) {
 		t.Fatal("VACUUM did not re-run after vacuumInterval elapsed")
+	}
+}
+
+// TestCompactVacuumGuardIsFileScoped is the regression test for a real bug in
+// the one-database-for-all-repos change (issue #1452): the VACUUM guard lived
+// on the per-loop handle, which was correct when each loop had its own file and
+// became wrong the moment they shared one. VACUUM rewrites the WHOLE database,
+// so eleven handles each believing "I have not vacuumed this interval" meant
+// eleven full-file VACUUMs, each holding an EXCLUSIVE lock that stalls every
+// other loop.
+func TestCompactVacuumGuardIsFileScoped(t *testing.T) {
+	m, clock := testMirror(t)
+	if err := m.Compact(context.Background()); err != nil {
+		t.Fatalf("first compact: %v", err)
+	}
+	first := m.store.lastVacuum
+	if first.IsZero() {
+		t.Fatal("VACUUM did not run on first Compact")
+	}
+
+	// A DIFFERENT loop's handle on the same file must see the claim already
+	// taken and skip, rather than vacuum the shared file again.
+	other := m.store.Loop("another-loop")
+	other.now = m.now
+	*clock = (*clock).Add(time.Hour)
+	if err := other.Compact(context.Background()); err != nil {
+		t.Fatalf("other loop's compact: %v", err)
+	}
+	if !m.store.lastVacuum.Equal(first) {
+		t.Error("a second loop re-vacuumed the shared file inside vacuumInterval")
 	}
 }

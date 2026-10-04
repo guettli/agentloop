@@ -25,7 +25,7 @@ func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) erro
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind=? AND parent_num=?`, parentKind, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM comments WHERE loop=? AND parent_kind=? AND parent_num=?`, m.loop, parentKind, n); err != nil {
 		return fmt.Errorf("forgemirror: clear comments for %s/%d: %w", parentKind, n, err)
 	}
 	// INSERT OR REPLACE, not a bare INSERT: comments.id is a repo-global primary
@@ -38,13 +38,13 @@ func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) erro
 	// (observed: single keys stuck at >6000 attempts, ~87% of all reconciles).
 	// OR REPLACE re-parents the comment to the current kind so a kind-flip
 	// self-heals instead of wedging the queue.
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO comments (id, parent_kind, parent_num, author, body, created_at, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO comments (loop, id, parent_kind, parent_num, author, body, created_at, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("forgemirror: prepare comment insert: %w", err)
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, c := range comments {
-		if _, err := stmt.Exec(c.ID, parentKind, n, c.Author, c.Body,
+		if _, err := stmt.Exec(m.loop, c.ID, parentKind, n, c.Author, c.Body,
 			rfc3339(c.CreatedAt), rfc3339(c.UpdatedAt), now); err != nil {
 			return fmt.Errorf("forgemirror: insert comment %d: %w", c.ID, err)
 		}
@@ -53,10 +53,10 @@ func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) erro
 	// "marker recorded, rows missing". An existing etag value (from a future
 	// conditional-request wiring) is preserved.
 	if _, err := tx.Exec(`
-		INSERT INTO forge_etags (resource_key, etag, fetched_at)
-		VALUES (?, '', ?)
-		ON CONFLICT(resource_key) DO UPDATE SET fetched_at=excluded.fetched_at`,
-		CommentsKey(parentKind, n).String(), now); err != nil {
+		INSERT INTO forge_etags (loop, resource_key, etag, fetched_at)
+		VALUES (?, ?, '', ?)
+		ON CONFLICT(loop, resource_key) DO UPDATE SET fetched_at=excluded.fetched_at`,
+		m.loop, CommentsKey(parentKind, n).String(), now); err != nil {
 		return fmt.Errorf("forgemirror: stamp populated marker for %s/%d: %w", parentKind, n, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -78,8 +78,8 @@ func (m *Mirror) ListPRComments(n int) ([]CommentRow, error) {
 // CommentCount returns how many comment rows are stored for the parent.
 func (m *Mirror) CommentCount(kind string, n int) (int, error) {
 	var c int
-	err := m.db.QueryRow(`SELECT COUNT(*) FROM comments WHERE parent_kind=? AND parent_num=?`,
-		normalizeParentKind(kind), n).Scan(&c)
+	err := m.db.QueryRow(`SELECT COUNT(*) FROM comments WHERE loop=? AND parent_kind=? AND parent_num=?`,
+		m.loop, normalizeParentKind(kind), n).Scan(&c)
 	if err != nil {
 		return 0, fmt.Errorf("forgemirror: count comments %s/%d: %w", kind, n, err)
 	}
@@ -93,8 +93,8 @@ func (m *Mirror) CommentCount(kind string, n int) (int, error) {
 // cannot make (issue #349).
 func (m *Mirror) CommentsPopulated(kind string, n int) (bool, error) {
 	var one int
-	err := m.db.QueryRow(`SELECT 1 FROM forge_etags WHERE resource_key=?`,
-		CommentsKey(normalizeParentKind(kind), n).String()).Scan(&one)
+	err := m.db.QueryRow(`SELECT 1 FROM forge_etags WHERE loop=? AND resource_key=?`,
+		m.loop, CommentsKey(normalizeParentKind(kind), n).String()).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -107,8 +107,8 @@ func (m *Mirror) CommentsPopulated(kind string, n int) (bool, error) {
 func (m *Mirror) listComments(kind string, n int) ([]CommentRow, error) {
 	rows, err := m.db.Query(`
 		SELECT id, author, body, created_at, updated_at
-		FROM comments WHERE parent_kind=? AND parent_num=? ORDER BY created_at, id`,
-		normalizeParentKind(kind), n)
+		FROM comments WHERE loop=? AND parent_kind=? AND parent_num=? ORDER BY created_at, id`,
+		m.loop, normalizeParentKind(kind), n)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list comments %s/%d: %w", kind, n, err)
 	}

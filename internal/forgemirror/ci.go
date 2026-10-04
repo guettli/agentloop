@@ -23,10 +23,10 @@ func (m *Mirror) SetCIStatus(sha, branch, status string) error {
 		return nil
 	}
 	_, err := m.db.Exec(`
-		INSERT INTO ci_status (sha, branch, status, fetched_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(sha) DO UPDATE SET branch=excluded.branch, status=excluded.status, fetched_at=excluded.fetched_at`,
-		sha, branch, status, rfc3339(m.now()))
+		INSERT INTO ci_status (loop, sha, branch, status, fetched_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(loop, sha) DO UPDATE SET branch=excluded.branch, status=excluded.status, fetched_at=excluded.fetched_at`,
+		m.loop, sha, branch, status, rfc3339(m.now()))
 	if err != nil {
 		return fmt.Errorf("forgemirror: set ci_status %s: %w", sha, err)
 	}
@@ -43,7 +43,7 @@ func (m *Mirror) FreshCIStatus(sha string, ttl time.Duration) (status string, ok
 		st string
 		ts string
 	)
-	err := m.db.QueryRow(`SELECT status, fetched_at FROM ci_status WHERE sha=?`, sha).Scan(&st, &ts)
+	err := m.db.QueryRow(`SELECT status, fetched_at FROM ci_status WHERE loop=? AND sha=?`, m.loop, sha).Scan(&st, &ts)
 	if errors.Is(err, sql.ErrNoRows) || err != nil {
 		return "", false
 	}

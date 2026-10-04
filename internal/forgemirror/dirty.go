@@ -22,11 +22,11 @@ func (m *Mirror) MarkDirty(key ResourceKey) error {
 	// (backoff), a genuinely new event resets it to now so the fresh change is
 	// not buried behind the backoff window.
 	_, err := m.db.Exec(`
-		INSERT INTO dirty_queue (resource_key, dirty_at, attempts, seq)
-		VALUES (?, ?, 0, 0)
-		ON CONFLICT(resource_key) DO UPDATE SET
+		INSERT INTO dirty_queue (loop, resource_key, dirty_at, attempts, seq)
+		VALUES (?, ?, ?, 0, 0)
+		ON CONFLICT(loop, resource_key) DO UPDATE SET
 			seq = seq + 1,
-			dirty_at = MIN(dirty_queue.dirty_at, excluded.dirty_at)`, key.String(), now)
+			dirty_at = MIN(dirty_queue.dirty_at, excluded.dirty_at)`, m.loop, key.String(), now)
 	if err != nil {
 		return fmt.Errorf("forgemirror: mark dirty %s: %w", key, err)
 	}
@@ -51,10 +51,10 @@ func (m *Mirror) dueKeys(debounce time.Duration, ignoreDebounce bool) ([]dueItem
 		err  error
 	)
 	if ignoreDebounce {
-		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue ORDER BY dirty_at`)
+		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue WHERE loop=? ORDER BY dirty_at`, m.loop)
 	} else {
 		cutoff := rfc3339(m.now().Add(-debounce))
-		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue WHERE dirty_at <= ? ORDER BY dirty_at`, cutoff)
+		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue WHERE loop=? AND dirty_at <= ? ORDER BY dirty_at`, m.loop, cutoff)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: select due keys: %w", err)
@@ -81,7 +81,7 @@ func (m *Mirror) dueKeys(debounce time.Duration, ignoreDebounce bool) ([]dueItem
 // matches nothing and the key stays queued for another reconcile — no
 // invalidation is lost.
 func (m *Mirror) clearDirty(key ResourceKey, seq int64) error {
-	if _, err := m.db.Exec(`DELETE FROM dirty_queue WHERE resource_key=? AND seq=?`, key.String(), seq); err != nil {
+	if _, err := m.db.Exec(`DELETE FROM dirty_queue WHERE loop=? AND resource_key=? AND seq=?`, m.loop, key.String(), seq); err != nil {
 		return fmt.Errorf("forgemirror: clear dirty %s: %w", key, err)
 	}
 	return nil
@@ -93,8 +93,8 @@ func (m *Mirror) clearDirty(key ResourceKey, seq int64) error {
 func (m *Mirror) failDirty(key ResourceKey, attempts int, cause error, backoff time.Duration) error {
 	next := rfc3339(m.now().Add(backoff))
 	if _, err := m.db.Exec(`
-		UPDATE dirty_queue SET attempts=?, last_error=?, dirty_at=? WHERE resource_key=?`,
-		attempts+1, cause.Error(), next, key.String()); err != nil {
+		UPDATE dirty_queue SET attempts=?, last_error=?, dirty_at=? WHERE loop=? AND resource_key=?`,
+		attempts+1, cause.Error(), next, m.loop, key.String()); err != nil {
 		return fmt.Errorf("forgemirror: fail dirty %s: %w", key, err)
 	}
 	return nil
@@ -104,7 +104,7 @@ func (m *Mirror) failDirty(key ResourceKey, attempts int, cause error, backoff t
 // for the dirty_queue_depth gauge and tests.
 func (m *Mirror) DirtyDepth() (int, error) {
 	var c int
-	if err := m.db.QueryRow(`SELECT COUNT(*) FROM dirty_queue`).Scan(&c); err != nil {
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM dirty_queue WHERE loop=?`, m.loop).Scan(&c); err != nil {
 		return 0, fmt.Errorf("forgemirror: dirty depth: %w", err)
 	}
 	return c, nil
@@ -115,7 +115,7 @@ func (m *Mirror) DirtyDepth() (int, error) {
 // refresh is pending.
 func (m *Mirror) IsDirty(key ResourceKey) (bool, error) {
 	var one int
-	err := m.db.QueryRow(`SELECT 1 FROM dirty_queue WHERE resource_key=?`, key.String()).Scan(&one)
+	err := m.db.QueryRow(`SELECT 1 FROM dirty_queue WHERE loop=? AND resource_key=?`, m.loop, key.String()).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

@@ -14,13 +14,13 @@ func (m *Mirror) AppendLabelEvents(n int, events []LabelEventRow) error {
 		return fmt.Errorf("forgemirror: begin AppendLabelEvents: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO label_events (issue_num, name, action, created_at) VALUES (?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO label_events (loop, issue_num, name, action, created_at) VALUES (?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("forgemirror: prepare label-event insert: %w", err)
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range events {
-		if _, err := stmt.Exec(n, e.Name, e.Action, rfc3339(e.CreatedAt)); err != nil {
+		if _, err := stmt.Exec(m.loop, n, e.Name, e.Action, rfc3339(e.CreatedAt)); err != nil {
 			return fmt.Errorf("forgemirror: insert label event: %w", err)
 		}
 	}
@@ -35,7 +35,7 @@ func (m *Mirror) AppendLabelEvents(n int, events []LabelEventRow) error {
 func (m *Mirror) ListIssueLabelEvents(n int) ([]LabelEventRow, error) {
 	rows, err := m.db.Query(`
 		SELECT name, action, created_at FROM label_events
-		WHERE issue_num=? ORDER BY created_at, rowid_`, n)
+		WHERE loop=? AND issue_num=? ORDER BY created_at, rowid_`, m.loop, n)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list label events for %d: %w", n, err)
 	}
@@ -60,7 +60,7 @@ func (m *Mirror) ListIssueLabelEvents(n int) ([]LabelEventRow, error) {
 // ListIssueLabelEvents read path.
 func (m *Mirror) CountLabelEvents(n int) (int, error) {
 	var c int
-	if err := m.db.QueryRow(`SELECT COUNT(*) FROM label_events WHERE issue_num=?`, n).Scan(&c); err != nil {
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM label_events WHERE loop=? AND issue_num=?`, m.loop, n).Scan(&c); err != nil {
 		return 0, fmt.Errorf("forgemirror: count label events for %d: %w", n, err)
 	}
 	return c, nil

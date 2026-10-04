@@ -25,8 +25,8 @@ import "fmt"
 
 // SetIssueLabels overwrites an issue row's label snapshot.
 func (m *Mirror) SetIssueLabels(n int, labels []string) error {
-	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=? WHERE number=?`,
-		marshalLabels(labels), rfc3339(m.now()), n)
+	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=? WHERE loop=? AND number=?`,
+		marshalLabels(labels), rfc3339(m.now()), m.loop, n)
 }
 
 // SetIssueBody overwrites an issue row's body, and the derived preview with
@@ -34,19 +34,19 @@ func (m *Mirror) SetIssueLabels(n int, labels []string) error {
 // now, so leaving it behind would show a stale first line against a fresh
 // body (issue #1452).
 func (m *Mirror) SetIssueBody(n int, body string) error {
-	return m.exec(`UPDATE issues SET body=?, body_preview=?, fetched_at=? WHERE number=?`,
-		body, BodyPreview(body), rfc3339(m.now()), n)
+	return m.exec(`UPDATE issues SET body=?, body_preview=?, fetched_at=? WHERE loop=? AND number=?`,
+		body, BodyPreview(body), rfc3339(m.now()), m.loop, n)
 }
 
 // SetIssueState overwrites an issue row's state (e.g. "closed").
 func (m *Mirror) SetIssueState(n int, state string) error {
-	return m.exec(`UPDATE issues SET state=?, fetched_at=? WHERE number=?`, state, rfc3339(m.now()), n)
+	return m.exec(`UPDATE issues SET state=?, fetched_at=? WHERE loop=? AND number=?`, state, rfc3339(m.now()), m.loop, n)
 }
 
 // SetPRLabels overwrites a PR row's label snapshot.
 func (m *Mirror) SetPRLabels(n int, labels []string) error {
-	return m.exec(`UPDATE prs SET labels_json=?, fetched_at=? WHERE number=?`,
-		marshalLabels(labels), rfc3339(m.now()), n)
+	return m.exec(`UPDATE prs SET labels_json=?, fetched_at=? WHERE loop=? AND number=?`,
+		marshalLabels(labels), rfc3339(m.now()), m.loop, n)
 }
 
 // SetPRState overwrites a PR row's state and merged flag (e.g. on a merge/close).
@@ -55,7 +55,7 @@ func (m *Mirror) SetPRState(n int, state string, merged bool) error {
 	if merged {
 		mv = 1
 	}
-	return m.exec(`UPDATE prs SET state=?, merged=?, fetched_at=? WHERE number=?`, state, mv, rfc3339(m.now()), n)
+	return m.exec(`UPDATE prs SET state=?, merged=?, fetched_at=? WHERE loop=? AND number=?`, state, mv, rfc3339(m.now()), m.loop, n)
 }
 
 func (m *Mirror) exec(query string, args ...any) error {
