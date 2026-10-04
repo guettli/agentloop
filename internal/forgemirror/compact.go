@@ -24,21 +24,23 @@ func (m *Mirror) Compact(ctx context.Context) error {
 	cutoff := rfc3339(m.now().Add(-commentRetention))
 	if _, err := m.db.ExecContext(ctx, `
 		DELETE FROM comments
-		WHERE parent_kind='issue'
+		WHERE loop=?
+		  AND parent_kind='issue'
 		  AND created_at < ?
-		  AND parent_num IN (SELECT number FROM issues WHERE state='closed')`, cutoff); err != nil {
+		  AND parent_num IN (SELECT number FROM issues WHERE loop=? AND state='closed')`, m.loop, cutoff, m.loop); err != nil {
 		return fmt.Errorf("forgemirror: compact comments: %w", err)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if m.now().Sub(m.lastVacuum) < vacuumInterval {
+	// File-scoped, not per-loop: VACUUM rewrites the whole shared database, so
+	// the first loop to reach this in an interval does it and the rest skip.
+	if !m.store.vacuumDue(m.now(), vacuumInterval) {
 		return nil
 	}
 	if _, err := m.db.ExecContext(ctx, `VACUUM`); err != nil {
 		return fmt.Errorf("forgemirror: vacuum: %w", err)
 	}
-	m.lastVacuum = m.now()
 	return nil
 }

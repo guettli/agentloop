@@ -17,7 +17,7 @@ func tmpDB(t *testing.T) string {
 // the Reconciler (whose debounce/due logic needs an advancing clock).
 func liveMirror(t *testing.T) *Mirror {
 	t.Helper()
-	m, err := Open(tmpDB(t))
+	m, err := openTestLoop(tmpDB(t))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -28,7 +28,7 @@ func liveMirror(t *testing.T) *Mirror {
 // testMirror opens a fresh mirror with a controllable clock.
 func testMirror(t *testing.T) (*Mirror, *time.Time) {
 	t.Helper()
-	m, err := Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openTestLoop(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

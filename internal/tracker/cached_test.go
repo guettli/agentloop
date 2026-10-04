@@ -216,11 +216,10 @@ var _ Tracker = (*countingTracker)(nil)
 
 func cachedTestClient(t *testing.T) (*CachedClient, *countingTracker, *forgemirror.Mirror) {
 	t.Helper()
-	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(t, filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
 	under := newCountingTracker()
 	return NewCachedClient(under, m), under, m
 }
@@ -961,4 +960,19 @@ func TestCachedSetLabelsInvalidatesLabelEventsCache(t *testing.T) {
 	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 2 {
 		t.Fatalf("self-authored label change must invalidate the timeline cache; hits=%d, want 2", n)
 	}
+}
+
+// openSharedTestMirror gives a per-loop handle on a shared mirror database.
+// The mirror became one file for all loops in issue #1452, so tests that used
+// to call openSharedTestMirror(t, path) go through a Store now.
+func openSharedTestMirror(t *testing.T, path string) (*forgemirror.Mirror, error) {
+	t.Helper()
+	st, err := forgemirror.OpenStore(path)
+	if err != nil {
+		return nil, err
+	}
+	// The SHARED database is closed once, by the Store -- not per loop handle,
+	// which is why forgemirror no longer exposes Mirror.Close (issue #1452).
+	t.Cleanup(func() { _ = st.Close() })
+	return st.Loop("test"), nil
 }

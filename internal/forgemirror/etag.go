@@ -12,10 +12,10 @@ import (
 // beyond ETags) the Reconciler maintains.
 func (m *Mirror) SetETag(key ResourceKey, etag string, fetchedAt time.Time) error {
 	_, err := m.db.Exec(`
-		INSERT INTO forge_etags (resource_key, etag, fetched_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(resource_key) DO UPDATE SET etag=excluded.etag, fetched_at=excluded.fetched_at`,
-		key.String(), etag, rfc3339(fetchedAt))
+		INSERT INTO forge_etags (loop, resource_key, etag, fetched_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(loop, resource_key) DO UPDATE SET etag=excluded.etag, fetched_at=excluded.fetched_at`,
+		m.loop, key.String(), etag, rfc3339(fetchedAt))
 	if err != nil {
 		return fmt.Errorf("forgemirror: set etag %s: %w", key, err)
 	}
@@ -26,7 +26,7 @@ func (m *Mirror) SetETag(key ResourceKey, etag string, fetchedAt time.Time) erro
 // when the key has never been recorded.
 func (m *Mirror) GetETag(key ResourceKey) (etag string, fetchedAt time.Time, ok bool, err error) {
 	var ts string
-	err = m.db.QueryRow(`SELECT etag, fetched_at FROM forge_etags WHERE resource_key=?`, key.String()).Scan(&etag, &ts)
+	err = m.db.QueryRow(`SELECT etag, fetched_at FROM forge_etags WHERE loop=? AND resource_key=?`, m.loop, key.String()).Scan(&etag, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", time.Time{}, false, nil
 	}
@@ -41,7 +41,7 @@ func (m *Mirror) GetETag(key ResourceKey) (etag string, fetchedAt time.Time, ok 
 // conditional requests are wired) so an unchanged resource is still recorded as
 // freshly checked.
 func (m *Mirror) TouchFetchedAt(key ResourceKey, at time.Time) error {
-	_, err := m.db.Exec(`UPDATE forge_etags SET fetched_at=? WHERE resource_key=?`, rfc3339(at), key.String())
+	_, err := m.db.Exec(`UPDATE forge_etags SET fetched_at=? WHERE loop=? AND resource_key=?`, rfc3339(at), m.loop, key.String())
 	if err != nil {
 		return fmt.Errorf("forgemirror: touch fetched_at %s: %w", key, err)
 	}
@@ -53,7 +53,7 @@ func (m *Mirror) TouchFetchedAt(key ResourceKey, at time.Time) error {
 // a mutation the loop just made, so a server-side 304 does not replay a stale
 // cached payload that no longer reflects the post-mutation state (issue #555).
 func (m *Mirror) DeleteETag(key ResourceKey) error {
-	_, err := m.db.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, key.String())
+	_, err := m.db.Exec(`DELETE FROM forge_etags WHERE loop=? AND resource_key=?`, m.loop, key.String())
 	if err != nil {
 		return fmt.Errorf("forgemirror: delete etag %s: %w", key, err)
 	}

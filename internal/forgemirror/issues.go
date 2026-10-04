@@ -26,16 +26,16 @@ func (m *Mirror) UpsertIssue(row IssueRow) (written bool, err error) {
 		etag = row.ETag
 	}
 	res, err := m.db.Exec(`
-		INSERT INTO issues (number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(number) DO UPDATE SET
+		INSERT INTO issues (loop, number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(loop, number) DO UPDATE SET
 			title=excluded.title, body=excluded.body,
 			body_preview=excluded.body_preview, state=excluded.state,
 			author=excluded.author, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
 		WHERE excluded.updated_at > issues.updated_at`,
-		row.Number, row.Title, row.Body, BodyPreview(row.Body), row.State, row.Author, row.HTMLURL,
+		m.loop, row.Number, row.Title, row.Body, BodyPreview(row.Body), row.State, row.Author, row.HTMLURL,
 		marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
 		return false, fmt.Errorf("forgemirror: upsert issue %d: %w", row.Number, err)
@@ -55,7 +55,7 @@ func (m *Mirror) GetIssue(n int) (IssueRow, error) {
 	)
 	err := m.db.QueryRow(`
 		SELECT number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag
-		FROM issues WHERE number=?`, n).
+		FROM issues WHERE loop=? AND number=?`, m.loop, n).
 		Scan(&row.Number, &row.Title, &row.Body, &row.BodyPreview, &row.State, &row.Author, &row.HTMLURL,
 			&labels, &updatedAt, &fetchedAt, &etag)
 	if err == sql.ErrNoRows {
@@ -75,12 +75,12 @@ func (m *Mirror) GetIssue(n int) (IssueRow, error) {
 // is true, only issues in state "open" are returned. The label set is matched
 // against the JSON snapshot in labels_json.
 func (m *Mirror) ListIssuesByLabel(label string, openOnly bool) ([]IssueRow, error) {
-	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues`
+	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues WHERE loop=?`
 	if openOnly {
-		q += ` WHERE state='open'`
+		q += ` AND state='open'`
 	}
 	q += ` ORDER BY number`
-	rows, err := m.db.Query(q)
+	rows, err := m.db.Query(q, m.loop)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list issues by label %q: %w", label, err)
 	}
@@ -115,12 +115,12 @@ func (m *Mirror) ListIssuesByLabel(label string, openOnly bool) ([]IssueRow, err
 // is true, only issues in state "open" are returned. The reverse-deps
 // reconcile flow uses it to walk every issue once per tick (issue #333).
 func (m *Mirror) ListIssues(openOnly bool) ([]IssueRow, error) {
-	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues`
+	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues WHERE loop=?`
 	if openOnly {
-		q += ` WHERE state='open'`
+		q += ` AND state='open'`
 	}
 	q += ` ORDER BY number`
-	rows, err := m.db.Query(q)
+	rows, err := m.db.Query(q, m.loop)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list issues: %w", err)
 	}
@@ -157,13 +157,13 @@ func (m *Mirror) DeleteIssue(n int) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM issues WHERE number=?`, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM issues WHERE loop=? AND number=?`, m.loop, n); err != nil {
 		return fmt.Errorf("forgemirror: delete issue %d: %w", n, err)
 	}
-	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind='issue' AND parent_num=?`, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM comments WHERE loop=? AND parent_kind='issue' AND parent_num=?`, m.loop, n); err != nil {
 		return fmt.Errorf("forgemirror: delete comments for issue %d: %w", n, err)
 	}
-	if _, err := tx.Exec(`DELETE FROM label_events WHERE issue_num=?`, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM label_events WHERE loop=? AND issue_num=?`, m.loop, n); err != nil {
 		return fmt.Errorf("forgemirror: delete label events for issue %d: %w", n, err)
 	}
 
@@ -173,10 +173,10 @@ func (m *Mirror) DeleteIssue(n int) error {
 		LabelEventsKey(n).String(),
 	}
 	for _, k := range keys {
-		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, k); err != nil {
+		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE loop=? AND resource_key=?`, m.loop, k); err != nil {
 			return fmt.Errorf("forgemirror: delete etag %s: %w", k, err)
 		}
-		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE resource_key=?`, k); err != nil {
+		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE loop=? AND resource_key=?`, m.loop, k); err != nil {
 			return fmt.Errorf("forgemirror: delete dirty_queue %s: %w", k, err)
 		}
 	}
@@ -217,7 +217,7 @@ func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
 	)
 	err := m.db.QueryRow(`
 		SELECT number, title, state, labels_json, body_preview, fetched_at
-		FROM issues WHERE number=?`, n).
+		FROM issues WHERE loop=? AND number=?`, m.loop, n).
 		Scan(&out.Number, &out.Title, &out.State, &labels, &out.BodyPreview, &out.FetchedAt)
 	if err == sql.ErrNoRows {
 		return IssueSummary{}, ErrNotFound

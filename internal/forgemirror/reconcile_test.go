@@ -157,7 +157,7 @@ func TestReconcilerStartupDrain(t *testing.T) {
 	// Pre-seed a dirty row, then close — simulating a crash between "marked"
 	// and "reconciled".
 	{
-		m, err := Open(path)
+		m, err := openTestLoop(path)
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -168,7 +168,7 @@ func TestReconcilerStartupDrain(t *testing.T) {
 	}
 	// Re-open and start the Reconciler: the pre-existing row must drain even
 	// though it was marked before this process started.
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
