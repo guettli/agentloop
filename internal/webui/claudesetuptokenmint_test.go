@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -395,46 +396,86 @@ func TestMintTokenNeverReachesResponseOrLogs(t *testing.T) {
 	}
 }
 
-// TestMintedTokenScrapeNeedsATerminator is the truncation guard. A pty read
-// returns whatever has arrived and the success check is polled every 200ms, so
-// the buffer genuinely can end mid-token — and storing that prefix would hand the
-// fleet a credential that fails every run, with nothing anywhere saying why.
-func TestMintedTokenScrapeNeedsATerminator(t *testing.T) {
-	// Buffer ends exactly at the end of the token: not yet proven complete.
+// TestMintedTokenScrapeWaitsForAFinishedScreen: the scrape reads a RENDERED row,
+// so completeness is "the CLI printed something after it" rather than "one more
+// byte arrived". A pty read can stop mid-token, and a 20+ character truncation
+// satisfies validateSetupTokenShape — it would be stored as the fleet's
+// credential, with the real token unrecoverable (#1456).
+func TestMintedTokenScrapeWaitsForAFinishedScreen(t *testing.T) {
+	// Up to and including the token, nothing after it: may still be mid-write.
 	partial := "Your OAuth token (valid for 1 year):\r\n\x1b[33m" + testSetupToken
 	if got := scrapeMintedSetupToken(partial); got != "" {
-		t.Errorf("scraped %q from a buffer that may still be mid-token", got)
+		t.Errorf("scraped %q from a screen whose last row is the token", got)
 	}
-	// A lone ESC is not enough either, and this is the dangerous case: a
-	// 4096-byte read can split an escape sequence, and ansiRE's stray-control
-	// class deletes the lone ESC of a split "\x1b[39m" — leaving "[" as a
-	// perfectly good non-token terminator. A 20+ character truncation passes
-	// validateSetupTokenShape, so "any non-token byte" would have stored it.
-	for _, split := range []string{"\x1b", "\x1b[", "\x1b[3", "\x1b[39"} {
-		if got := scrapeMintedSetupToken(partial + split); got != "" {
-			t.Errorf("scraped %q from a buffer ending in a split escape (%q)", got, split)
-		}
-	}
-	// The complete colour reset the real binary emits, and it is done.
-	if got := scrapeMintedSetupToken(partial + "\x1b[39m"); got != testSetupToken {
+	// Truncated mid-token, with the rest of the screen already drawn: the run is
+	// short, and nothing says so — which is exactly why validation follows.
+	if got := scrapeMintedSetupToken(partial + "\x1b[39m\r\nStore this token securely.\r\n"); got != testSetupToken {
 		t.Errorf("scrape = %q, want the whole token", got)
 	}
-	// So are whitespace and a newline, which is how the fake and a
-	// plainly-spaced renderer end it.
-	if got := scrapeMintedSetupToken(partial + "\r\n"); got != testSetupToken {
-		t.Errorf("scrape after a newline = %q, want the whole token", got)
-	}
-	if got := scrapeMintedSetupToken("no token here\r\n"); got != "" {
+	if got := scrapeMintedSetupToken("no token here\r\nand none here\r\n"); got != "" {
 		t.Errorf("scraped %q from output with no token", got)
 	}
 }
 
-// TestMintedTokenScrapeNeedsTheRawBuffer pins the coupling that makes the success
-// check work at all: redact() turns a setup-token into "[redacted]", so the
-// session buffer must stay raw. If someone ever redacts on the way IN — which
-// looks like a safety improvement — the flow stops succeeding and instead hangs
-// until its deadline with the credential sitting right there in the output.
-// redact() belongs on the error paths, and this test is why.
+// TestMintedTokenScrapeReadsAColourSplitToken is the regression test for the
+// layout that cost a credential in prod: a pattern over the raw stream stops at
+// the token's own colour change, and one over the stripped stream joins the next
+// row onto it. Replaying the screen does neither.
+func TestMintedTokenScrapeReadsAColourSplitToken(t *testing.T) {
+	cut := len(testSetupToken) - 17
+	raw := "\x1b[2GYour\x1b[7GOAuth\x1b[13Gtoken:\r\r\n" +
+		"\x1b[2G\x1b[38;5;246m" + testSetupToken[:cut] +
+		"\x1b[39m\x1b[38;5;246m" + testSetupToken[cut:] + "\x1b[39m\r\r\n" +
+		"\x1b[2GStore\x1b[8Gthis\x1b[13Gtoken\x1b[19Gsecurely.\r\r\n"
+
+	got := scrapeMintedSetupToken(raw)
+
+	if got != testSetupToken {
+		t.Fatalf("scrape = %q, want the whole token", got)
+	}
+	if err := validateSetupTokenShape(got); err != nil {
+		t.Fatalf("the scraped token does not validate: %v", err)
+	}
+}
+
+// TestMintedTokenScrapeSurvivesCellElision: the renderer omits any cell whose
+// character already matches the screen, which is what defeats every pattern over
+// the stream — a token comes out one character short and still shape-valid. A
+// replay is immune by construction, because an omitted cell is one the screen
+// already has right. This test asserts that property rather than trusting it.
+func TestMintedTokenScrapeSurvivesCellElision(t *testing.T) {
+	const col = 2
+	full := "\x1b[2G\x1b[33m" + testSetupToken + "\x1b[39m\r\r\n"
+	// A repaint that re-sends only the first and last few cells of the token,
+	// jumping over the middle with CHA exactly as the renderer does.
+	keep := 6
+	repaint := "\x1b[1A\x1b[" + itoa(col) + "G" + testSetupToken[:keep] +
+		"\x1b[" + itoa(col+len(testSetupToken)-keep) + "G" + testSetupToken[len(testSetupToken)-keep:] + "\r\r\n"
+
+	got := scrapeMintedSetupToken(full + repaint + "Store this token securely.\r\n")
+
+	if got != testSetupToken {
+		t.Fatalf("scrape = %q, want the whole token despite the elided repaint", got)
+	}
+}
+
+// TestMintedTokenScrapeRefusesAnUnreadableScreen: every condition the scrape
+// checks must fail closed, because the alternative is storing a credential that
+// cannot work while the real one is already gone.
+func TestMintedTokenScrapeRefusesAnUnreadableScreen(t *testing.T) {
+	tail := "\x1b[39m\r\nStore this token securely.\r\n"
+
+	for name, raw := range map[string]string{
+		"a sequence the replay does not implement": "\x1b[2G\x1b[2L" + testSetupToken + tail,
+		"two different candidates": "\x1b[2G" + testSetupToken + "\r\n" +
+			"\x1b[2G" + testSetupToken[:len(testSetupToken)-4] + tail,
+	} {
+		if got := scrapeMintedSetupToken(raw); got != "" {
+			t.Errorf("%s: scraped %q, want nothing", name, got)
+		}
+	}
+}
+
 func TestMintedTokenScrapeNeedsTheRawBuffer(t *testing.T) {
 	raw := mintSuccessScreen("1 year", testSetupToken)
 	if got := scrapeMintedSetupToken(raw); got != testSetupToken {
@@ -655,3 +696,6 @@ func TestOneCodePerSession(t *testing.T) {
 		t.Errorf("the error does not name the reason: %v", err)
 	}
 }
+
+// itoa keeps the escape-sequence fixtures above readable.
+func itoa(n int) string { return strconv.Itoa(n) }

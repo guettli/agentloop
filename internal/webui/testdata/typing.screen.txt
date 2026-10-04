@@ -1,0 +1,28 @@
+Welcome to Claude Code v2.1.268
+..........................................................
+
+     *                                       █████▓▓░
+                                 *         ███▓░     ░░
+            ░░░░░░                        ███▓░
+    ░░░   ░░░░░░░░░░                      ███▓░
+   ░░░░░░░░░░░░░░░░░░░    *                ██▓░░      ▓
+                                             ░▓▓███▓▓░
+ *                                 ░░░░
+                                 ░░░░░░░░
+                               ░░░░░░░░░░░░░░░░
+       █████████                                        *
+      ██▄█████▄██                        *
+       █████████      *
+.......█ █   █ █..........................................
+
+ This will guide you through long-lived (1-year) auth token setup for your Claude account. Claude subscription required.
+
+ Browser didn't open? Use the url below to sign in (c to copy)
+
+https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3
+Ainference&code_challenge=eHuYT48uqROKwDL-SJVS1SPtamobLoDxrE4_jj-0vcU&code_challenge_method=S256&state=9AHzwq8aT7waqlLwtlkZM0Rwbp_QqntpWU9ymG-zX4M
+
+ Hold Shift (Option in iTerm2, Fn in Terminal.app) while selecting to use your terminal's native copy
+
+
+ Paste code here if prompted > ***********************************************************************************BBBBBB

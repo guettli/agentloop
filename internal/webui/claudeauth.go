@@ -72,6 +72,14 @@ const (
 	flowSetupToken = "setup-token"
 )
 
+// ptyCols and ptyRows are the terminal geometry every flow runs under. The CLI
+// renders to this size, so the screen replay that reads a credential back out
+// must assume exactly the same one: a different width wraps different cells.
+const (
+	ptyCols = 4000
+	ptyRows = 200
+)
+
 // claudeAuthURLTimeout bounds how long Start waits for the login flow to print
 // its authorize URL before giving up and killing the child.
 const claudeAuthURLTimeout = 45 * time.Second
@@ -249,7 +257,9 @@ func (c *claudeAuth) startFlow(flow string, args []string) (string, error) {
 	}
 	// A wide terminal stops the line discipline from wrapping the ~250-char
 	// authorize URL across rows, which would otherwise split it with newlines.
-	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 200, Cols: 4000})
+	// The same geometry is what the screen replay must use to reproduce what the
+	// renderer drew (see vtScreen), so it is named rather than repeated.
+	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: ptyRows, Cols: ptyCols})
 
 	sess := &claudeAuthSession{
 		cmd:     cmd,
@@ -865,11 +875,16 @@ var wrappedSecretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]*(?:\n[A-Za-z0-9_-
 // minScrubFragment is the shortest piece of a code worth hiding.
 //
 // Whole-value replacement is not enough: the masked field renders only the last
-// few characters it received, so what lands in the buffer is a short suffix, not
-// the code. Measured at 6 characters -- which the previous 6-character floor let
-// through untouched. Four is the floor because shorter fragments damage the tail
-// more than hiding them is worth.
-const minScrubFragment = 4
+// few characters it received, so what lands in the buffer is a short SUFFIX of
+// the code, not the code. Measured at exactly 6 characters against the real
+// binary, and six is therefore the floor.
+//
+// Not lower. Scrubbing every 4-character fragment of the code redacts ordinary
+// prose that happens to share one — observed turning a tail into "Paste
+// [redacted] here if prompted" because the code ended in "code". The tail is
+// the only account of a failure, so making it unreadable to hide four
+// characters of an already-spent single-use code is the wrong trade.
+const minScrubFragment = 6
 
 // scrubCode removes the code awaitCode submitted from terminal output: the whole
 // value, each half of code#state, and every prefix and suffix of those down to

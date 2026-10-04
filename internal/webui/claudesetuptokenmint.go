@@ -47,49 +47,6 @@ import (
 // "Paste code here if prompted > ".
 var claudeSetupTokenArgs = []string{"setup-token"}
 
-// mintedSetupTokenRE finds a minted token in RAW pty output.
-//
-// RAW is an invariant with two independent reasons, not legacy. redact() turns a
-// token into "[redacted]", so a redacted buffer could never match. And the
-// renderer advances rows with CUD/CUU and NO newline — captured from the pinned
-// binary, which writes the error screen's two rows as
-//
-//	…status code 400\x1b[39m\x1b[1B…Press \x1b[1mEnter\x1b[22m to retry.
-//
-// with zero newlines in the burst. On raw bytes that CUD sequence IS the
-// terminator and keeps the rows apart; strip it and the following row joins the
-// token, yielding "sk-ant-oat01…-jjjjStorethistokensecurely." — shape-valid, and
-// stored as the fleet's credential. That is why #1457 was closed unmerged.
-//
-// The terminator is required, not cosmetic. A pty read returns whatever has
-// arrived, and awaitCode polls every 200ms, so the buffer can legitimately end
-// in the middle of the token — and without a terminator this would match the
-// prefix and store a truncated string as the whole fleet's credential, with no
-// error anywhere.
-//
-// It proves only that the stream is not truncated mid-escape. It does NOT prove
-// the token is whole: a complete sequence INSIDE the token — which cell elision
-// produces, see #1456 — is indistinguishable from one after it, and the match
-// then ends early on a shape-valid truncation.
-//
-// It must be a COMPLETE escape sequence (ansiSeqPattern, shared with ansiRE so
-// the two cannot disagree about where a sequence ends), whitespace, or a
-// newline. "Any non-token byte" was not enough: a 4096-byte read can split an
-// escape, and the lone ESC of a split "\x1b[39m" is deleted by ansiRE's
-// stray-control class, leaving the "[" as a perfectly good non-token
-// terminator. A truncated token of 20+ characters satisfies
-// validateSetupTokenShape, so such a read would have STORED it and reported
-// success — parking the fleet on a credential that cannot work, with the real
-// token already unrecoverable, since the CLI prints it once. Requiring a whole
-// sequence makes a split read simply wait for the next poll.
-//
-// The length is deliberately unconstrained here: validateSetupTokenShape is the
-// single authority on what a usable token looks like, shared with the paste path.
-// Matching loosely and validating once means a CLI that printed something
-// unusable is REPORTED as such, instead of silently never matching and leaving
-// the operator with a flow that times out for no stated reason.
-var mintedSetupTokenRE = regexp.MustCompile(`(sk-ant-oat01[A-Za-z0-9_-]*)(?:[ \t\r\n]|` + ansiSeqPattern + `)`)
-
 // claudeMintedExpiryRE matches the validity the CLI prints above the token, on a
 // NORMALIZED copy of the output — see normalizePtyText for why the pattern has no
 // spaces in it.
@@ -199,25 +156,150 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 		return true, nil
 	}); err != nil {
+		// A token may have been printed and not accepted: the operator has just
+		// spent a one-time credential, so record what the screen looked like
+		// rather than making them mint another one to find out.
+		if diag := mintScrapeDiagnosis(sess.snapshot()); diag != nil {
+			slog.Error("the mint flow printed a token the scrape would not accept", append(diag,
+				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
+				"reason", redact(err.Error()))...)
+		}
 		return claudeAuthStatus{}, err
 	}
 	return c.Status(), nil
 }
 
-// scrapeMintedSetupToken returns the token in raw pty output, or "" when no
-// complete one has been printed yet.
+// mintedTokenOnScreenRE finds a token on a RENDERED row. No terminator is
+// required: a row is a finished line of cells, so the run ends where the screen
+// says it ends — which is the point of replaying the stream rather than
+// pattern-matching it.
+var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z0-9_-]*)`)
+
+// scrapeMintedSetupToken returns the token the CLI printed, or "" when no
+// complete one is on screen yet.
 //
-// It reads the RAW buffer deliberately. redact() turns exactly this string into
-// "[redacted]", so scraping a redacted buffer would never succeed and the flow
-// would hang until its deadline with the credential sitting right there.
-// redact() belongs on the error paths — lastLine, detectAuthError — and the
-// buffer has to stay raw for the success path to work at all.
+// It REPLAYS the pty stream onto a screen (vtScreen) and reads the token out of
+// a rendered row, because the bytes are not the text. The renderer positions
+// words with CHA instead of printing spaces, advances rows with CUD instead of
+// newlines, and on a repaint omits any cell whose character already matches the
+// screen. So matching the raw stream stops at the token's own colour change,
+// and deleting the escapes (stripANSI) joins rows and splices shut the gaps
+// where an unchanged cell was never re-sent. Both yield a shape-valid WRONG
+// credential, which parks the fleet on something unusable while the real token
+// is already unrecoverable — the CLI prints it once. See #1456, and #1457,
+// which shipped the stripping version before it was caught.
+//
+// It must never be given redacted text: redact() turns this exact string into
+// "[redacted]". redact() belongs on the error paths — lastLine,
+// detectAuthError, ptyTail.
+//
+// Four conditions, each of which fails CLOSED — returns "" and waits for the
+// next poll — rather than guessing:
+//
+//   - the replay applied every sequence in the stream. One it does not
+//     implement could have moved a cell it did not account for.
+//   - exactly one distinct candidate is on screen. The screen is a final state,
+//     so the token is written once; two different values mean the render is not
+//     what the operator saw.
+//   - the candidate does not touch the last column, which would mean it may
+//     continue on the next row.
+//   - the candidate is not on the last written row. The CLI prints two more
+//     rows after the token, so a token on the last row may still be mid-write.
+//
+// Cell elision, the mechanism that defeats every pattern over the stream, is
+// harmless HERE by construction: the renderer omits a cell only when the screen
+// already holds that character, so a cell missing from the stream is a cell the
+// replay already has right. The first paint of a token row omits nothing (the
+// cells were blank), and every repaint can only leave correct cells untouched.
 func scrapeMintedSetupToken(raw string) string {
-	m := mintedSetupTokenRE.FindStringSubmatch(raw)
-	if m == nil {
+	// Cheap gate first: the screen is ptyCols x ptyRows cells and awaitCode
+	// polls five times a second, so the replay runs only once the token has
+	// actually appeared. normalizePtyText finds the prefix however it was laid
+	// out, including split across a colour change.
+	if !strings.Contains(normalizePtyText(raw), setupTokenPrefix) {
 		return ""
 	}
-	return m[1]
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(raw)
+	if len(screen.unapplied) != 0 {
+		return ""
+	}
+	lines := screen.lines()
+
+	found := ""
+	for i, line := range lines {
+		for _, m := range mintedTokenOnScreenRE.FindAllStringSubmatchIndex(line, -1) {
+			token := line[m[2]:m[3]]
+			if m[3] >= ptyCols || i >= len(lines)-1 {
+				return ""
+			}
+			if found != "" && found != token {
+				return ""
+			}
+			found = token
+		}
+	}
+	return found
+}
+
+// mintScrapeDiagnosis describes a token the scrape would not accept, carrying no
+// part of it: where the prefix is visible, how long the run is in each form, and
+// which of the scrape's conditions failed.
+//
+// It exists because the alternative is another attempt, and the CLI shows a
+// minted token once — so every diagnostic retry costs the operator a real
+// year-long credential. Returns nil when no token was printed at all, which is
+// the ordinary failure and needs no extra record.
+func mintScrapeDiagnosis(raw string) []any {
+	normalized := normalizePtyText(raw)
+	if !strings.Contains(raw, setupTokenPrefix) && !strings.Contains(normalized, setupTokenPrefix) {
+		return nil
+	}
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(raw)
+	lines := screen.lines()
+
+	diag := []any{
+		"prefix_in_raw", strings.Contains(raw, setupTokenPrefix),
+		"raw_run_len", tokenRunLen(raw),
+		"normalized_run_len", tokenRunLen(normalized),
+		"unapplied_sequences", strings.Join(screen.unapplied, ","),
+		"screen_rows", len(lines),
+	}
+	for i, line := range lines {
+		m := mintedTokenOnScreenRE.FindStringSubmatchIndex(line)
+		if m == nil {
+			continue
+		}
+		return append(diag,
+			"screen_run_len", m[3]-m[2],
+			"screen_row", i,
+			"ends_at_last_column", m[3] >= ptyCols,
+			"is_last_row", i >= len(lines)-1)
+	}
+	return append(diag, "on_screen", false)
+}
+
+// tokenRunLen is the length of the token-alphabet run starting at the prefix, or
+// 0 when the prefix is not there. Shorter than a token means the form it was
+// measured in lost characters; longer means it gained its neighbours.
+func tokenRunLen(s string) int {
+	i := strings.Index(s, setupTokenPrefix)
+	if i < 0 {
+		return 0
+	}
+	n := 0
+	for _, r := range s[i:] {
+		if !isTokenRune(r) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+func isTokenRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
 }
 
 // mintedSetupTokenExpiry reads the validity the CLI printed above the token and
