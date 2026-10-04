@@ -546,3 +546,18 @@ func TestSetupTokenIsVerifiedBeforeItIsStored(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoveStagedFilesRefusesWithoutAPredicate: the predicate is what tells a
+// staged file holding the credential from one that does not, and four rounds of
+// this leak came from guessing at it. A nil one must fail loudly rather than
+// delete nothing and report success.
+func TestRemoveStagedFilesRefusesWithoutAPredicate(t *testing.T) {
+	n, err := agent.RemoveStagedSetupTokenFiles(t.TempDir(), nil)
+
+	if err == nil {
+		t.Fatal("a nil predicate was accepted")
+	}
+	if n != 0 {
+		t.Errorf("removed %d files without a predicate", n)
+	}
+}

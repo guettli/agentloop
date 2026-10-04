@@ -39,13 +39,25 @@ import (
 //
 // This file is the PASTE path: `claude setup-token` prints the token to the
 // terminal and saves it nowhere, so the operator runs it wherever they have a
-// browser and pastes the result here. It exists, and shipped first, because it
-// cannot fail for environmental reasons — it is the path that guarantees a token
-// can always be supplied. Driving the binary under a pty from the daemon (as the
-// reconnect flow does for `auth login`) is the other way in and lives in
-// claudesetuptokenmint.go; it is better when it works, because the CLI reports
-// the token's real validity and the token never passes through a clipboard.
-// Both share the gate and the operator check below via setupTokenEntryAllowed.
+// browser and pastes the result here. It shipped first because it needed nothing
+// of the daemon but a text field.
+//
+// It no longer "cannot fail for environmental reasons", and the comment that
+// said so was left standing for one commit too long. Since #1456 a paste is
+// verified against the live API before it is stored, so this path now needs a
+// resolvable `claude` binary and egress just as the mint path does: on a fresh
+// Pod, before acpx has fetched the CLI into $HOME/.npm/_npx, an operator holding
+// a good token cannot store it. That is the intended trade -- storing an
+// unverified token is what parks the fleet, and a paste can lose a character to
+// a clipboard as easily as a capture can lose one to a repaint -- but it is a
+// weaker guarantee than this file used to make, and claiming otherwise is the
+// mistake this feature keeps being bitten by.
+//
+// Driving the binary under a pty from the daemon (as the reconnect flow does for
+// `auth login`) is the other way in and lives in claudesetuptokenmint.go; it is
+// better when it works, because the CLI reports the token's real validity and
+// the token never passes through a clipboard. Both share the gate and the
+// operator check below via setupTokenEntryAllowed.
 
 // claudeSetupTokenGateEnvVar opts the daemon into the experimental setup-token
 // entry points. It must equal claudeSetupTokenGateValue exactly — a bare
@@ -348,6 +360,13 @@ func refusedScreenSidecar(raw string) string {
 // "39m385246m") wedged between the halves. The escape sequences have to go as
 // sequences, which is what normalizePtyText does: strip ANSI, then strip
 // whitespace, which also rejoins a token the renderer wrapped across rows.
+//
+// Two layouts would still defeat it, neither reachable: a foreign printable byte
+// wedged mid-token (the renderer writes a styled run into consecutive cells, so
+// it cannot), and a DCS or APC sequence mid-token, whose payload ansiSeqPattern
+// deliberately does not strip -- those arrive only as a terminal's REPLY to a
+// query, and the daemon's pty has no responder (which is why the tmux oracle
+// needs `stty -echo` and the daemon does not).
 func holdsTokenInTerminalOutput(content, token string) bool {
 	if strings.Contains(content, token) {
 		return true
