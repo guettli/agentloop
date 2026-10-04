@@ -254,8 +254,12 @@ func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, rendered string
 	// anything but the replay that just refused them, which would leave an
 	// operator eyeballing kilobytes of escapes to find the token they just paid
 	// for. Best-effort: the raw bytes above are the thing that must not be lost.
-	if rendered != "" {
-		_ = writeFileAtomic(strings.TrimSuffix(path, ".pty")+".screen.txt", []byte(rendered))
+	if rendered == "" {
+		return path, nil
+	}
+	sidecar := strings.TrimSuffix(path, ".pty") + ".screen.txt"
+	if err := writeFileAtomic(sidecar, []byte(rendered)); err != nil {
+		return path, fmt.Errorf("wrote the raw capture to %s but could not write the readable copy: %w", path, err)
 	}
 	return path, nil
 }
@@ -269,24 +273,27 @@ func ReadStagedClaudeSetupToken(path string) (ClaudeSetupToken, bool) {
 // token. Captures are a few kilobytes; a larger file is not one of ours.
 const stagedFileScanLimit = 4 << 20
 
-// RemoveStagedClaudeSetupTokensFor drops every staged FILE containing token, and
-// reports how many it removed. Called once that token has become the real
-// credential, so no copy of a LIVE credential lingers in cleartext outside the
-// credential store.
+// RemoveStagedSetupTokenFiles drops every staged FILE for which holds reports
+// that it carries the credential, and returns how many it removed. Called once a
+// token has become the real credential, so no copy of a LIVE one lingers in
+// cleartext outside the credential store.
 //
-// Every form counts, not just the JSON records: a raw .pty capture and its
-// rendered sidecar hold the token too, and an operator who recovers a token from
-// a capture and pastes it would otherwise leave the live credential sitting
-// there for ever. Matched by CONTENT rather than by path, because the same token
-// can have been staged more than once -- a retried mint, a daemon restart
-// mid-verification -- and because a .tmp left by a crash between write and
-// rename holds it just the same.
-func RemoveStagedClaudeSetupTokensFor(home, token string) (int, error) {
+// Every form counts, not just the JSON records: a raw .pty capture, its rendered
+// sidecar and a .tmp left by a crash between write and rename all hold the token
+// too, and an operator who recovers one from a capture and pastes it would
+// otherwise leave the live credential sitting there for ever.
+//
+// The predicate comes from the CALLER because recognising a token in terminal
+// output needs the escape grammar, which lives in internal/webui. Three rounds
+// of this leak were fixed with a plain substring match before it was noticed
+// that a raw capture never spells the token out: the CLI splits it with its own
+// colour change, and the digits inside those escapes land between the halves.
+func RemoveStagedSetupTokenFiles(home string, holds func(data []byte) bool) (int, error) {
 	if home == "" {
 		return 0, errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
-	if strings.TrimSpace(token) == "" {
-		return 0, errors.New("setup-token is empty")
+	if holds == nil {
+		return 0, errors.New("no predicate: refusing to guess which staged files hold the credential")
 	}
 	dir := ClaudeStagedSetupTokenDir(home)
 	entries, err := os.ReadDir(dir)
@@ -302,14 +309,14 @@ func RemoveStagedClaudeSetupTokensFor(home, token string) (int, error) {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		if info, err := e.Info(); err == nil && info.Size() > stagedFileScanLimit {
+		if info, err := e.Info(); err != nil || info.Size() > stagedFileScanLimit {
 			continue
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
 		}
-		if !strings.Contains(string(data), token) {
+		if !holds(data) {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

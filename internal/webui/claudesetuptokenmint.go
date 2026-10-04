@@ -180,14 +180,16 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			// right -- a half-read token parks the fleet -- but the operator has
 			// just spent a one-time credential, and these bytes are the only copy
 			// of it. Keep them, and say where.
-			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out), renderedScreen(out), c.now())
+			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
+				refusedScreenSidecar(out), c.now())
 			slog.Error("the mint flow printed a token the scrape would not accept", append(diag,
 				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
 				"capture", capture, "capture_error", errText(captureErr),
 				"reason", redact(err.Error()))...)
-			if captureErr == nil {
+			if capture != "" {
 				return claudeAuthStatus{}, fmt.Errorf("%w — the token the CLI printed could not be read back, "+
-					"so the raw terminal output was saved at %s; the credential is not lost", err, capture)
+					"so the terminal output was saved at %s, with a readable copy at %s; "+
+					"the credential is not lost", err, capture, strings.TrimSuffix(capture, ".pty")+".screen.txt")
 			}
 		}
 		return claudeAuthStatus{}, err

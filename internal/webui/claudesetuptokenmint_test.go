@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -857,7 +858,9 @@ func TestStagingNeverOverwrites(t *testing.T) {
 		t.Errorf("%d staged tokens, want both", n)
 	}
 	// Removing by value takes only the matching one.
-	removed, err := agent.RemoveStagedClaudeSetupTokensFor(home, first.Token)
+	removed, err := agent.RemoveStagedSetupTokenFiles(home, func(data []byte) bool {
+		return holdsTokenInAnyLayout(string(data), first.Token)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -964,8 +967,16 @@ func stagedFiles(t *testing.T, home string) []string {
 // the LIVE credential sitting in cleartext outside the credential store.
 func TestStagedCapturesAreRemovedOnceTheTokenIsLive(t *testing.T) {
 	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
-	// A screen the replay refuses, so the capture path runs.
-	payload := "\x1b[3b" + mintSuccessScreen("1 year", testSetupToken)
+	// A screen the replay refuses (CSI b is structural and unimplemented) whose
+	// token is ALSO split by its own colour change — the real #1456 layout. A
+	// contiguous fixture here would share the blind spot that let the raw
+	// capture survive cleanup for three rounds: the bytes never spell the token
+	// out, so a contiguous match cannot find it.
+	cut := len(testSetupToken) - 17
+	payload := "\x1b[3bYour OAuth token (valid for 1 year):\r\n" +
+		"\x1b[38;5;246m" + testSetupToken[:cut] +
+		"\x1b[39m\x1b[38;5;246m" + testSetupToken[cut:] + "\x1b[39m\r\n" +
+		"Store this token securely.\r\n"
 	s, home := newMintServer(t, now, "goodcode", payload)
 	if w := mintStart(t, s); w.Code != http.StatusOK {
 		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
@@ -1005,8 +1016,28 @@ func TestStagedCapturesAreRemovedOnceTheTokenIsLive(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if strings.Contains(string(body), testSetupToken) {
+		// Checked the way the credential can actually be recovered — stripped of
+		// everything outside the token's alphabet — not just contiguously.
+		if holdsTokenInAnyLayout(string(body), testSetupToken) {
 			t.Errorf("%s still holds the now-live credential", n)
 		}
 	}
+}
+
+// testANSI is an independent escape matcher, so this test does not check the
+// production code with the production code. Deliberately cruder: drop anything
+// from ESC to the first letter, then drop whitespace.
+var testANSI = regexp.MustCompile(`\x1b[^a-zA-Z]*[a-zA-Z]`)
+
+// holdsTokenInAnyLayout mirrors how a credential is actually recoverable from
+// terminal bytes: remove the escape sequences, close up the whitespace, look.
+func holdsTokenInAnyLayout(content, token string) bool {
+	flat := testANSI.ReplaceAllString(content, "")
+	flat = strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, flat)
+	return strings.Contains(content, token) || strings.Contains(flat, token)
 }

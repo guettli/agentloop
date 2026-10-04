@@ -297,3 +297,64 @@ func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
 }
+
+// clearStagedCopies removes every staged file holding a token that has just
+// become the fleet's credential — the JSON record, a raw .pty capture, its
+// rendered sidecar, a .tmp left by a crash. Advisory: the token is already
+// stored, so a failure here is logged, not returned.
+func clearStagedCopies(home, token, how string) {
+	n, err := agent.RemoveStagedSetupTokenFiles(home, func(data []byte) bool {
+		return holdsTokenInTerminalOutput(string(data), token)
+	})
+	if err != nil {
+		slog.Warn("could not remove staged copies of a setup-token that is now live",
+			"component", "webui", "subsystem", "claude-auth", "how", how, "reason", redact(err.Error()))
+		return
+	}
+	if n == 0 {
+		return
+	}
+	slog.Info("removed staged copies of a setup-token that is now live",
+		"component", "webui", "subsystem", "claude-auth", "how", how, "removed", n)
+}
+
+// refusedScreenSidecar renders a capture the scrape refused, with a header
+// saying so.
+//
+// The header matters: this is the render the daemon declined to trust, so a
+// token read out of it may be subtly wrong. Saying which sequences it could not
+// apply tells the operator how much to doubt it — and the paste path verifies
+// against the live API anyway, so a wrong token costs a re-paste rather than the
+// fleet.
+func refusedScreenSidecar(raw string) string {
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(raw)
+	lines := screen.lines()
+	if len(lines) == 0 {
+		return ""
+	}
+	header := "# agentloop: the screen below is a RENDER OF A CAPTURE THE DAEMON REFUSED.\n" +
+		"# A token read from it may be wrong; paste it into the Long-lived token card,\n" +
+		"# which verifies it against the API before storing it.\n"
+	if len(screen.unapplied) > 0 {
+		header += "# sequences this render could not apply: " + strings.Join(screen.unapplied, ", ") + "\n"
+	}
+	return header + "#\n" + strings.Join(lines, "\n") + "\n"
+}
+
+// holdsTokenInTerminalOutput reports whether content carries token in any layout
+// a terminal might have written it.
+//
+// A contiguous match is not enough, and three fixes to this leak missed why: a
+// raw capture holds the token split by the CLI's own colour change, so the bytes
+// never spell it out — and dropping only non-alphabet characters leaves the
+// DIGITS from inside those escapes ("\x1b[39m\x1b[38;5;246m" becomes
+// "39m385246m") wedged between the halves. The escape sequences have to go as
+// sequences, which is what normalizePtyText does: strip ANSI, then strip
+// whitespace, which also rejoins a token the renderer wrapped across rows.
+func holdsTokenInTerminalOutput(content, token string) bool {
+	if strings.Contains(content, token) {
+		return true
+	}
+	return strings.Contains(normalizePtyText(content), token)
+}

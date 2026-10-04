@@ -11,8 +11,6 @@ import (
 	"os/exec"
 	"strings"
 	"time"
-
-	"github.com/guettli/agentloop/internal/agent"
 )
 
 // Proving a captured token actually works, before the fleet depends on it.
@@ -135,15 +133,21 @@ func runVerify(ctx context.Context, bin, token, home, nonce string) (string, err
 const promptPhrase = "reply with exactly this text"
 
 // answered reports whether some line is the model's answer rather than an echo
-// of what it was asked. A line that IS the nonce is the answer; a line that
-// merely contains it qualifies only if it is not quoting the instruction.
+// of what it was asked.
+//
+// A line that IS the nonce is the answer. A line that merely contains it
+// qualifies only when the output shows no sign of quoting the request at all --
+// because an echo that WRAPS puts the nonce on a line of its own, where a
+// per-line phrase check cannot see the instruction two lines above it.
 func answered(out, nonce string) bool {
-	for _, line := range strings.Split(stripANSI(out), "\n") {
+	clean := stripANSI(out)
+	echoing := strings.Contains(strings.ToLower(clean), promptPhrase)
+	for _, line := range strings.Split(clean, "\n") {
 		t := strings.TrimSpace(line)
 		if t == nonce {
 			return true
 		}
-		if strings.Contains(t, nonce) && !strings.Contains(strings.ToLower(t), promptPhrase) {
+		if !echoing && strings.Contains(t, nonce) {
 			return true
 		}
 	}
@@ -177,35 +181,4 @@ func verifyNonce() (string, error) {
 		return "", err
 	}
 	return "agentloop-ok-" + hex.EncodeToString(b), nil
-}
-
-// clearStagedCopies removes every staged file holding a token that has just
-// become the fleet's credential — the JSON record, a raw .pty capture, its
-// rendered sidecar, a .tmp left by a crash. Advisory: the token is already
-// stored, so a failure here is logged, not returned.
-func clearStagedCopies(home, token, how string) {
-	n, err := agent.RemoveStagedClaudeSetupTokensFor(home, token)
-	if err != nil {
-		slog.Warn("could not remove staged copies of a setup-token that is now live",
-			"component", "webui", "subsystem", "claude-auth", "how", how, "reason", redact(err.Error()))
-		return
-	}
-	if n == 0 {
-		return
-	}
-	slog.Info("removed staged copies of a setup-token that is now live",
-		"component", "webui", "subsystem", "claude-auth", "how", how, "removed", n)
-}
-
-// renderedScreen is the replay's view of a capture, for the human-readable
-// sidecar written next to a refused one. Empty when the stream renders to
-// nothing, which keeps a useless file off disk.
-func renderedScreen(raw string) string {
-	screen := newVTScreen(ptyCols, ptyRows)
-	screen.write(raw)
-	lines := screen.lines()
-	if len(lines) == 0 {
-		return ""
-	}
-	return strings.Join(lines, "\n") + "\n"
 }

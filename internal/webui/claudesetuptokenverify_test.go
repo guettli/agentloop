@@ -192,3 +192,32 @@ exit 1
 		t.Errorf("the API's own refusal was not recognised: %v", err)
 	}
 }
+
+// TestVerifySetupTokenIgnoresAWrappedEcho: an echo that wraps puts the nonce on
+// a line of its own, where a per-line check for the instruction cannot see it
+// two lines above. Surviving an output format nobody has seen is the whole job
+// of this check — the real binary does not echo at all.
+func TestVerifySetupTokenIgnoresAWrappedEcho(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "claude")
+	// The prompt, wrapped so the nonce lands alone on the last line.
+	body := `#!/bin/sh
+nonce=$(printf '%s\n' "$*" | tr ' ' '\n' | grep '^agentloop-ok-' | head -1)
+echo "claude: error: unrecognized arguments"
+echo "usage: claude -p Reply with exactly this text and nothing"
+echo "else: $nonce"
+exit 2
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := verifySetupToken(context.Background(), script, testSetupToken)
+
+	if err == nil {
+		t.Fatal("a wrapped echo of the prompt was accepted as the model's answer")
+	}
+	if errors.Is(err, errTokenRejected) {
+		t.Error("a wrapped echo was read as a refusal; a good token would be discarded")
+	}
+}
