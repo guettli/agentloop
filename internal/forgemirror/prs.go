@@ -21,16 +21,16 @@ func (m *Mirror) UpsertPR(row PRRow) (written bool, err error) {
 		merged = 1
 	}
 	res, err := m.db.Exec(`
-		INSERT INTO prs (number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(number) DO UPDATE SET
+		INSERT INTO prs (loop, number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(loop, number) DO UPDATE SET
 			state=excluded.state, merged=excluded.merged, mergeability=excluded.mergeability,
 			head_branch=excluded.head_branch, head_sha=excluded.head_sha,
 			base_branch=excluded.base_branch, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
 		WHERE excluded.updated_at > prs.updated_at`,
-		row.Number, row.State, merged, row.Mergeability, row.HeadBranch, row.HeadSHA,
+		m.loop, row.Number, row.State, merged, row.Mergeability, row.HeadBranch, row.HeadSHA,
 		row.BaseBranch, row.HTMLURL, marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
 		return false, fmt.Errorf("forgemirror: upsert pr %d: %w", row.Number, err)
@@ -64,7 +64,7 @@ const prSelect = `SELECT number, state, merged, mergeability, head_branch, head_
 
 // GetPR returns the mirrored PR row for n, or ErrNotFound.
 func (m *Mirror) GetPR(n int) (PRRow, error) {
-	row, err := m.scanPR(m.db.QueryRow(prSelect+` WHERE number=?`, n).Scan)
+	row, err := m.scanPR(m.db.QueryRow(prSelect+` WHERE loop=? AND number=?`, m.loop, n).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PRRow{}, ErrNotFound
 	}
@@ -76,7 +76,7 @@ func (m *Mirror) GetPR(n int) (PRRow, error) {
 
 // ListPRsByLabel returns every open PR carrying label.
 func (m *Mirror) ListPRsByLabel(label string) ([]PRRow, error) {
-	rows, err := m.db.Query(prSelect + ` WHERE state='open' ORDER BY number`)
+	rows, err := m.db.Query(prSelect+` WHERE loop=? AND state='open' ORDER BY number`, m.loop)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list prs by label %q: %w", label, err)
 	}
@@ -97,7 +97,7 @@ func (m *Mirror) ListPRsByLabel(label string) ([]PRRow, error) {
 // FindPRByBranchPrefix returns the first open PR whose head branch starts with
 // prefix (lowest number first), or ErrNotFound when none matches.
 func (m *Mirror) FindPRByBranchPrefix(prefix string) (PRRow, error) {
-	rows, err := m.db.Query(prSelect+` WHERE state='open' AND head_branch LIKE ? ORDER BY number`, prefix+"%")
+	rows, err := m.db.Query(prSelect+` WHERE loop=? AND state='open' AND head_branch LIKE ? ORDER BY number`, m.loop, prefix+"%")
 	if err != nil {
 		return PRRow{}, fmt.Errorf("forgemirror: find pr by prefix %q: %w", prefix, err)
 	}
@@ -124,10 +124,10 @@ func (m *Mirror) DeletePR(n int) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM prs WHERE number=?`, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM prs WHERE loop=? AND number=?`, m.loop, n); err != nil {
 		return fmt.Errorf("forgemirror: delete pr %d: %w", n, err)
 	}
-	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind='pr' AND parent_num=?`, n); err != nil {
+	if _, err := tx.Exec(`DELETE FROM comments WHERE loop=? AND parent_kind='pr' AND parent_num=?`, m.loop, n); err != nil {
 		return fmt.Errorf("forgemirror: delete comments for pr %d: %w", n, err)
 	}
 
@@ -137,10 +137,10 @@ func (m *Mirror) DeletePR(n int) error {
 		PRCIKey(n).String(),
 	}
 	for _, k := range keys {
-		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, k); err != nil {
+		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE loop=? AND resource_key=?`, m.loop, k); err != nil {
 			return fmt.Errorf("forgemirror: delete etag %s: %w", k, err)
 		}
-		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE resource_key=?`, k); err != nil {
+		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE loop=? AND resource_key=?`, m.loop, k); err != nil {
 			return fmt.Errorf("forgemirror: delete dirty_queue %s: %w", k, err)
 		}
 	}

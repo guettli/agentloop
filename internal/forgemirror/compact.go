@@ -24,9 +24,10 @@ func (m *Mirror) Compact(ctx context.Context) error {
 	cutoff := rfc3339(m.now().Add(-commentRetention))
 	if _, err := m.db.ExecContext(ctx, `
 		DELETE FROM comments
-		WHERE parent_kind='issue'
+		WHERE loop=?
+		  AND parent_kind='issue'
 		  AND created_at < ?
-		  AND parent_num IN (SELECT number FROM issues WHERE state='closed')`, cutoff); err != nil {
+		  AND parent_num IN (SELECT number FROM issues WHERE loop=? AND state='closed')`, m.loop, cutoff, m.loop); err != nil {
 		return fmt.Errorf("forgemirror: compact comments: %w", err)
 	}
 

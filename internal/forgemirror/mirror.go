@@ -69,11 +69,6 @@ func (s *Store) Loop(name string) *Mirror {
 	return &Mirror{db: s.db, loop: name, now: time.Now}
 }
 
-// DB exposes the shared handle for the one-time importer, which writes rows for
-// many loops in a single transaction and so cannot go through a per-loop
-// Mirror.
-func (s *Store) DB() *sql.DB { return s.db }
-
 // Close releases the shared database. Per-loop Mirrors become unusable.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
@@ -131,16 +126,19 @@ func openMigrated(path string) (*sql.DB, error) {
 // pendingBodyPreviews lists the rows needing a preview computed, so the scan's
 // cursor is closed by a defer rather than on every error path.
 func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
-	rows, err := db.Query(`SELECT number, body FROM issues WHERE body != '' AND body_preview = ''`)
+	// Not scoped to one loop: this runs once at migration time over the whole
+	// shared database, so it carries the loop as part of each row's key.
+	rows, err := db.Query(`SELECT loop, number, body FROM issues WHERE body != '' AND body_preview = ''`)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: scan for body_preview backfill: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var todo []bodyPreviewFix
 	for rows.Next() {
+		var loop string
 		var n int
 		var body string
-		if err := rows.Scan(&n, &body); err != nil {
+		if err := rows.Scan(&loop, &n, &body); err != nil {
 			return nil, fmt.Errorf("forgemirror: read row for body_preview backfill: %w", err)
 		}
 		// Only queue rows whose preview is actually non-empty: a body of pure
@@ -149,7 +147,7 @@ func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
 		// a ~20-byte preview pins the whole multi-KB body alive until the
 		// backfill commits. Measured 25x heap on 1,400 rows.
 		if p := BodyPreview(body); p != "" {
-			todo = append(todo, bodyPreviewFix{number: n, preview: strings.Clone(p)})
+			todo = append(todo, bodyPreviewFix{loop: loop, number: n, preview: strings.Clone(p)})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -165,6 +163,7 @@ var backfillRuns atomic.Int64
 
 // bodyPreviewFix is one row the backfill has to rewrite.
 type bodyPreviewFix struct {
+	loop    string
 	number  int
 	preview string
 }
@@ -197,8 +196,9 @@ func backfillBodyPreviews(db *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, p := range todo {
-		if _, err := tx.Exec(`UPDATE issues SET body_preview=? WHERE number=?`, p.preview, p.number); err != nil {
-			return fmt.Errorf("forgemirror: backfill body_preview for issue %d: %w", p.number, err)
+		if _, err := tx.Exec(`UPDATE issues SET body_preview=? WHERE loop=? AND number=?`,
+			p.preview, p.loop, p.number); err != nil {
+			return fmt.Errorf("forgemirror: backfill body_preview for %s issue %d: %w", p.loop, p.number, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -10,7 +10,7 @@ func (m *Mirror) PRNumberByHeadSHA(sha string) (int, bool) {
 		return 0, false
 	}
 	var n int
-	err := m.db.QueryRow(`SELECT number FROM prs WHERE head_sha=? AND state='open' ORDER BY number LIMIT 1`, sha).Scan(&n)
+	err := m.db.QueryRow(`SELECT number FROM prs WHERE loop=? AND head_sha=? AND state='open' ORDER BY number LIMIT 1`, m.loop, sha).Scan(&n)
 	if err == sql.ErrNoRows || err != nil {
 		return 0, false
 	}
@@ -25,7 +25,7 @@ func (m *Mirror) PRNumberByBranch(branch string) (int, bool) {
 		return 0, false
 	}
 	var n int
-	err := m.db.QueryRow(`SELECT number FROM prs WHERE head_branch=? AND state='open' ORDER BY number LIMIT 1`, branch).Scan(&n)
+	err := m.db.QueryRow(`SELECT number FROM prs WHERE loop=? AND head_branch=? AND state='open' ORDER BY number LIMIT 1`, m.loop, branch).Scan(&n)
 	if err == sql.ErrNoRows || err != nil {
 		return 0, false
 	}

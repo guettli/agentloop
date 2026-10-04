@@ -55,6 +55,14 @@ type mirrorRegistry struct {
 	// time.Now by newMirrorRegistry; tests override it.
 	now func() time.Time
 
+	// store is the one shared mirror database for every loop (issue #1452).
+	// Opened lazily on first build so a daemon with no loops never creates the
+	// file, and nil when opening failed -- in which case every loop falls back
+	// to passthrough, exactly as a per-loop open failure used to do for one.
+	store     *forgemirror.Store
+	storeOnce sync.Once
+	storeErr  error
+
 	mu    sync.Mutex
 	loops map[string]*loopMirror
 	// delivered caches the last verified webhook delivery per loop, mirroring
@@ -353,6 +361,64 @@ func (r *mirrorRegistry) writeDelivery(name string, at time.Time) error {
 	return os.WriteFile(filepath.Join(dir, webhookDeliveryFile), buf, 0o644)
 }
 
+// storePath is the shared mirror file: one for the whole daemon, with no loop
+// component in the path. That is the change -- see issue #1452 and
+// internal/forgemirror/schema_v6.sql.
+func (r *mirrorRegistry) storePath() string {
+	return filepath.Join(r.dataDir, "forge.db")
+}
+
+// sharedStore opens the shared database once and runs the one-time import of
+// the old per-loop files. Both are idempotent, and both are deliberately done
+// here rather than at daemon start: a daemon with no configured loops should
+// not create the file at all.
+func (r *mirrorRegistry) sharedStore() (*forgemirror.Store, error) {
+	r.storeOnce.Do(func() {
+		st, err := forgemirror.OpenStore(r.storePath())
+		if err != nil {
+			r.storeErr = err
+			return
+		}
+		r.store = st
+		// Close the shared database when the daemon context ends, so WAL is
+		// checkpointed on a clean shutdown instead of left for recovery.
+		go func() {
+			<-r.ctx.Done()
+			if err := st.Close(); err != nil {
+				slog.Warn("closing the shared mirror database failed", "component", "forgemirror", "err", err)
+			}
+		}()
+		// Import before any loop reads: the legacy files are left in place, so
+		// this is replayable and a rollback needs no data move. A failure here
+		// is logged, not fatal -- the affected loops just start cold.
+		if err := forgemirror.ImportPerLoopFiles(st, r.dataDir, r.legacyLoopDirs()); err != nil {
+			slog.WarnContext(r.ctx, "per-loop mirror import failed; affected loops start cold and refill from the forge",
+				"component", "forgemirror", "err", err)
+		}
+	})
+	if r.storeErr != nil {
+		return nil, r.storeErr
+	}
+	return r.store, nil
+}
+
+// legacyLoopDirs lists the directories under dataDir that could hold an old
+// per-loop forge.db. Read from disk rather than from config so a loop that has
+// since been removed from the config still gets its history imported.
+func (r *mirrorRegistry) legacyLoopDirs() []string {
+	entries, err := os.ReadDir(r.dataDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
 // build opens the mirror for a loop and starts its Reconciler. It must be
 // called with r.mu held.
 func (r *mirrorRegistry) build(l *config.Repo, under tracker.Tracker) *loopMirror {
@@ -362,13 +428,13 @@ func (r *mirrorRegistry) build(l *config.Repo, under tracker.Tracker) *loopMirro
 		slog.WarnContext(r.ctx, "mkdir failed; falling back to passthrough", "component", "forgemirror", "loop", l.Name, "dir", dir, "err", err)
 		return &loopMirror{tr: under, metrics: mm}
 	}
-	path := filepath.Join(dir, "forge.db")
-	m, err := forgemirror.Open(path)
+	store, err := r.sharedStore()
 	if err != nil {
-		slog.WarnContext(r.ctx, "mirror DB unreadable; falling back to passthrough. Delete the DB file to force a fresh ColdSync.",
-			"component", "forgemirror", "loop", l.Name, "path", path, "err", err)
+		slog.WarnContext(r.ctx, "shared mirror DB unreadable; falling back to passthrough. Delete the DB file to force a fresh ColdSync.",
+			"component", "forgemirror", "loop", l.Name, "path", r.storePath(), "err", err)
 		return &loopMirror{tr: under, metrics: mm}
 	}
+	m := store.Loop(l.Name)
 	m.AttachMetrics(mm)
 	cached := tracker.NewCachedClient(under, m, tracker.WithCacheObserver(r.reg))
 	rec := forgemirror.NewReconciler(m, cached, r.recCfg)

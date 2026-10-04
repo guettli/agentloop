@@ -7,7 +7,7 @@ import (
 
 func TestOpenMigratesToCurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -24,7 +24,7 @@ func TestOpenMigratesToCurrent(t *testing.T) {
 
 func TestOpenIsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("first Open: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 	}
 
 	// Re-opening an already-migrated file must be a no-op, not re-run DDL.
-	m2, err := Open(path)
+	m2, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 
 func TestMigrateRejectsNewerSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestMigrateRejectsNewerSchema(t *testing.T) {
 
 func TestExpectedTablesExist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestExpectedTablesExist(t *testing.T) {
 // surviving CI cache.
 func TestSchemaV4DropsWorkflowRuns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "forge.db")
-	m, err := Open(path)
+	m, err := openTestLoop(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

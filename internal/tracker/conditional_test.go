@@ -111,7 +111,7 @@ var (
 
 func cachedCondClient(t *testing.T) (*CachedClient, *condStub, *forgemirror.Mirror) {
 	t.Helper()
-	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}
@@ -525,7 +525,7 @@ func TestFetchIssuesByLabelConditionalPersistsAndSkipsOn304(t *testing.T) {
 // in-memory slot as an empty result. Instead the first post-restart call is a
 // plain GET that repopulates the slot.
 func TestListWorkflowRunsNoStaleETagAfterRestart(t *testing.T) {
-	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}

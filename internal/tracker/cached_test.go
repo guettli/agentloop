@@ -216,7 +216,7 @@ var _ Tracker = (*countingTracker)(nil)
 
 func cachedTestClient(t *testing.T) (*CachedClient, *countingTracker, *forgemirror.Mirror) {
 	t.Helper()
-	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
 	if err != nil {
 		t.Fatalf("Open mirror: %v", err)
 	}
@@ -961,4 +961,15 @@ func TestCachedSetLabelsInvalidatesLabelEventsCache(t *testing.T) {
 	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 2 {
 		t.Fatalf("self-authored label change must invalidate the timeline cache; hits=%d, want 2", n)
 	}
+}
+
+// openSharedTestMirror gives a per-loop handle on a shared mirror database.
+// The mirror became one file for all loops in issue #1452, so tests that used
+// to call openSharedTestMirror(path) go through a Store now.
+func openSharedTestMirror(path string) (*forgemirror.Mirror, error) {
+	st, err := forgemirror.OpenStore(path)
+	if err != nil {
+		return nil, err
+	}
+	return st.Loop("test"), nil
 }

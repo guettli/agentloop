@@ -61,7 +61,7 @@ func TestMarkDirtyFromWebhookSuppressesSelfEchoByState(t *testing.T) {
 	newRegistryWithMirror := func(t *testing.T) (*mirrorRegistry, *forgemirror.Mirror) {
 		t.Helper()
 		r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
-		m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+		m, err := openSharedTestMirror(filepath.Join(t.TempDir(), "forge.db"))
 		if err != nil {
 			t.Fatalf("Open mirror: %v", err)
 		}
@@ -434,4 +434,14 @@ func TestEnsureWebhookInstalledSerializesConcurrentCallers(t *testing.T) {
 	if lm.webhookAttemptedFor != webhookEventSetKey(false) {
 		t.Errorf("webhookAttemptedFor = %q, want %q", lm.webhookAttemptedFor, webhookEventSetKey(false))
 	}
+}
+
+// openSharedTestMirror gives a per-loop handle on a shared mirror database
+// (issue #1452: one file for all loops, so Open became OpenStore + Loop).
+func openSharedTestMirror(path string) (*forgemirror.Mirror, error) {
+	st, err := forgemirror.OpenStore(path)
+	if err != nil {
+		return nil, err
+	}
+	return st.Loop("test"), nil
 }
