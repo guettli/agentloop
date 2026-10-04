@@ -941,7 +941,20 @@ func ptyTail(out, submittedCode string) string {
 	return joined
 }
 
-var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
+// ansiRE matches what the CLI's renderer emits, in the order it must be tried:
+// the full escape sequences first, then stray control bytes.
+//
+// The private-parameter CSI forms and the two-byte ESC sequences are not
+// theoretical. #1449's own error message reached the operator as
+//
+//	claude setup-token did not complete: (B[>4m[<u78[>4m[<u
+//
+// which is the terminal-restore burst -- ESC ( B (charset), CSI > 4 m
+// (modifyOtherKeys), CSI < u (pop keyboard flags), ESC 7 / ESC 8 (save and
+// restore cursor) -- with only the ESC byte removed, by the stray-control-byte
+// class at the end. Every sequence the renderer uses has to be matched as a
+// whole, or its tail survives as garbage in error details and log tails.
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;:<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()*+][ -~]|\x1b[0-9=><#]|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
 
 // stripANSI removes ANSI escape sequences and stray control bytes so error
 // details and tests read plain text.
