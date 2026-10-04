@@ -354,7 +354,7 @@ func newDaemonCmd() *cobra.Command {
 			// current labels + body from the loop's forge mirror, so the SPA can
 			// show state-appropriate action buttons and render the plan body.
 			uiData := webui.NewData(repoStore, resolvedData)
-			uiData.IssueMirror = mirrors.issueLabelsBody
+			uiData.IssueMirror = mirrors.issueMirrorRow
 			// Mirrored comment thread, read on the issue-detail page to surface
 			// why an escalated issue was moved to NeedSupervisor (issue #1317).
 			uiData.IssueComments = mirrors.issueComments

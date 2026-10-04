@@ -165,7 +165,19 @@ type IssueView struct {
 
 	// Body is the issue's current body markdown (the plan lives here), or empty
 	// when no mirror is available. Sourced from the same mirror as Labels.
+	// Only populated on the detail read: see readIssue's withBody.
 	Body string
+
+	// BodyPreview is the mirror's stored one-line reduction of Body, which is
+	// what a loop-view row renders. Always populated when a mirror is wired,
+	// including on the list read where Body is not (issue #1452).
+	BodyPreview string
+
+	// MirrorFetchedAt is when the forge mirror last refreshed this issue. Not
+	// on the wire -- it exists so the SSE poller can fold it into its change
+	// digest, which otherwise lost the ability to notice a body edit once the
+	// body left the list read (issue #1452).
+	MirrorFetchedAt string
 
 	// Closed is true when the forge mirror reports the issue as closed. Left
 	// false when no mirror is wired or the issue is not mirrored yet, so a
@@ -304,6 +316,32 @@ type IssueDetail struct {
 	Runs      []RunView
 	TotalRuns int
 	Timeline  []TimelineSegment
+}
+
+// IssueMirrorRow is what Data.IssueMirror returns: the forge-mirrored view of
+// one issue. Body is populated only when the caller passes withBody, because
+// reading it is the expensive part -- the event poller reads one of these per
+// issue per sweep, and selecting the body there made the mirror's columnText
+// the daemon's largest single allocator (issue #1452). BodyPreview is the
+// stored one-line reduction and is always present, so a row can render without
+// the markdown.
+type IssueMirrorRow struct {
+	Labels      []string
+	Title       string
+	State       string
+	BodyPreview string
+	Body        string
+
+	// FetchedAt is when the mirror last refreshed this row, as an RFC3339
+	// string. Carried purely so the SSE change digest can still notice a
+	// forge-side body edit: the digest hashes the wire view, which no longer
+	// contains the body, and an edit below the first line changes neither the
+	// preview nor any label. Every body write bumps fetched_at, so folding this
+	// into the digest restores that signal without putting the body back on the
+	// wire (see Poller.issueFingerprint).
+	FetchedAt string
+
+	OK bool
 }
 
 // RunView is one run-XXXX/ directory.
@@ -901,13 +939,13 @@ type Data struct {
 	// main's globalLockFile constant).
 	GlobalLockFile string
 
-	// IssueMirror, when set, returns the forge-mirrored labels, body, title
+	// IssueMirror, when set, returns the forge-mirrored labels, preview, title
 	// and state ("open"/"closed") for an issue so IssueView can carry the
 	// issue's current state. nil leaves IssueView.Labels/Body/Title empty and
 	// IssueView.Closed false. The daemon backs this with its live per-loop
 	// forge mirror; the read-only `serve` command leaves it nil. ok is false
 	// when the loop has no mirror yet or the issue is not mirrored.
-	IssueMirror func(loop string, number int) (labels []string, body, title, state string, ok bool)
+	IssueMirror func(loop string, number int, withBody bool) IssueMirrorRow
 
 	// IssueComments, when set, returns the forge-mirrored comment thread for an
 	// issue (oldest first) so the issue-detail read path can surface the
@@ -1381,8 +1419,8 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	}
 	if d.IssueMirror != nil {
 		for i := range rows {
-			if _, _, title, _, ok := d.IssueMirror(loopName, rows[i].Number); ok {
-				rows[i].Title = title
+			if row := d.IssueMirror(loopName, rows[i].Number, false); row.OK {
+				rows[i].Title = row.Title
 			}
 		}
 	}
@@ -1557,8 +1595,8 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 				if !issueTitleLooked {
 					issueTitleLooked = true
 					if d.IssueMirror != nil {
-						if _, _, title, _, ok := d.IssueMirror(lv.Name, n); ok {
-							issueTitle = title
+						if row := d.IssueMirror(lv.Name, n, false); row.OK {
+							issueTitle = row.Title
 						}
 					}
 				}
@@ -1804,7 +1842,7 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesT
 			continue
 		}
 		riStart := time.Now()
-		v, err := d.readIssue(loopName, n, l, now)
+		v, err := d.readIssue(loopName, n, l, now, false)
 		elapsed := time.Since(riStart)
 		if err != nil {
 			return nil, 0, t, err
@@ -2153,7 +2191,7 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 		}
 		return nil, err
 	}
-	base, err := d.readIssue(loopName, number, l, now)
+	base, err := d.readIssue(loopName, number, l, now, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2234,8 +2272,8 @@ func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
 	prompt = strings.TrimSpace(prompt)
 	body := ""
 	if d.IssueMirror != nil {
-		if _, b, _, _, ok := d.IssueMirror(loopName, number); ok {
-			body = b
+		if row := d.IssueMirror(loopName, number, true); row.OK {
+			body = row.Body
 		}
 	}
 	// The plan section is keyed on the prompt name that produced it. We do
@@ -2677,7 +2715,13 @@ func runDirID(name string) string {
 	return strings.ReplaceAll(name, ".", "")
 }
 
-func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Time) (IssueView, error) {
+// readIssue builds one IssueView. withBody controls whether the issue's
+// markdown is fetched from the mirror and the two fields derived from it
+// (OpenQuestions, PlanDefect) are computed. The loop view passes false: it
+// renders neither -- both appear only on the issue detail page -- and paying
+// for them once per issue per 5s sweep was ~31 GB of the daemon's ~60 GB of
+// readIssue allocation (issue #1452).
+func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Time, withBody bool) (IssueView, error) {
 	cfg := repo.Config
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
 	v := IssueView{
@@ -2770,15 +2814,22 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 	// leave the fields empty rather than failing the read — the rest of the
 	// view comes from local meta and stays useful.
 	if d.IssueMirror != nil {
-		if labels, body, title, state, ok := d.IssueMirror(loopName, n); ok {
-			v.Labels = labels
-			v.Body = body
-			v.Title = title
-			v.Closed = state == "closed"
+		if row := d.IssueMirror(loopName, n, withBody); row.OK {
+			v.Labels = row.Labels
+			v.Body = row.Body
+			v.BodyPreview = row.BodyPreview
+			v.MirrorFetchedAt = row.FetchedAt
+			v.Title = row.Title
+			v.Closed = row.State == "closed"
 		}
 	}
-	v.OpenQuestions = openPlanQuestions(repo, v.Labels, v.Body)
-	v.PlanDefect = planBlockDefect(repo, v.Labels, v.Body)
+	if withBody {
+		// Both are derived from the markdown and both are rendered only by the
+		// issue detail page, so the loop view leaves them zero rather than
+		// parsing every body on every sweep.
+		v.OpenQuestions = openPlanQuestions(repo, v.Labels, v.Body)
+		v.PlanDefect = planBlockDefect(repo, v.Labels, v.Body)
+	}
 	return v, nil
 }
 

@@ -16,6 +16,9 @@ package forgemirror
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go sqlite driver, registered as "sqlite"
@@ -54,11 +57,114 @@ func Open(path string) (*Mirror, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("forgemirror: ping %s: %w", path, err)
 	}
+	// Read the stored version BEFORE migrating so the backfill can be gated on
+	// "this open is the one that added the column". Without that gate it reran
+	// on every open forever, and `WHERE body != ''` forces SQLite to
+	// materialise every body (overflow pages included) just to evaluate the
+	// predicate -- measured at ~118 ms for 1,400 rows, i.e. the PR removing
+	// "read every body" would have reintroduced it as a permanent startup cost.
+	had, verr := storedVersion(db)
+	if verr != nil {
+		_ = db.Close()
+		return nil, verr
+	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if had < 5 {
+		// Deliberately NOT fatal. This fills a cosmetic one-line preview, but
+		// Open's error path costs the loop its entire read cache: the caller
+		// turns any Open failure into a passthrough mirror, so every read goes
+		// live to the forge, the rate limit becomes binding, and mirrored
+		// labels/titles/state vanish from the UI. A transient SQLITE_BUSY on a
+		// preview must not do that; the rows simply stay blank until the forge
+		// next resends them.
+		if err := backfillBodyPreviews(db); err != nil {
+			slog.Warn("forgemirror: body_preview backfill failed; previews stay blank until the forge resends these issues",
+				"component", "forgemirror", "path", path, "err", err)
+		}
+	}
 	return &Mirror{db: db, now: time.Now}, nil
+}
+
+// pendingBodyPreviews lists the rows needing a preview computed, so the scan's
+// cursor is closed by a defer rather than on every error path.
+func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
+	rows, err := db.Query(`SELECT number, body FROM issues WHERE body != '' AND body_preview = ''`)
+	if err != nil {
+		return nil, fmt.Errorf("forgemirror: scan for body_preview backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var todo []bodyPreviewFix
+	for rows.Next() {
+		var n int
+		var body string
+		if err := rows.Scan(&n, &body); err != nil {
+			return nil, fmt.Errorf("forgemirror: read row for body_preview backfill: %w", err)
+		}
+		// Only queue rows whose preview is actually non-empty: a body of pure
+		// markdown decoration reduces to "", which would requeue every open.
+		// strings.Clone: BodyPreview returns a substring of body, so without it
+		// a ~20-byte preview pins the whole multi-KB body alive until the
+		// backfill commits. Measured 25x heap on 1,400 rows.
+		if p := BodyPreview(body); p != "" {
+			todo = append(todo, bodyPreviewFix{number: n, preview: strings.Clone(p)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("forgemirror: iterate rows for body_preview backfill: %w", err)
+	}
+	return todo, nil
+}
+
+// backfillRuns counts how many times backfillBodyPreviews has actually run, so
+// a test can assert the migration gate above rather than merely observing that
+// an already-correct value is still correct.
+var backfillRuns atomic.Int64
+
+// bodyPreviewFix is one row the backfill has to rewrite.
+type bodyPreviewFix struct {
+	number  int
+	preview string
+}
+
+// backfillBodyPreviews fills issues.body_preview for rows written before the
+// column existed (schema v5). The reduction is Go logic, not SQL, so the
+// migration can only add the column with an empty default -- without this
+// pass every pre-existing row would render a blank preview until the forge
+// happened to resend that issue, which for a quiet issue is never.
+//
+// Bounded and idempotent: it touches only rows with a non-empty body and an
+// empty preview, so it does real work exactly once per database and is a
+// single indexless scan of a table that is at most a few thousand rows (the
+// largest live mirror is 7.4 MB). A row whose body is genuinely empty keeps
+// an empty preview and is skipped on every subsequent open.
+func backfillBodyPreviews(db *sql.DB) error {
+	backfillRuns.Add(1)
+	todo, err := pendingBodyPreviews(db)
+	if err != nil {
+		return err
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	// One transaction: a partial backfill would leave some rows blank with no
+	// record of which, and the next open would redo them anyway.
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("forgemirror: begin body_preview backfill: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, p := range todo {
+		if _, err := tx.Exec(`UPDATE issues SET body_preview=? WHERE number=?`, p.preview, p.number); err != nil {
+			return fmt.Errorf("forgemirror: backfill body_preview for issue %d: %w", p.number, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("forgemirror: commit body_preview backfill: %w", err)
+	}
+	return nil
 }
 
 // Close releases the underlying database handle.

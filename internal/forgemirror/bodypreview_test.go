@@ -1,4 +1,4 @@
-package webui
+package forgemirror
 
 import (
 	"strings"
@@ -7,7 +7,7 @@ import (
 )
 
 // TestBodyPreview pins the behaviour ported from the SPA's client-side
-// bodyPreview() (issue #1451), including the two places this deliberately
+// BodyPreview() (issue #1451), including the two places this deliberately
 // differs from it.
 func TestBodyPreview(t *testing.T) {
 	long := ""
@@ -53,8 +53,8 @@ func TestBodyPreview(t *testing.T) {
 		{"over cap truncates", long[:141], long[:137] + "…"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := bodyPreview(tc.in); got != tc.want {
-				t.Errorf("bodyPreview(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := BodyPreview(tc.in); got != tc.want {
+				t.Errorf("BodyPreview(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -68,12 +68,12 @@ func TestBodyPreview(t *testing.T) {
 func TestBodyPreviewCountsRunesNotUTF16Units(t *testing.T) {
 	// 140 runes = 280 UTF-16 units. The TypeScript truncated here; this must not.
 	in := strings.Repeat("\U0001F600", 140)
-	if got := bodyPreview(in); got != in {
+	if got := BodyPreview(in); got != in {
 		t.Errorf("140 runes should pass through untruncated, got %d runes",
 			utf8.RuneCountInString(got))
 	}
 	// 141 runes must truncate to 137 kept + one ellipsis rune.
-	got := bodyPreview(strings.Repeat("\U0001F600", 141))
+	got := BodyPreview(strings.Repeat("\U0001F600", 141))
 	if n := utf8.RuneCountInString(got); n != 138 {
 		t.Errorf("got %d runes, want 138 (137 + ellipsis)", n)
 	}

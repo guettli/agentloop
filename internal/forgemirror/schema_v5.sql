@@ -1,0 +1,14 @@
+-- v5: carry a one-line preview of the issue body alongside the body itself.
+--
+-- The loop view renders a single line per row, but the only way to get it was
+-- to read the whole body and reduce it in Go -- for every issue, on every
+-- 5-second event sweep. That read was the largest single allocator in the
+-- daemon (modernc.org/sqlite columnText, 23.4% of ~992 GB cumulative; see
+-- guettli/agentloop#1452). The preview is a pure function of the body, so it
+-- can be computed once on write and read as a short column instead.
+--
+-- Default '' rather than NOT NULL without a default: existing rows are
+-- backfilled in Go immediately after migration (the reduction is not
+-- expressible in SQL), and a row whose body is empty -- no forge mirror wired,
+-- e.g. `agentloop serve` -- legitimately has no preview.
+ALTER TABLE issues ADD COLUMN body_preview TEXT NOT NULL DEFAULT '';

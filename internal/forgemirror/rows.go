@@ -23,6 +23,13 @@ type IssueRow struct {
 	UpdatedAt time.Time
 	FetchedAt time.Time
 	ETag      string
+
+	// BodyPreview is the stored one-line reduction of Body. Read from the
+	// column rather than recomputed, so the list path (GetIssueSummary) and the
+	// detail path cannot drift if BodyPreview's rules ever change: the backfill
+	// only fills EMPTY previews, so pre-existing rows would otherwise keep the
+	// old string on one path and show the new one on the other.
+	BodyPreview string
 }
 
 // PRRow is one row of the prs table.
