@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -817,5 +818,62 @@ func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
 	// A fragment below the floor is left alone: the tail stays readable.
 	if got := scrubCode("ends with abc", "abcdefgh#ijklmnop"); got != "ends with abc" {
 		t.Errorf("a 3-character fragment was scrubbed: %q", got)
+	}
+}
+
+// TestStripANSIRemovesTheTerminalRestoreBurst: #1449's own error message reached
+// the operator as "(B[>4m[<u78[>4m[<u" — the restore burst with only its ESC
+// bytes removed, because ansiRE matched neither private-parameter CSI nor the
+// two-byte ESC forms. Every sequence the renderer emits must be matched whole,
+// or its tail survives into error details and log tails.
+func TestStripANSIRemovesTheTerminalRestoreBurst(t *testing.T) {
+	// Captured shapes: charset designator, modifyOtherKeys, keyboard-flag pop,
+	// save/restore cursor, XTVERSION, bracketed paste, a colour.
+	burst := "\x1b(B\x1b[>4m\x1b[<u\x1b7\x1b8\x1b[>0q\x1b[>4;2m\x1b[?2004h\x1b[38;5;246m"
+
+	if got := stripANSI("done" + burst); got != "done" {
+		t.Errorf("stripANSI left %q, want %q", got, "done")
+	}
+	// ESC # takes a digit (ESC # 8 is DECALN). Eating the "#" alone would leave
+	// the digit behind, and a digit is token alphabet — the one place a leftover
+	// byte could extend a credential rather than merely look untidy.
+	if got := stripANSI("a\x1b#8b"); got != "ab" {
+		t.Errorf("stripANSI of ESC#8 = %q, want %q", got, "ab")
+	}
+	// lastLine and ptyTail both read through stripANSI, so what an operator is
+	// shown must be the CLI's words.
+	if got := lastLine("OAuth error: Invalid code\r\n" + burst); got != "OAuth error: Invalid code" {
+		t.Errorf("lastLine = %q", got)
+	}
+}
+
+// TestAnsiSeqPatternRejectsIncompleteSequences is the guard on the grammar that
+// mintedSetupTokenRE borrows for its terminator.
+//
+// A token is accepted as complete when a whole escape sequence follows it, so an
+// alternative satisfiable by an INCOMPLETE sequence hands a split pty read a
+// fabricated terminator — and a 20+ character truncation passes
+// validateSetupTokenShape, so it would be stored as the fleet's credential. Any
+// new alternative must keep this true (#1456).
+func TestAnsiSeqPatternRejectsIncompleteSequences(t *testing.T) {
+	whole := regexp.MustCompile(`^(?:` + ansiSeqPattern + `)$`)
+
+	for _, partial := range []string{
+		"\x1b", "\x1b[", "\x1b[3", "\x1b[39", "\x1b[>", "\x1b[>4",
+		"\x1b]", "\x1b]8", "\x1b]8;;", "\x1b(", "\x1b#", "\x1bP", "\x1b_",
+	} {
+		if whole.MatchString(partial) {
+			t.Errorf("%q matches as a complete sequence; a split read would fabricate a terminator", partial)
+		}
+	}
+	// And the complete forms the real binary emits must still match, or a
+	// genuine capture is lost.
+	for _, complete := range []string{
+		"\x1b[39m", "\x1b[38;5;246m", "\x1b[2G", "\x1b[1B", "\x1b[>4;2m", "\x1b[<u",
+		"\x1b[?2004h", "\x1b(B", "\x1b7", "\x1b8", "\x1b#8", "\x1b]8;;\x07",
+	} {
+		if !whole.MatchString(complete) {
+			t.Errorf("%q does not match; the renderer emits it", complete)
+		}
 	}
 }
