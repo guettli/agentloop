@@ -49,20 +49,29 @@ var claudeSetupTokenArgs = []string{"setup-token"}
 
 // mintedSetupTokenRE finds a minted token in RAW pty output.
 //
-// The trailing non-token byte is required, not cosmetic. A pty read returns
-// whatever has arrived, and awaitCode polls every 200ms, so the buffer can
-// legitimately end in the middle of the token — and without a terminator this
-// would match the prefix and store a truncated string as the whole fleet's
-// credential, with no error anywhere. One byte past the token proves the CLI
-// finished printing it. The real binary renders the token with a colour
-// attribute, so the terminator is in practice the trailing ESC.
+// The terminator is required, not cosmetic. A pty read returns whatever has
+// arrived, and awaitCode polls every 200ms, so the buffer can legitimately end
+// in the middle of the token — and without a terminator this would match the
+// prefix and store a truncated string as the whole fleet's credential, with no
+// error anywhere.
+//
+// It must be a COMPLETE escape sequence (ansiSeqPattern, shared with ansiRE so
+// the two cannot disagree about where a sequence ends), whitespace, or a
+// newline. "Any non-token byte" was not enough: a 4096-byte read can split an
+// escape, and the lone ESC of a split "\x1b[39m" is deleted by ansiRE's
+// stray-control class, leaving the "[" as a perfectly good non-token
+// terminator. A truncated token of 20+ characters satisfies
+// validateSetupTokenShape, so such a read would have STORED it and reported
+// success — parking the fleet on a credential that cannot work, with the real
+// token already unrecoverable, since the CLI prints it once. Requiring a whole
+// sequence makes a split read simply wait for the next poll.
 //
 // The length is deliberately unconstrained here: validateSetupTokenShape is the
 // single authority on what a usable token looks like, shared with the paste path.
 // Matching loosely and validating once means a CLI that printed something
 // unusable is REPORTED as such, instead of silently never matching and leaving
 // the operator with a flow that times out for no stated reason.
-var mintedSetupTokenRE = regexp.MustCompile(`(sk-ant-oat01[A-Za-z0-9_-]*)[^A-Za-z0-9_-]`)
+var mintedSetupTokenRE = regexp.MustCompile(`(sk-ant-oat01[A-Za-z0-9_-]*)(?:[ \t\r\n]|` + ansiSeqPattern + `)`)
 
 // claudeMintedExpiryRE matches the validity the CLI prints above the token, on a
 // NORMALIZED copy of the output — see normalizePtyText for why the pattern has no

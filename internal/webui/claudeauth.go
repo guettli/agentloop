@@ -941,7 +941,31 @@ func ptyTail(out, submittedCode string) string {
 	return joined
 }
 
-var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
+// ansiSeqPattern is the escape-sequence grammar the CLI's renderer actually
+// emits, as one COMPLETE sequence per alternative. Shared with the minted-token
+// terminator (claudesetuptokenmint.go) so the two cannot disagree about where a
+// sequence ends -- which is the difference between proving the CLI finished
+// printing a credential and storing a truncated one.
+//
+// The private-parameter CSI and two-byte ESC forms are not theoretical. #1449's
+// own error message reached the operator as
+//
+//	claude setup-token did not complete: (B[>4m[<u78[>4m[<u
+//
+// which is the terminal-restore burst -- ESC ( B, CSI > 4 m (modifyOtherKeys),
+// CSI < u (pop keyboard flags), ESC 7 and ESC 8 (save/restore cursor) -- with
+// only the ESC bytes removed by the stray-control-byte class below. Captured
+// from the real binary, the stream also carries CSI > 0 q (XTVERSION). The
+// parameter class is ECMA-48's 0x30-0x3F, which is what those forms use.
+//
+// ESC # takes a digit (ESC # 8 is DECALN), so it is matched as two bytes: eating
+// the "#" alone would leave a digit behind, and a digit is token alphabet.
+const ansiSeqPattern = `\x1b\[[0-9;:<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+][ -~]|\x1b#[0-9]|\x1b[78=><]`
+
+// ansiRE is the grammar above plus the stray control bytes a pty leaves behind.
+// Order matters: the complete sequences must be tried before the control class,
+// or it eats the lone ESC and leaves the sequence's tail as text.
+var ansiRE = regexp.MustCompile(ansiSeqPattern + `|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
 
 // stripANSI removes ANSI escape sequences and stray control bytes so error
 // details and tests read plain text.

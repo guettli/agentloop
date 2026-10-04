@@ -819,3 +819,29 @@ func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
 		t.Errorf("a 3-character fragment was scrubbed: %q", got)
 	}
 }
+
+// TestStripANSIRemovesTheTerminalRestoreBurst: #1449's own error message reached
+// the operator as "(B[>4m[<u78[>4m[<u" — the restore burst with only its ESC
+// bytes removed, because ansiRE matched neither private-parameter CSI nor the
+// two-byte ESC forms. Every sequence the renderer emits must be matched whole,
+// or its tail survives into error details and log tails.
+func TestStripANSIRemovesTheTerminalRestoreBurst(t *testing.T) {
+	// Captured shapes: charset designator, modifyOtherKeys, keyboard-flag pop,
+	// save/restore cursor, XTVERSION, bracketed paste, a colour.
+	burst := "\x1b(B\x1b[>4m\x1b[<u\x1b7\x1b8\x1b[>0q\x1b[>4;2m\x1b[?2004h\x1b[38;5;246m"
+
+	if got := stripANSI("done" + burst); got != "done" {
+		t.Errorf("stripANSI left %q, want %q", got, "done")
+	}
+	// ESC # takes a digit (ESC # 8 is DECALN). Eating the "#" alone would leave
+	// the digit behind, and a digit is token alphabet — the one place a leftover
+	// byte could extend a credential rather than merely look untidy.
+	if got := stripANSI("a\x1b#8b"); got != "ab" {
+		t.Errorf("stripANSI of ESC#8 = %q, want %q", got, "ab")
+	}
+	// lastLine and ptyTail both read through stripANSI, so what an operator is
+	// shown must be the CLI's words.
+	if got := lastLine("OAuth error: Invalid code\r\n" + burst); got != "OAuth error: Invalid code" {
+		t.Errorf("lastLine = %q", got)
+	}
+}
