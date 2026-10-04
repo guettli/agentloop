@@ -173,6 +173,12 @@ type IssueView struct {
 	// including on the list read where Body is not (issue #1452).
 	BodyPreview string
 
+	// MirrorFetchedAt is when the forge mirror last refreshed this issue. Not
+	// on the wire -- it exists so the SSE poller can fold it into its change
+	// digest, which otherwise lost the ability to notice a body edit once the
+	// body left the list read (issue #1452).
+	MirrorFetchedAt string
+
 	// Closed is true when the forge mirror reports the issue as closed. Left
 	// false when no mirror is wired or the issue is not mirrored yet, so a
 	// missing signal defaults to "open" (the previous behaviour). Sourced from
@@ -325,7 +331,17 @@ type IssueMirrorRow struct {
 	State       string
 	BodyPreview string
 	Body        string
-	OK          bool
+
+	// FetchedAt is when the mirror last refreshed this row, as an RFC3339
+	// string. Carried purely so the SSE change digest can still notice a
+	// forge-side body edit: the digest hashes the wire view, which no longer
+	// contains the body, and an edit below the first line changes neither the
+	// preview nor any label. Every body write bumps fetched_at, so folding this
+	// into the digest restores that signal without putting the body back on the
+	// wire (see Poller.issueFingerprint).
+	FetchedAt string
+
+	OK bool
 }
 
 // RunView is one run-XXXX/ directory.
@@ -2802,6 +2818,7 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 			v.Labels = row.Labels
 			v.Body = row.Body
 			v.BodyPreview = row.BodyPreview
+			v.MirrorFetchedAt = row.FetchedAt
 			v.Title = row.Title
 			v.Closed = row.State == "closed"
 		}

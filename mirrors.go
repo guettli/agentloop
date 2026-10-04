@@ -544,6 +544,7 @@ func (r *mirrorRegistry) issueMirrorRow(loop string, number int, withBody bool) 
 			Title:       sum.Title,
 			State:       sum.State,
 			BodyPreview: sum.BodyPreview,
+			FetchedAt:   sum.FetchedAt,
 			OK:          true,
 		}
 	}
@@ -555,8 +556,9 @@ func (r *mirrorRegistry) issueMirrorRow(loop string, number int, withBody bool) 
 		Labels:      row.Labels,
 		Title:       row.Title,
 		State:       row.State,
-		BodyPreview: forgemirror.BodyPreview(row.Body),
+		BodyPreview: row.BodyPreview,
 		Body:        row.Body,
+		FetchedAt:   rfc3339OrEmpty(row.FetchedAt),
 		OK:          true,
 	}
 }
@@ -771,4 +773,14 @@ func coldSyncLabels(l *config.Repo) (issueLabels, prLabels []string) {
 	issueLabels = append(issueLabels, config.SupervisorLabel, config.CIFailureLabel, loop.PlanPRLabel)
 	prLabels = []string{loop.PlanPRLabel}
 	return issueLabels, prLabels
+}
+
+// rfc3339OrEmpty renders a mirror timestamp the same way the summary read
+// returns it (the summary reads the stored string straight out of the column),
+// so both paths feed the SSE change digest an identical value.
+func rfc3339OrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }

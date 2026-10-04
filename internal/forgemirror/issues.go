@@ -54,9 +54,9 @@ func (m *Mirror) GetIssue(n int) (IssueRow, error) {
 		etag      sql.NullString
 	)
 	err := m.db.QueryRow(`
-		SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag
+		SELECT number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag
 		FROM issues WHERE number=?`, n).
-		Scan(&row.Number, &row.Title, &row.Body, &row.State, &row.Author, &row.HTMLURL,
+		Scan(&row.Number, &row.Title, &row.Body, &row.BodyPreview, &row.State, &row.Author, &row.HTMLURL,
 			&labels, &updatedAt, &fetchedAt, &etag)
 	if err == sql.ErrNoRows {
 		return IssueRow{}, ErrNotFound
@@ -195,6 +195,14 @@ type IssueSummary struct {
 	State       string
 	Labels      []string
 	BodyPreview string
+
+	// FetchedAt is when the mirror last refreshed this row. Carried because the
+	// SSE change digest no longer sees the body: a human editing an issue body
+	// on the forge, with no label change and no new run, would otherwise flip
+	// nothing the poller hashes and leave an open issue page stale (the #907
+	// failure class). Every body write bumps fetched_at, so folding it into the
+	// digest restores that signal without putting the body back on the wire.
+	FetchedAt string
 }
 
 // GetIssueSummary reads one issue WITHOUT its body. This is the read the event
@@ -208,9 +216,9 @@ func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
 		labels string
 	)
 	err := m.db.QueryRow(`
-		SELECT number, title, state, labels_json, body_preview
+		SELECT number, title, state, labels_json, body_preview, fetched_at
 		FROM issues WHERE number=?`, n).
-		Scan(&out.Number, &out.Title, &out.State, &labels, &out.BodyPreview)
+		Scan(&out.Number, &out.Title, &out.State, &labels, &out.BodyPreview, &out.FetchedAt)
 	if err == sql.ErrNoRows {
 		return IssueSummary{}, ErrNotFound
 	}

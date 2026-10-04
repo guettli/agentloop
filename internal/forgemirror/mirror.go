@@ -16,6 +16,9 @@ package forgemirror
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go sqlite driver, registered as "sqlite"
@@ -54,13 +57,33 @@ func Open(path string) (*Mirror, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("forgemirror: ping %s: %w", path, err)
 	}
+	// Read the stored version BEFORE migrating so the backfill can be gated on
+	// "this open is the one that added the column". Without that gate it reran
+	// on every open forever, and `WHERE body != ''` forces SQLite to
+	// materialise every body (overflow pages included) just to evaluate the
+	// predicate -- measured at ~118 ms for 1,400 rows, i.e. the PR removing
+	// "read every body" would have reintroduced it as a permanent startup cost.
+	had, verr := storedVersion(db)
+	if verr != nil {
+		_ = db.Close()
+		return nil, verr
+	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := backfillBodyPreviews(db); err != nil {
-		_ = db.Close()
-		return nil, err
+	if had < 5 {
+		// Deliberately NOT fatal. This fills a cosmetic one-line preview, but
+		// Open's error path costs the loop its entire read cache: the caller
+		// turns any Open failure into a passthrough mirror, so every read goes
+		// live to the forge, the rate limit becomes binding, and mirrored
+		// labels/titles/state vanish from the UI. A transient SQLITE_BUSY on a
+		// preview must not do that; the rows simply stay blank until the forge
+		// next resends them.
+		if err := backfillBodyPreviews(db); err != nil {
+			slog.Warn("forgemirror: body_preview backfill failed; previews stay blank until the forge resends these issues",
+				"component", "forgemirror", "path", path, "err", err)
+		}
 	}
 	return &Mirror{db: db, now: time.Now}, nil
 }
@@ -82,8 +105,11 @@ func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
 		}
 		// Only queue rows whose preview is actually non-empty: a body of pure
 		// markdown decoration reduces to "", which would requeue every open.
+		// strings.Clone: BodyPreview returns a substring of body, so without it
+		// a ~20-byte preview pins the whole multi-KB body alive until the
+		// backfill commits. Measured 25x heap on 1,400 rows.
 		if p := BodyPreview(body); p != "" {
-			todo = append(todo, bodyPreviewFix{number: n, preview: p})
+			todo = append(todo, bodyPreviewFix{number: n, preview: strings.Clone(p)})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -91,6 +117,11 @@ func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
 	}
 	return todo, nil
 }
+
+// backfillRuns counts how many times backfillBodyPreviews has actually run, so
+// a test can assert the migration gate above rather than merely observing that
+// an already-correct value is still correct.
+var backfillRuns atomic.Int64
 
 // bodyPreviewFix is one row the backfill has to rewrite.
 type bodyPreviewFix struct {
@@ -110,6 +141,7 @@ type bodyPreviewFix struct {
 // largest live mirror is 7.4 MB). A row whose body is genuinely empty keeps
 // an empty preview and is skipped on every subsequent open.
 func backfillBodyPreviews(db *sql.DB) error {
+	backfillRuns.Add(1)
 	todo, err := pendingBodyPreviews(db)
 	if err != nil {
 		return err
