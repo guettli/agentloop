@@ -405,9 +405,24 @@ func TestMintedTokenScrapeNeedsATerminator(t *testing.T) {
 	if got := scrapeMintedSetupToken(partial); got != "" {
 		t.Errorf("scraped %q from a buffer that may still be mid-token", got)
 	}
-	// One more byte — the colour reset the real binary emits — and it is done.
-	if got := scrapeMintedSetupToken(partial + "\x1b"); got != testSetupToken {
+	// A lone ESC is not enough either, and this is the dangerous case: a
+	// 4096-byte read can split an escape sequence, and ansiRE's stray-control
+	// class deletes the lone ESC of a split "\x1b[39m" — leaving "[" as a
+	// perfectly good non-token terminator. A 20+ character truncation passes
+	// validateSetupTokenShape, so "any non-token byte" would have stored it.
+	for _, split := range []string{"\x1b", "\x1b[", "\x1b[3", "\x1b[39"} {
+		if got := scrapeMintedSetupToken(partial + split); got != "" {
+			t.Errorf("scraped %q from a buffer ending in a split escape (%q)", got, split)
+		}
+	}
+	// The complete colour reset the real binary emits, and it is done.
+	if got := scrapeMintedSetupToken(partial + "\x1b[39m"); got != testSetupToken {
 		t.Errorf("scrape = %q, want the whole token", got)
+	}
+	// So are whitespace and a newline, which is how the fake and a
+	// plainly-spaced renderer end it.
+	if got := scrapeMintedSetupToken(partial + "\r\n"); got != testSetupToken {
+		t.Errorf("scrape after a newline = %q, want the whole token", got)
 	}
 	if got := scrapeMintedSetupToken("no token here\r\n"); got != "" {
 		t.Errorf("scraped %q from output with no token", got)
