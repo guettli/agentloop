@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -97,6 +98,9 @@ func newMintServer(t *testing.T, now time.Time, wantCode, successPayload string)
 	s, home := newSetupTokenServer(t, now)
 	s.claudeAuth.binOverride = writeFakeMintClaude(t, wantCode, successPayload)
 	s.claudeAuth.codeTimeout = 3 * time.Second
+	// newSetupTokenServer already stubs verifyToken: a real verification is one
+	// real API request. The staging and promotion behaviour is covered by
+	// TestMintStagesTheTokenBeforeVerifying and its siblings.
 	return s, home
 }
 
@@ -388,7 +392,7 @@ func TestMintTokenNeverReachesResponseOrLogs(t *testing.T) {
 	}
 	// The log must still be useful: it is how an operator learns the rotation
 	// landed and what the fleet is now authenticated with.
-	if !strings.Contains(logs.String(), "minted and stored a long-lived claude setup-token") {
+	if !strings.Contains(logs.String(), "verified and stored a long-lived claude setup-token") {
 		t.Errorf("the mint was not logged at all: %s", logs.String())
 	}
 	if !strings.Contains(logs.String(), agent.ClaudeSetupTokenSourceCLI) {
@@ -699,3 +703,74 @@ func TestOneCodePerSession(t *testing.T) {
 
 // itoa keeps the escape-sequence fixtures above readable.
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// TestMintStagesTheTokenBeforeVerifying is the property that answers #1456's
+// real cost: the CLI prints a minted token once, so a verification that rejects
+// it must not be able to lose it. The staged copy is written before anything can
+// say no.
+func TestMintStagesTheTokenBeforeVerifying(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+	s.claudeAuth.verifyToken = func(context.Context, string, string) error {
+		return fmt.Errorf("%w: 401 OAuth access token is invalid", errTokenRejected)
+	}
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("an unverified token reported success: %s", w.Body.String())
+	}
+	// Not the fleet's credential...
+	if _, ok := agent.ReadClaudeSetupToken(home); ok {
+		t.Error("an unverified token became the active credential")
+	}
+	// ...but not lost either.
+	staged, ok := agent.ReadStagedClaudeSetupToken(home)
+	if !ok {
+		t.Fatal("the token was not staged; a one-time credential was destroyed")
+	}
+	if staged.Token != testSetupToken {
+		t.Error("the staged record does not hold the minted token")
+	}
+	// And the operator is told where it is, without being shown it.
+	if !strings.Contains(w.Body.String(), ".agentloop-setup-token.staged.json") {
+		t.Errorf("the error does not say where the token is: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), testSetupToken[:24]) {
+		t.Errorf("the error echoes the token: %s", w.Body.String())
+	}
+}
+
+// TestMintPromotesAVerifiedToken: the happy path clears the staged copy, so a
+// duplicate of a live credential does not linger on disk.
+func TestMintPromotesAVerifiedToken(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+
+	var verified string
+	s.claudeAuth.verifyToken = func(_ context.Context, _, token string) error {
+		verified = token
+		return nil
+	}
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	if w := mintCode(t, s, "goodcode"); w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+
+	if verified != testSetupToken {
+		t.Error("the token was stored without being verified")
+	}
+	stored, ok := agent.ReadClaudeSetupToken(home)
+	if !ok || stored.Token != testSetupToken {
+		t.Error("the verified token did not become the active credential")
+	}
+	if _, ok := agent.ReadStagedClaudeSetupToken(home); ok {
+		t.Error("the staged copy of a live credential was left behind")
+	}
+}

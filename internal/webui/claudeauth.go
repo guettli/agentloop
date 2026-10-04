@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,6 +139,11 @@ type claudeAuth struct {
 	// once at construction so tests can point it at a temp dir.
 	home string
 
+	// verifyToken proves a captured or pasted token actually works before it
+	// becomes the fleet's credential. A func field, like the injectable hooks on
+	// loop.Runner: it makes one real API request, which tests must not.
+	verifyToken func(ctx context.Context, bin, token string) error
+
 	// codeTimeout bounds awaitCode's wait for the flow to accept the pasted
 	// code. A field rather than the constant so tests can exercise the deadline
 	// path without waiting out the production budget.
@@ -153,6 +159,7 @@ func newClaudeAuth() *claudeAuth {
 		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
 		home:        os.Getenv("HOME"),
 		codeTimeout: claudeAuthCodeTimeout,
+		verifyToken: verifySetupToken,
 		now:         time.Now,
 	}
 }

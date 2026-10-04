@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -30,6 +31,9 @@ func newSetupTokenServer(t *testing.T, now time.Time) (*Server, string) {
 	s := newSummaryTestServer(t, now)
 	home := t.TempDir()
 	s.claudeAuth.home = home
+	// Verification makes a real API request; the tests that care about it stub
+	// it themselves (TestSetupTokenIsVerifiedBeforeItIsStored).
+	s.claudeAuth.verifyToken = func(context.Context, string, string) error { return nil }
 	t.Setenv(claudeSetupTokenGateEnvVar, claudeSetupTokenGateValue)
 	return s, home
 }
@@ -511,4 +515,34 @@ func TestSetupTokenGateRejectionsAreLogged(t *testing.T) {
 			t.Errorf("the log echoes the token: %s", out)
 		}
 	})
+}
+
+// TestSetupTokenIsVerifiedBeforeItIsStored: a paste can lose a character to a
+// clipboard just as a capture can lose one to a repaint, and the shape check
+// cannot tell. Storing an unusable token parks every loop, so the API has to say
+// it works first.
+func TestSetupTokenIsVerifiedBeforeItIsStored(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newSetupTokenServer(t, now)
+	s.claudeAuth.verifyToken = func(context.Context, string, string) error {
+		return fmt.Errorf("%w: 401 OAuth access token is invalid", errTokenRejected)
+	}
+	logs := captureLogs(t)
+
+	w := postSetupToken(t, s, testSetupToken, "")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("an unverified token was accepted: %s", w.Body.String())
+	}
+	if _, ok := agent.ReadClaudeSetupToken(home); ok {
+		t.Error("an unverified token was stored")
+	}
+	if !strings.Contains(w.Body.String(), "did not verify") {
+		t.Errorf("the error does not say what happened: %s", w.Body.String())
+	}
+	for _, out := range []string{w.Body.String(), logs.String()} {
+		if strings.Contains(out, testSetupToken[:24]) {
+			t.Errorf("the token leaked: %s", out)
+		}
+	}
 }

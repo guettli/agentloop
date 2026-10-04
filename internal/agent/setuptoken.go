@@ -70,6 +70,17 @@ const claudeSetupTokenEnvVar = "CLAUDE_CODE_OAUTH_TOKEN"
 // out of the way of files Claude Code itself owns.
 const claudeSetupTokenFile = ".agentloop-setup-token.json"
 
+// claudeStagedSetupTokenFile holds a token that has been captured but not yet
+// proven to work.
+//
+// `claude setup-token` prints a minted token ONCE. Anything that goes wrong
+// between printing it and storing it destroys a year-long credential -- which is
+// exactly what happened on 2026-10-03, twice. So the capture is written here
+// first, before it is validated and before it becomes the credential the fleet
+// authenticates with: a rejected token is then still on disk to inspect or
+// promote, instead of gone.
+const claudeStagedSetupTokenFile = ".agentloop-setup-token.staged.json"
+
 // claudeSetupTokenLifetime is how long a setup-token lasts when nothing better
 // is known: `claude setup-token` announces "long-lived (1-year) auth token" and
 // the published docs say "generate a one-year OAuth token". It is the LAST
@@ -144,6 +155,13 @@ func claudeSetupTokenPath(home string) string {
 	return filepath.Join(home, ".claude", claudeSetupTokenFile)
 }
 
+// ClaudeStagedSetupTokenPath is $HOME/.claude/.agentloop-setup-token.staged.json.
+// Exported because an operator told "your token is staged" needs to be told
+// where, and the message is built in internal/webui.
+func ClaudeStagedSetupTokenPath(home string) string {
+	return filepath.Join(home, ".claude", claudeStagedSetupTokenFile)
+}
+
 // NewClaudeSetupToken builds a record for a token accepted at now. A zero
 // expiresAt falls through to the estimated MintedAt+claudeSetupTokenLifetime
 // and is labelled as such; a non-zero one is recorded with the given source.
@@ -181,6 +199,36 @@ func NewClaudeSetupToken(token string, now, expiresAt time.Time, source string) 
 // at 0600, via a temp file and a rename so a concurrent reader (or a credential
 // archive being packed) never observes a half-written token.
 func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
+	return writeSetupTokenFile(claudeSetupTokenPath, home, tok)
+}
+
+// WriteStagedClaudeSetupToken persists a captured-but-unproven token, with the
+// same atomicity and 0600 mode as the real store. Written BEFORE validation, so
+// a token that fails it is preserved rather than lost -- see
+// claudeStagedSetupTokenFile.
+func WriteStagedClaudeSetupToken(home string, tok ClaudeSetupToken) error {
+	return writeSetupTokenFile(ClaudeStagedSetupTokenPath, home, tok)
+}
+
+// ReadStagedClaudeSetupToken returns the staged record, if there is one.
+func ReadStagedClaudeSetupToken(home string) (ClaudeSetupToken, bool) {
+	return readSetupTokenFile(ClaudeStagedSetupTokenPath, home)
+}
+
+// RemoveStagedClaudeSetupToken drops the staged record. Called once the token it
+// held has become the real credential, so a stale copy of a live credential does
+// not linger.
+func RemoveStagedClaudeSetupToken(home string) error {
+	if home == "" {
+		return errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	if err := os.Remove(ClaudeStagedSetupTokenPath(home)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func writeSetupTokenFile(pathFor func(string) string, home string, tok ClaudeSetupToken) error {
 	if home == "" {
 		return errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
@@ -191,7 +239,7 @@ func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
 	if err != nil {
 		return err
 	}
-	path := claudeSetupTokenPath(home)
+	path := pathFor(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -214,10 +262,14 @@ func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
 // trustworthiness of the DATE that degrades, and "estimated" is the honest
 // label for a date of unknown provenance.
 func ReadClaudeSetupToken(home string) (ClaudeSetupToken, bool) {
+	return readSetupTokenFile(claudeSetupTokenPath, home)
+}
+
+func readSetupTokenFile(pathFor func(string) string, home string) (ClaudeSetupToken, bool) {
 	if home == "" {
 		return ClaudeSetupToken{}, false
 	}
-	data, err := os.ReadFile(claudeSetupTokenPath(home))
+	data, err := os.ReadFile(pathFor(home))
 	if err != nil {
 		return ClaudeSetupToken{}, false
 	}

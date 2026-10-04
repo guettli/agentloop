@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,6 +167,16 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	}
 	rec.Account = readClaudeAccount(c.home)
 
+	// Verified before it becomes the fleet's credential, exactly as a minted one
+	// is. A paste can lose a character to a clipboard just as a capture can lose
+	// one to a repaint, and the shape check cannot tell either: storing an
+	// unusable token parks every loop. The operator still holds this one, so
+	// there is nothing to stage — a failure costs them a re-paste, not a
+	// credential.
+	if err := c.verifyPastedSetupToken(rec.Token); err != nil {
+		return claudeAuthStatus{}, err
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
@@ -174,9 +185,25 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	// Logged without the token, obviously — but also without any derived value
 	// an attacker could confirm a guess against. The expiry and its provenance
 	// are what an operator needs in the log.
-	slog.Info("stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
+	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
 		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 	return c.statusLocked(), nil
+}
+
+// verifyPastedSetupToken proves a pasted token works before it is stored. The
+// error names what the API said, so an operator who pasted the wrong thing is
+// told that rather than discovering it when the fleet stops.
+func (c *claudeAuth) verifyPastedSetupToken(token string) error {
+	bin, err := c.resolveBin()
+	if err != nil {
+		return fmt.Errorf("verify the pasted setup-token: %w", err)
+	}
+	if err := c.verifyToken(context.Background(), bin, token); err != nil {
+		slog.Error("a pasted setup-token did not verify; it was not stored", "component", "webui",
+			"subsystem", "claude-auth", "reason", redact(err.Error()))
+		return fmt.Errorf("that token did not verify, so it was NOT stored: %w", err)
+	}
+	return nil
 }
 
 // RemoveSetupToken deletes the stored setup-token, reverting the fleet to the

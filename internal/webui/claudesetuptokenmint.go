@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -126,6 +127,10 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 	}
 	slog.Info("submitting the authorization code", "component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken, "code_len", len(code))
 
+	// staged is what the pty flow captured. Promotion happens after awaitCode
+	// returns, not inside the callback: verification is a real API request, and
+	// a request inside the 200ms poll loop would burn the code deadline.
+	var staged agent.ClaudeSetupToken
 	if err := c.awaitCode(sess, code, func() (bool, error) {
 		out := sess.snapshot()
 		token := scrapeMintedSetupToken(out)
@@ -145,14 +150,22 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			return false, err
 		}
 		rec.Account = readClaudeAccount(c.home)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
-			return false, fmt.Errorf("store the minted setup-token: %w", err)
+		// Persist BEFORE anything can reject it. The CLI prints a minted token
+		// once, so every step between here and a durable file is a chance to
+		// destroy a year-long credential -- which is what #1456 did, twice.
+		if err := agent.WriteStagedClaudeSetupToken(c.home, rec); err != nil {
+			return false, fmt.Errorf("stage the minted setup-token: %w", err)
 		}
-		// No token, and no digest of one, in the log — only what an operator
-		// needs to know about the credential the fleet just switched to.
-		slog.Info("minted and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
+		// Read it back before going on. The promise made to the operator when a
+		// verification fails is "the credential is not lost", and that promise
+		// is only worth making if the file it points at can actually be read.
+		if back, ok := agent.ReadStagedClaudeSetupToken(c.home); !ok || back.Token != rec.Token {
+			return false, fmt.Errorf("staged the minted setup-token at %s but could not read it back",
+				agent.ClaudeStagedSetupTokenPath(c.home))
+		}
+		staged = rec
+		slog.Info("captured a minted setup-token, verifying before it becomes the fleet credential",
+			"component", "webui", "subsystem", "claude-auth",
 			"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 		return true, nil
 	}); err != nil {
@@ -166,6 +179,10 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		}
 		return claudeAuthStatus{}, err
 	}
+
+	if err := c.promoteStagedSetupToken(staged); err != nil {
+		return claudeAuthStatus{}, err
+	}
 	return c.Status(), nil
 }
 
@@ -174,6 +191,45 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 // says it ends — which is the point of replaying the stream rather than
 // pattern-matching it.
 var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z0-9_-]*)`)
+
+// promoteStagedSetupToken verifies a staged token and makes it the credential
+// the fleet authenticates with.
+//
+// Verification is the only thing that can tell a captured token from one that is
+// a few characters short: the renderer gives no signal, and a short token still
+// satisfies validateSetupTokenShape, so storing it unverified parks every loop
+// on a credential that cannot work. On failure the staged file is LEFT in place
+// -- it is the only copy of something the operator consented to once -- and the
+// active credential is not touched.
+func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken) error {
+	bin, err := c.resolveBin()
+	if err != nil {
+		return fmt.Errorf("verify the minted setup-token: %w", err)
+	}
+	if err := c.verifyToken(context.Background(), bin, rec.Token); err != nil {
+		slog.Error("a minted setup-token did not verify; it is staged, not active",
+			"component", "webui", "subsystem", "claude-auth",
+			"staged_at", agent.ClaudeStagedSetupTokenPath(c.home), "reason", redact(err.Error()))
+		return fmt.Errorf("the minted token did not verify, so it was NOT made the fleet credential: %w. "+
+			"It is saved at %s — the credential is not lost", err, agent.ClaudeStagedSetupTokenPath(c.home))
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
+		return fmt.Errorf("store the verified setup-token: %w", err)
+	}
+	// Only now: a copy of a live credential must not linger.
+	if err := agent.RemoveStagedClaudeSetupToken(c.home); err != nil {
+		slog.Warn("could not remove the staged copy of a promoted setup-token", "component", "webui",
+			"subsystem", "claude-auth", "reason", redact(err.Error()))
+	}
+	// No token, and no digest of one, in the log — only what an operator needs
+	// to know about the credential the fleet just switched to.
+	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
+		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
+	return nil
+}
 
 // scrapeMintedSetupToken returns the token the CLI printed, or "" when no
 // complete one is on screen yet.
