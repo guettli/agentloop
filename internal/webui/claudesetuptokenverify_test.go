@@ -133,3 +133,62 @@ exit 1
 		t.Errorf("made %d attempts, want %d", got, verifyAttempts)
 	}
 }
+
+// TestVerifySetupTokenIgnoresAnEchoedPrompt: the nonce travels in the prompt, so
+// any output that quotes the arguments — a usage message, a debug transcript —
+// contains it. Accepting that would verify a token that does not work.
+func TestVerifySetupTokenIgnoresAnEchoedPrompt(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "claude")
+	// Echoes the whole command line, as a usage error would, and then fails.
+	body := `#!/bin/sh
+echo "error: unknown option"
+echo "usage: claude -p $*"
+exit 2
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := verifySetupToken(context.Background(), script, testSetupToken)
+
+	if err == nil {
+		t.Fatal("an echoed prompt was accepted as the model's answer")
+	}
+	if errors.Is(err, errTokenRejected) {
+		t.Error("an echoed prompt was read as a refusal; a good token would be discarded")
+	}
+}
+
+// TestVerifySetupTokenDoesNotReadAStackFrameAsARefusal: a bare "401" appears in
+// node stack frames and port numbers. Reading an inconclusive run as a refusal
+// skips the retry and sends a working credential to the staging dead end.
+func TestVerifySetupTokenDoesNotReadAStackFrameAsARefusal(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "claude")
+	body := `#!/bin/sh
+echo "Error: connect ETIMEDOUT 10.0.0.1:4010"
+echo "    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:401:12)"
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := verifySetupToken(context.Background(), script, testSetupToken)
+
+	if err == nil {
+		t.Fatal("a failed run verified")
+	}
+	if errors.Is(err, errTokenRejected) {
+		t.Error("a stack frame containing 401 was read as the API refusing the token")
+	}
+	// The API's real wording still is a refusal.
+	real := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(real, []byte("#!/bin/sh\necho 'Failed to authenticate. API Error: 401 OAuth access token is invalid.'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySetupToken(context.Background(), real, testSetupToken); !errors.Is(err, errTokenRejected) {
+		t.Errorf("the API's own refusal was not recognised: %v", err)
+	}
+}

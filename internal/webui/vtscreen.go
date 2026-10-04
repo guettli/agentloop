@@ -47,13 +47,21 @@ type vtScreen struct {
 	unapplied []string
 }
 
-// vtCosmeticFinals are the CSI finals that cannot change the text: colours and
-// attributes (m), mode set/reset (h, l), the keyboard-protocol stack (u),
-// scroll-region reset and device queries. Listed explicitly so a new final is
-// recorded as unapplied rather than silently ignored.
+// vtCosmeticFinals are the CSI finals that cannot change what the screen says:
+// colours and attributes (m), and device queries (c, n, q), whose answers go to
+// the program's input and never to a cell.
+//
+// Deliberately short. Everything else is either applied or RECORDED, because
+// this map is the one place a sequence can pass through unseen -- and the
+// elision-safety argument this replay rests on ("an omitted cell is one the
+// screen already has right") holds only while the replay's cell model equals the
+// renderer's. Each of these was checked against tmux 3.7 before it was left out
+// of the map: CSI s / CSI u (DECSC/DECRC) move the cursor, CSI r (DECSTBM) and
+// CSI ?1049h (alternate screen) change what the rows mean, CSI t (XTWINOPS) can
+// resize, CSI !p (DECSTR) resets. tmux honours all of them; this does not, so
+// they are recorded and the caller refuses.
 var vtCosmeticFinals = map[byte]bool{
-	'm': true, 'h': true, 'l': true, 'u': true, 'q': true, 'c': true,
-	'r': true, 'n': true, 's': true, 't': true, 'p': true,
+	'm': true, 'c': true, 'n': true, 'q': true,
 }
 
 func newVTScreen(cols, rows int) *vtScreen {
@@ -118,13 +126,18 @@ func (s *vtScreen) escape(p string) int {
 	case '[':
 		return s.csi(p)
 	case ']':
-		// OSC: ends at BEL or ST. The authorize URL arrives inside one of these
-		// as a hyperlink target, and it must not land on the screen.
-		if end := strings.IndexByte(p, 0x07); end >= 0 {
-			return end + 1
-		}
-		if end := strings.Index(p, "\x1b\\"); end > 0 {
-			return end + 2
+		// OSC: ends at the FIRST of BEL or ST. The authorize URL arrives inside
+		// one of these as a hyperlink target and must not land on the screen.
+		// Whichever terminator comes first wins: scanning for BEL across the
+		// whole remaining stream would swallow everything up to a later BEL when
+		// this OSC ended with ST (which tmux terminates correctly).
+		bel := strings.IndexByte(p[2:], 0x07)
+		st := strings.Index(p[2:], "\x1b\\")
+		switch {
+		case bel >= 0 && (st < 0 || bel < st):
+			return 2 + bel + 1
+		case st >= 0:
+			return 2 + st + 2
 		}
 		return len(p)
 	case '(', ')', '*', '+', '#':
@@ -163,16 +176,40 @@ func (s *vtScreen) csi(p string) int {
 	final := p[i]
 	i++
 
-	// Private-parameter sequences (CSI > … , CSI < …) are the keyboard and
-	// version protocols; they never touch a cell.
-	if strings.HasPrefix(params, ">") || strings.HasPrefix(params, "<") || strings.HasPrefix(params, "?") {
-		if !vtCosmeticFinals[final] {
+	// Private-parameter sequences. CSI > … and CSI < … are the keyboard and
+	// version protocols and never touch a cell; CSI ? … h/l are modes, and one
+	// of them (?1049, the alternate screen) changes what every row means, so
+	// mode sequences are recorded rather than assumed cosmetic.
+	if strings.HasPrefix(params, ">") || strings.HasPrefix(params, "<") {
+		return i
+	}
+	if strings.HasPrefix(params, "?") {
+		if !vtHarmlessModes[params] {
 			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c", params, final))
 		}
 		return i
 	}
 
-	n := vtParam(params, 0, 1)
+	// DECSTBM with no parameters resets the scroll region to the whole screen,
+	// which is the only region this replay models: a no-op. WITH parameters it
+	// changes what a row means, so it is recorded (above, as the default case).
+	if final == 'r' && params == "" {
+		return i
+	}
+
+	n, ok := vtParam1(params, 0)
+	if !ok {
+		s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c (unreadable parameter)", params, final))
+		return i
+	}
+	switch final {
+	case 's': // DECSC
+		s.savedRow, s.savedCol = s.row, s.col
+		return i
+	case 'u': // DECRC
+		s.row, s.col, s.pendingWrap = s.savedRow, s.savedCol, false
+		return i
+	}
 	switch final {
 	case 'A': // CUU
 		s.row, s.pendingWrap = max(s.row-n, 0), false
@@ -187,13 +224,19 @@ func (s *vtScreen) csi(p string) int {
 	case 'd': // VPA
 		s.row, s.pendingWrap = clamp(n-1, 0, s.rows-1), false
 	case 'H', 'f': // CUP
-		s.row = clamp(vtParam(params, 0, 1)-1, 0, s.rows-1)
-		s.col = clamp(vtParam(params, 1, 1)-1, 0, s.cols-1)
+		row, rowOK := vtParam1(params, 0)
+		col, colOK := vtParam1(params, 1)
+		if !rowOK || !colOK {
+			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %sH (unreadable parameter)", params))
+			return i
+		}
+		s.row = clamp(row-1, 0, s.rows-1)
+		s.col = clamp(col-1, 0, s.cols-1)
 		s.pendingWrap = false
 	case 'K': // EL
-		s.eraseLine(vtParam(params, 0, 0))
+		s.eraseLine(vtParam0(params))
 	case 'J': // ED
-		s.eraseDisplay(vtParam(params, 0, 0))
+		s.eraseDisplay(vtParam0(params))
 	default:
 		if !vtCosmeticFinals[final] {
 			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c", params, final))
@@ -275,16 +318,43 @@ func (s *vtScreen) lines() []string {
 	return out
 }
 
-// vtParam reads the idx-th numeric parameter, or def when it is absent or empty
-// (which is how a terminal reads a missing parameter).
-func vtParam(params string, idx, def int) int {
+// vtHarmlessModes are the private modes observed in real output that change no
+// cell: cursor visibility, bracketed paste, focus and in-band resize reporting.
+// Any other mode is recorded — ?1049 (alternate screen) would change what every
+// row means.
+var vtHarmlessModes = map[string]bool{
+	"?25": true, "?2004": true, "?1004": true, "?2031": true, "?1": true, "?7": true, "?12": true,
+}
+
+// vtParam1 reads the idx-th parameter of a cursor-motion sequence: absent, empty
+// or 0 all mean 1, which is what ECMA-48 specifies and what every terminal does
+// — an explicit "0" moving nothing would shift a whole row, since the renderer
+// addresses columns absolutely. ok is false for a parameter that is present but
+// unreadable, which the caller records rather than guessing at.
+func vtParam1(params string, idx int) (int, bool) {
 	fields := strings.Split(params, ";")
 	if idx >= len(fields) || fields[idx] == "" {
-		return def
+		return 1, true
 	}
 	n, err := strconv.Atoi(fields[idx])
 	if err != nil {
-		return def
+		return 0, false
+	}
+	if n == 0 {
+		return 1, true
+	}
+	return n, true
+}
+
+// vtParam0 reads an erase mode, where an absent or empty parameter means 0.
+func vtParam0(params string) int {
+	fields := strings.Split(params, ";")
+	if fields[0] == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0
 	}
 	return n
 }

@@ -47,11 +47,20 @@ const verifyAttempts = 2
 var errTokenRejected = errors.New("the API rejected this token")
 
 // authFailureMarkers are what the CLI prints when the credential is refused.
+// Captured from the real binary with an invalid token, which answers exactly
+//
+//	Failed to authenticate. API Error: 401 OAuth access token is invalid.
+//
+// Anchored, not bare: a lone "401" matches a node stack frame (…:401:12), a
+// port, or a proxy body, and reading an INCONCLUSIVE run as a refusal skips the
+// retry and sends a good credential to the staging dead end.
 var authFailureMarkers = []string{
 	"failed to authenticate",
 	"oauth access token is invalid",
 	"invalid bearer token",
-	"401",
+	"api error: 401",
+	"status 401",
+	"401 unauthorized",
 }
 
 // verifySetupToken runs one real request as the given token and returns nil only
@@ -76,7 +85,7 @@ func verifySetupToken(ctx context.Context, bin, token string) error {
 	var lastErr error
 	for attempt := 1; attempt <= verifyAttempts; attempt++ {
 		out, err := runVerify(ctx, bin, token, home, nonce)
-		if strings.Contains(out, nonce) {
+		if answered(out, nonce) {
 			return nil
 		}
 		if rejected(out) {
@@ -92,15 +101,16 @@ func verifySetupToken(ctx context.Context, bin, token string) error {
 	return lastErr
 }
 
-// runVerify asks for a value only the model can return: an echo of a nonce. A
-// positive proof, rather than the absence of an error, because the CLI reports
-// an auth failure on stdout and still exits 0.
+// runVerify asks for a value only the model can return. A positive proof rather
+// than the absence of an error, because the CLI reports an auth failure on
+// stdout as well as in its exit status, and an exit status alone says nothing
+// about whether the credential was accepted.
 func runVerify(ctx context.Context, bin, token, home, nonce string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "-p",
-		"Reply with exactly this text and nothing else: "+nonce)
+		promptMarker+": reply with exactly this text and nothing else: "+nonce)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
@@ -108,6 +118,26 @@ func runVerify(ctx context.Context, bin, token, home, nonce string) (string, err
 	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// promptMarker is sent with the nonce and must NOT come back with it.
+//
+// The nonce travels in the prompt, so anything that quotes the arguments -- a
+// usage error, a debug transcript -- contains it, and a plain substring match
+// would verify a token that does not work. An echo necessarily carries the
+// marker too; the model's answer, asked for the nonce alone, does not. So the
+// proof is a line with the nonce and without the marker.
+const promptMarker = "AGENTLOOP-VERIFY"
+
+// answered reports whether some line is the model's answer rather than an echo
+// of what it was asked.
+func answered(out, nonce string) bool {
+	for _, line := range strings.Split(stripANSI(out), "\n") {
+		if strings.Contains(line, nonce) && !strings.Contains(line, promptMarker) {
+			return true
+		}
+	}
+	return false
 }
 
 func rejected(out string) bool {

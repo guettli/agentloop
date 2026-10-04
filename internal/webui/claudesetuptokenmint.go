@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
@@ -131,6 +132,7 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 	// returns, not inside the callback: verification is a real API request, and
 	// a request inside the 200ms poll loop would burn the code deadline.
 	var staged agent.ClaudeSetupToken
+	var stagedPath string
 	if err := c.awaitCode(sess, code, func() (bool, error) {
 		out := sess.snapshot()
 		token := scrapeMintedSetupToken(out)
@@ -153,17 +155,17 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// Persist BEFORE anything can reject it. The CLI prints a minted token
 		// once, so every step between here and a durable file is a chance to
 		// destroy a year-long credential -- which is what #1456 did, twice.
-		if err := agent.WriteStagedClaudeSetupToken(c.home, rec); err != nil {
+		path, err := agent.WriteStagedClaudeSetupToken(c.home, rec)
+		if err != nil {
 			return false, fmt.Errorf("stage the minted setup-token: %w", err)
 		}
 		// Read it back before going on. The promise made to the operator when a
 		// verification fails is "the credential is not lost", and that promise
 		// is only worth making if the file it points at can actually be read.
-		if back, ok := agent.ReadStagedClaudeSetupToken(c.home); !ok || back.Token != rec.Token {
-			return false, fmt.Errorf("staged the minted setup-token at %s but could not read it back",
-				agent.ClaudeStagedSetupTokenPath(c.home))
+		if back, ok := agent.ReadStagedClaudeSetupToken(path); !ok || back.Token != rec.Token {
+			return false, fmt.Errorf("staged the minted setup-token at %s but could not read it back", path)
 		}
-		staged = rec
+		staged, stagedPath = rec, path
 		slog.Info("captured a minted setup-token, verifying before it becomes the fleet credential",
 			"component", "webui", "subsystem", "claude-auth",
 			"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
@@ -172,15 +174,26 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// A token may have been printed and not accepted: the operator has just
 		// spent a one-time credential, so record what the screen looked like
 		// rather than making them mint another one to find out.
-		if diag := mintScrapeDiagnosis(sess.snapshot()); diag != nil {
+		out := sess.snapshot()
+		if diag := mintScrapeDiagnosis(out); diag != nil {
+			// A token WAS printed and the daemon would not accept it. Refusing is
+			// right -- a half-read token parks the fleet -- but the operator has
+			// just spent a one-time credential, and these bytes are the only copy
+			// of it. Keep them, and say where.
+			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out), c.now())
 			slog.Error("the mint flow printed a token the scrape would not accept", append(diag,
 				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
+				"capture", capture, "capture_error", errText(captureErr),
 				"reason", redact(err.Error()))...)
+			if captureErr == nil {
+				return claudeAuthStatus{}, fmt.Errorf("%w — the token the CLI printed could not be read back, "+
+					"so the raw terminal output was saved at %s; the credential is not lost", err, capture)
+			}
 		}
 		return claudeAuthStatus{}, err
 	}
 
-	if err := c.promoteStagedSetupToken(staged); err != nil {
+	if err := c.promoteStagedSetupToken(staged, stagedPath); err != nil {
 		return claudeAuthStatus{}, err
 	}
 	return c.Status(), nil
@@ -192,6 +205,20 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 // pattern-matching it.
 var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z0-9_-]*)`)
 
+// setupTokenPrefixFragments are overlapping pieces of the prefix, for the cheap
+// first gate in scrapeMintedSetupToken. Overlapping so that a colour change
+// inside the prefix still leaves one of them whole in the raw stream.
+var setupTokenPrefixFragments = []string{"sk-ant", "k-ant-", "ant-oat", "-oat01", "oat01"}
+
+func containsAnyFragment(raw string, fragments []string) bool {
+	for _, f := range fragments {
+		if strings.Contains(raw, f) {
+			return true
+		}
+	}
+	return false
+}
+
 // promoteStagedSetupToken verifies a staged token and makes it the credential
 // the fleet authenticates with.
 //
@@ -201,7 +228,7 @@ var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z
 // on a credential that cannot work. On failure the staged file is LEFT in place
 // -- it is the only copy of something the operator consented to once -- and the
 // active credential is not touched.
-func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken) error {
+func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken, stagedPath string) error {
 	bin, err := c.resolveBin()
 	if err != nil {
 		return fmt.Errorf("verify the minted setup-token: %w", err)
@@ -209,9 +236,9 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken) error {
 	if err := c.verifyToken(context.Background(), bin, rec.Token); err != nil {
 		slog.Error("a minted setup-token did not verify; it is staged, not active",
 			"component", "webui", "subsystem", "claude-auth",
-			"staged_at", agent.ClaudeStagedSetupTokenPath(c.home), "reason", redact(err.Error()))
+			"staged_at", stagedPath, "reason", redact(err.Error()))
 		return fmt.Errorf("the minted token did not verify, so it was NOT made the fleet credential: %w. "+
-			"It is saved at %s — the credential is not lost", err, agent.ClaudeStagedSetupTokenPath(c.home))
+			"It is saved at %s — the credential is not lost", err, stagedPath)
 	}
 
 	c.mu.Lock()
@@ -219,10 +246,13 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken) error {
 	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
 		return fmt.Errorf("store the verified setup-token: %w", err)
 	}
-	// Only now: a copy of a live credential must not linger.
-	if err := agent.RemoveStagedClaudeSetupToken(c.home); err != nil {
-		slog.Warn("could not remove the staged copy of a promoted setup-token", "component", "webui",
+	// Only now: no copy of a live credential may linger unverified on disk.
+	if n, err := agent.RemoveStagedClaudeSetupTokensFor(c.home, rec.Token); err != nil {
+		slog.Warn("could not remove the staged copies of a promoted setup-token", "component", "webui",
 			"subsystem", "claude-auth", "reason", redact(err.Error()))
+	} else if n > 0 {
+		slog.Info("removed staged copies of the promoted setup-token", "component", "webui",
+			"subsystem", "claude-auth", "removed", n)
 	}
 	// No token, and no digest of one, in the log — only what an operator needs
 	// to know about the credential the fleet just switched to.
@@ -262,16 +292,29 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken) error {
 //   - the candidate is not on the last written row. The CLI prints two more
 //     rows after the token, so a token on the last row may still be mid-write.
 //
+// That last one is a heuristic, not a proof: the renderer blanks the rows below
+// a frame one at a time, so a half-written token row can have stale rows beneath
+// it and pass. Verification, not this, is what keeps a short token from becoming
+// the fleet credential — these conditions only keep the obvious cases out.
+//
 // Cell elision, the mechanism that defeats every pattern over the stream, is
 // harmless HERE by construction: the renderer omits a cell only when the screen
 // already holds that character, so a cell missing from the stream is a cell the
 // replay already has right. The first paint of a token row omits nothing (the
 // cells were blank), and every repaint can only leave correct cells untouched.
 func scrapeMintedSetupToken(raw string) string {
-	// Cheap gate first: the screen is ptyCols x ptyRows cells and awaitCode
-	// polls five times a second, so the replay runs only once the token has
-	// actually appeared. normalizePtyText finds the prefix however it was laid
-	// out, including split across a colour change.
+	// Two gates before the expensive part, because awaitCode polls five times a
+	// second for up to ninety seconds over a buffer that only grows.
+	//
+	// normalizePtyText is a regexp rewrite plus a rune-by-rune rebuild: measured
+	// 0.9ms on 5KB and 44ms on 200KB, which is not a gate, it is the cost. So a
+	// plain substring scan comes first, over fragments of the prefix rather than
+	// the prefix itself -- the renderer can split it with a colour change, but an
+	// escape would have to land between every pair of characters to break all
+	// four, which no observed output does.
+	if !containsAnyFragment(raw, setupTokenPrefixFragments) {
+		return ""
+	}
 	if !strings.Contains(normalizePtyText(raw), setupTokenPrefix) {
 		return ""
 	}
@@ -286,7 +329,9 @@ func scrapeMintedSetupToken(raw string) string {
 	for i, line := range lines {
 		for _, m := range mintedTokenOnScreenRE.FindAllStringSubmatchIndex(line, -1) {
 			token := line[m[2]:m[3]]
-			if m[3] >= ptyCols || i >= len(lines)-1 {
+			// Rune count, not byte index: a row of multi-byte characters would
+			// otherwise read as wider than the screen and refuse a good token.
+			if utf8.RuneCountInString(line[:m[3]]) >= ptyCols || i >= len(lines)-1 {
 				return ""
 			}
 			if found != "" && found != token {

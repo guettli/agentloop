@@ -1098,3 +1098,12 @@ func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, st)
 }
+
+// errText renders an error for a log attribute, redacted, with "" for nil so a
+// success and a failure are distinguishable in the same field.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redact(err.Error())
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/guettli/agentloop/internal/runstore"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -27,8 +28,8 @@ import (
 //	Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>
 //
 // The token is printed with a colour attribute, which is why one is included
-// here: the ESC that ends it is the terminator the scrape relies on, and a
-// fixture without it would not prove the scrape works on the real output.
+// here: the scrape renders the screen, so the escapes around and inside the
+// token are exactly what a fixture has to carry to resemble the real output.
 func mintSuccessScreen(valid, token string) string {
 	return "Your OAuth token (valid for " + valid + "):\r\n" +
 		"\x1b[33m" + token + "\x1b[39m\r\n" +
@@ -411,8 +412,7 @@ func TestMintedTokenScrapeWaitsForAFinishedScreen(t *testing.T) {
 	if got := scrapeMintedSetupToken(partial); got != "" {
 		t.Errorf("scraped %q from a screen whose last row is the token", got)
 	}
-	// Truncated mid-token, with the rest of the screen already drawn: the run is
-	// short, and nothing says so — which is exactly why validation follows.
+	// The whole token, with the rest of the screen drawn after it.
 	if got := scrapeMintedSetupToken(partial + "\x1b[39m\r\nStore this token securely.\r\n"); got != testSetupToken {
 		t.Errorf("scrape = %q, want the whole token", got)
 	}
@@ -728,15 +728,15 @@ func TestMintStagesTheTokenBeforeVerifying(t *testing.T) {
 		t.Error("an unverified token became the active credential")
 	}
 	// ...but not lost either.
-	staged, ok := agent.ReadStagedClaudeSetupToken(home)
-	if !ok {
-		t.Fatal("the token was not staged; a one-time credential was destroyed")
+	staged := stagedTokens(t, home)
+	if len(staged) != 1 {
+		t.Fatalf("staged %d tokens, want 1; a one-time credential was destroyed", len(staged))
 	}
-	if staged.Token != testSetupToken {
+	if staged[0].Token != testSetupToken {
 		t.Error("the staged record does not hold the minted token")
 	}
 	// And the operator is told where it is, without being shown it.
-	if !strings.Contains(w.Body.String(), ".agentloop-setup-token.staged.json") {
+	if !strings.Contains(w.Body.String(), agent.ClaudeStagedSetupTokenDir(home)) {
 		t.Errorf("the error does not say where the token is: %s", w.Body.String())
 	}
 	if strings.Contains(w.Body.String(), testSetupToken[:24]) {
@@ -770,7 +770,172 @@ func TestMintPromotesAVerifiedToken(t *testing.T) {
 	if !ok || stored.Token != testSetupToken {
 		t.Error("the verified token did not become the active credential")
 	}
-	if _, ok := agent.ReadStagedClaudeSetupToken(home); ok {
-		t.Error("the staged copy of a live credential was left behind")
+	if n := len(stagedTokens(t, home)); n != 0 {
+		t.Errorf("%d staged copies of a live credential were left behind", n)
+	}
+}
+
+// stagedTokens reads every staged record, so a test can assert on how many
+// exist as well as what they hold.
+func stagedTokens(t *testing.T, home string) []agent.ClaudeSetupToken {
+	t.Helper()
+	entries, err := os.ReadDir(agent.ClaudeStagedSetupTokenDir(home))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var out []agent.ClaudeSetupToken
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		rec, ok := agent.ReadStagedClaudeSetupToken(filepath.Join(agent.ClaudeStagedSetupTokenDir(home), e.Name()))
+		if !ok {
+			t.Errorf("staged file %s does not read back", e.Name())
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// TestStagedTokensStayOutOfTheCredentialArchive: runstore packs the whole of
+// $HOME/.claude into the blob served to every PV-free worker. An unverified --
+// possibly API-rejected -- token must not ride along, which is why staging lives
+// outside that directory.
+func TestStagedTokensStayOutOfTheCredentialArchive(t *testing.T) {
+	home := t.TempDir()
+	rec, err := agent.NewClaudeSetupToken(testSetupToken, time.Now(), time.Time{}, agent.ClaudeSetupTokenSourceEstimated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := agent.WriteStagedClaudeSetupToken(home, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range runstore.CredentialEntries {
+		if strings.HasPrefix(path, filepath.Join(home, entry)) {
+			t.Errorf("staged token %s is inside the credential entry %q, which is shipped to every worker", path, entry)
+		}
+	}
+	// And it really is where we think it is.
+	if !strings.HasPrefix(path, agent.ClaudeStagedSetupTokenDir(home)) {
+		t.Errorf("staged token %s is not under %s", path, agent.ClaudeStagedSetupTokenDir(home))
+	}
+}
+
+// TestStagingNeverOverwrites: a second mint must not replace the token a
+// previous failure promised was not lost.
+func TestStagingNeverOverwrites(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	first, err := agent.NewClaudeSetupToken(testSetupToken, now, time.Time{}, agent.ClaudeSetupTokenSourceEstimated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := agent.NewClaudeSetupToken(testSetupToken[:len(testSetupToken)-2]+"ZZ", now, time.Time{}, agent.ClaudeSetupTokenSourceEstimated)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := agent.WriteStagedClaudeSetupToken(home, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := agent.WriteStagedClaudeSetupToken(home, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if p1 == p2 {
+		t.Fatalf("the second capture reused %s and destroyed the first", p1)
+	}
+	if n := len(stagedTokens(t, home)); n != 2 {
+		t.Errorf("%d staged tokens, want both", n)
+	}
+	// Removing by value takes only the matching one.
+	removed, err := agent.RemoveStagedClaudeSetupTokensFor(home, first.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 {
+		t.Errorf("removed %d, want 1", removed)
+	}
+	if n := len(stagedTokens(t, home)); n != 1 {
+		t.Errorf("%d staged tokens left, want the unmatched one", n)
+	}
+}
+
+// TestMintKeepsTheRawCaptureWhenItCannotRead: refusing an unreadable screen is
+// right, but the operator has just spent a one-time credential and those bytes
+// are the only copy of it. Fail-closed must not also mean fail-destructive.
+func TestMintKeepsTheRawCaptureWhenItCannotRead(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	// CSI b (REP) is structural and not implemented, so the replay records it
+	// and the scrape refuses the whole screen.
+	payload := "\x1b[3b" + mintSuccessScreen("1 year", testSetupToken)
+	s, home := newMintServer(t, now, "goodcode", payload)
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("an unreadable screen reported success: %s", w.Body.String())
+	}
+	if _, ok := agent.ReadClaudeSetupToken(home); ok {
+		t.Fatal("a token from an unreadable screen became the credential")
+	}
+	// The bytes are kept, and the operator is told where.
+	entries, err := os.ReadDir(agent.ClaudeStagedSetupTokenDir(home))
+	if err != nil {
+		t.Fatalf("nothing was staged: %v", err)
+	}
+	var capture string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".pty") {
+			capture = filepath.Join(agent.ClaudeStagedSetupTokenDir(home), e.Name())
+		}
+	}
+	if capture == "" {
+		t.Fatalf("the raw capture was not kept; the credential was destroyed. staged: %v", entries)
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), testSetupToken) {
+		t.Error("the kept capture does not contain the token the CLI printed")
+	}
+	if !strings.Contains(w.Body.String(), capture) {
+		t.Errorf("the error does not say where the capture is: %s", w.Body.String())
+	}
+	if info, err := os.Stat(capture); err == nil && info.Mode().Perm() != 0o600 {
+		t.Errorf("the capture is mode %v, want 0600", info.Mode().Perm())
+	}
+}
+
+// TestMintedTokenScrapeRefusesATokenAtTheLastColumn: a run that reaches the
+// right-hand edge may continue on the next row, and joining rows is how a
+// credential acquires foreign text. The guard was previously unpinned by any
+// test.
+func TestMintedTokenScrapeRefusesATokenAtTheLastColumn(t *testing.T) {
+	// Positioned so the token ends exactly at the last column.
+	col := ptyCols - len(testSetupToken) + 1
+	atEdge := "first row\r\n\x1b[" + strconv.Itoa(col) + "G" + testSetupToken + "\r\nStore this token securely.\r\n"
+
+	if got := scrapeMintedSetupToken(atEdge); got != "" {
+		t.Errorf("scraped %q from a row that runs to the screen edge", got)
+	}
+
+	// One column earlier, the same screen is readable: the guard is about the
+	// edge, not about long tokens.
+	inside := "first row\r\n\x1b[" + strconv.Itoa(col-1) + "G" + testSetupToken + "\r\nStore this token securely.\r\n"
+	if got := scrapeMintedSetupToken(inside); got != testSetupToken {
+		t.Errorf("scrape = %q, want the token when it stops short of the edge", got)
 	}
 }

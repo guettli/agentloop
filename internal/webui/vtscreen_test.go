@@ -3,6 +3,7 @@ package webui
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -98,9 +99,12 @@ func TestVTScreenAgainstLiveTmux(t *testing.T) {
 // shows.
 func tmuxRender(t *testing.T, path string) []string {
 	t.Helper()
-	abs, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = filepath.Join(wd, path)
 	}
 	session := "vtscreen-test"
 	_ = exec.Command("tmux", "kill-session", "-t", session).Run()
@@ -108,14 +112,17 @@ func tmuxRender(t *testing.T, path string) []string {
 	// them into the pane's input — which the line discipline would echo onto the
 	// screen as literal "^[P>|tmux…" text that the program never wrote.
 	cmd := exec.Command("tmux", "new-session", "-d", "-s", session, "-x", "200", "-y", "50",
-		"stty -echo; cat "+abs+"/"+path+"; sleep 60")
+		"stty -echo; cat "+path+"; sleep 60")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("tmux new-session: %v: %s", err, out)
 	}
 	defer func() { _ = exec.Command("tmux", "kill-session", "-t", session).Run() }()
 	// Wait for the pane to STOP changing. Returning the first non-empty capture
-	// reads a half-drawn screen, which made this test flaky.
-	var stable []string
+	// reads a half-drawn screen, which made this test flaky — and requiring it to
+	// be non-empty never settles for a stream that legitimately clears the
+	// screen, which is a case worth testing.
+	var prev []string
+	seen := false
 	for range 40 {
 		time.Sleep(50 * time.Millisecond)
 		out, err := exec.Command("tmux", "capture-pane", "-p", "-t", session).Output()
@@ -123,10 +130,10 @@ func tmuxRender(t *testing.T, path string) []string {
 			t.Fatalf("tmux capture-pane: %v", err)
 		}
 		lines := trimPane(string(out))
-		if len(lines) > 0 && slices.Equal(lines, stable) {
+		if seen && slices.Equal(lines, prev) {
 			return lines
 		}
-		stable = lines
+		prev, seen = lines, true
 	}
 	t.Fatal("the tmux pane never settled")
 	return nil
@@ -251,5 +258,81 @@ func TestVTScreenCursorMotion(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestVTScreenMatchesTmuxOnSequencesTheCapturesLack checks the replay against
+// live tmux on grammar the three fixtures happen not to contain. Every case here
+// was a divergence found by review: a silent one is worse than an unimplemented
+// one, because the credential read off the screen is then wrong rather than
+// refused.
+func TestVTScreenMatchesTmuxOnSequencesTheCapturesLack(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed; this test IS the oracle")
+	}
+	for name, stream := range map[string]string{
+		"DECSC and DECRC":            "ab\x1b[s\r\ncd\x1b[uX\r\n",
+		"zero-parameter CUF":         "a\x1b[0Cb\r\n",
+		"zero-parameter CUU":         "x\r\n\x1b[0Ay\r\n",
+		"zero-parameter CHA":         "abc\x1b[0GZ\r\n",
+		"OSC ended by ST, BEL later": "\x1b]0;title\x1b\\ABC\x07DEF\r\n",
+		"OSC ended by BEL":           "\x1b]8;;http://x\x07link\r\n",
+		"CUP":                        "\x1b[2;3Hx\r\n",
+		"ED to end of screen":        "a\r\nb\r\nc\x1b[1;1H\x1b[0J\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "stream.bin")
+			if err := os.WriteFile(path, []byte(stream), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := tmuxRender(t, path)
+
+			s := newVTScreen(200, 50)
+			s.write(stream)
+			got := s.lines()
+
+			if len(s.unapplied) != 0 {
+				t.Fatalf("recorded %v as unapplied; tmux applies it, so the screen would be refused for nothing", s.unapplied)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("rendered %q, tmux rendered %q", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("line %d:\n  mine: %q\n  tmux: %q", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestVTScreenRecordsWhatItCannotModel: sequences tmux honours and this replay
+// does not must be RECORDED, so the caller refuses the screen rather than
+// reading a credential off a render that is subtly not what the operator saw.
+func TestVTScreenRecordsWhatItCannotModel(t *testing.T) {
+	for name, stream := range map[string]string{
+		"scroll region (DECSTBM)": "\x1b[1;2r",
+		"alternate screen":        "\x1b[?1049h",
+		"soft reset (DECSTR)":     "\x1b[!p",
+		"window manipulation":     "\x1b[8;24;80t",
+		"repeat (REP)":            "\x1b[3b",
+		"insert line (IL)":        "\x1b[2L",
+		"delete character (DCH)":  "\x1b[2P",
+		"unreadable parameter":    "\x1b[99999999999999999999G",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newVTScreen(20, 4)
+			s.write("x" + stream + "y")
+			if len(s.unapplied) == 0 {
+				t.Errorf("%s passed through unrecorded", name)
+			}
+		})
+	}
+	// And the modes that really are harmless stay quiet, or every screen would
+	// be refused: these appear in every real capture.
+	quiet := newVTScreen(20, 4)
+	quiet.write("\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?25h\x1b[38;5;246mx\x1b[39m\x1b[0q\x1b[c")
+	if len(quiet.unapplied) != 0 {
+		t.Errorf("harmless sequences from real output were recorded: %v", quiet.unapplied)
 	}
 }
