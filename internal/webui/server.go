@@ -376,6 +376,12 @@ func (s *Server) newPoller() *Poller {
 // fired and pays a full live directory scan (issue #1017). Calling it once at
 // startup closes that window; RunEventPoller reuses the installed Poller so
 // the warm snapshot is not discarded.
+//
+// MUST be called before Run is live. It ticks the Poller on the caller's
+// goroutine, while Run's gate state (snapshotsStale, coalescing) is owned by
+// Run's goroutine without a lock. serve.go satisfies this today by calling
+// WarmDashboard strictly before `go RunEventPoller`; calling it afterwards
+// would be a data race (issue #1452).
 func (s *Server) WarmDashboard() {
 	s.pollerMu.Lock()
 	if s.poller == nil {
