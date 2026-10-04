@@ -34,17 +34,57 @@ const openPragmas = "?_pragma=journal_mode(wal)&_pragma=foreign_keys(on)&_pragma
 // the Reconciler's single goroutine (see reconcile.go). The bare CRUD methods
 // here do take the database lock, so direct concurrent writers would serialize
 // on it; in normal operation only the Reconciler writes.
+// It is a per-LOOP handle over a SHARED database (issue #1452): Store owns the
+// file, and every Mirror carries the loop name that scopes its statements. The
+// handle shape is deliberate -- it kept the ~45 call sites unchanged while the
+// storage went from a file per loop to one file for all of them.
 type Mirror struct {
 	db         *sql.DB
+	loop       string
 	now        func() time.Time
 	metrics    Metrics   // nil-tolerant; set via AttachMetrics
 	lastVacuum time.Time // gates Compact's VACUUM to once per vacuumInterval
 }
 
-// Open opens (creating if needed) the mirror file at path and migrates it to
-// the current schema version. The caller is responsible for choosing the path;
-// daemon wiring uses <DataDir>/<loop-name>/forge.db.
-func Open(path string) (*Mirror, error) {
+// Store is the shared mirror database: one file holding every loop's rows.
+// Hand it to Loop to get the per-loop handle the rest of the package speaks.
+type Store struct {
+	db *sql.DB
+}
+
+// OpenStore opens (creating if needed) the shared mirror at path and migrates
+// it. daemon wiring uses <DataDir>/forge.db -- note the absence of a loop
+// component, which is the whole change.
+func OpenStore(path string) (*Store, error) {
+	db, err := openMigrated(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+// Loop returns the handle scoped to one loop. Cheap: every handle shares the
+// one *sql.DB, so this is not an open.
+func (s *Store) Loop(name string) *Mirror {
+	return &Mirror{db: s.db, loop: name, now: time.Now}
+}
+
+// DB exposes the shared handle for the one-time importer, which writes rows for
+// many loops in a single transaction and so cannot go through a per-loop
+// Mirror.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// Close releases the shared database. Per-loop Mirrors become unusable.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// openMigrated opens (creating if needed) the database at path and migrates it
+// to the current schema version.
+func openMigrated(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", path+openPragmas)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: open %s: %w", path, err)
@@ -85,7 +125,7 @@ func Open(path string) (*Mirror, error) {
 				"component", "forgemirror", "path", path, "err", err)
 		}
 	}
-	return &Mirror{db: db, now: time.Now}, nil
+	return db, nil
 }
 
 // pendingBodyPreviews lists the rows needing a preview computed, so the scan's
