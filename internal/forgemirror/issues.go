@@ -26,15 +26,16 @@ func (m *Mirror) UpsertIssue(row IssueRow) (written bool, err error) {
 		etag = row.ETag
 	}
 	res, err := m.db.Exec(`
-		INSERT INTO issues (number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO issues (number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(number) DO UPDATE SET
-			title=excluded.title, body=excluded.body, state=excluded.state,
+			title=excluded.title, body=excluded.body,
+			body_preview=excluded.body_preview, state=excluded.state,
 			author=excluded.author, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
 		WHERE excluded.updated_at > issues.updated_at`,
-		row.Number, row.Title, row.Body, row.State, row.Author, row.HTMLURL,
+		row.Number, row.Title, row.Body, BodyPreview(row.Body), row.State, row.Author, row.HTMLURL,
 		marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
 		return false, fmt.Errorf("forgemirror: upsert issue %d: %w", row.Number, err)
@@ -53,9 +54,9 @@ func (m *Mirror) GetIssue(n int) (IssueRow, error) {
 		etag      sql.NullString
 	)
 	err := m.db.QueryRow(`
-		SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag
+		SELECT number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag
 		FROM issues WHERE number=?`, n).
-		Scan(&row.Number, &row.Title, &row.Body, &row.State, &row.Author, &row.HTMLURL,
+		Scan(&row.Number, &row.Title, &row.Body, &row.BodyPreview, &row.State, &row.Author, &row.HTMLURL,
 			&labels, &updatedAt, &fetchedAt, &etag)
 	if err == sql.ErrNoRows {
 		return IssueRow{}, ErrNotFound
@@ -184,4 +185,46 @@ func (m *Mirror) DeleteIssue(n int) error {
 		return fmt.Errorf("forgemirror: commit DeleteIssue: %w", err)
 	}
 	return nil
+}
+
+// IssueSummary is the body-free projection of an issue row: everything a
+// list/row view needs, with the one-line BodyPreview standing in for the body.
+type IssueSummary struct {
+	Number      int
+	Title       string
+	State       string
+	Labels      []string
+	BodyPreview string
+
+	// FetchedAt is when the mirror last refreshed this row. Carried because the
+	// SSE change digest no longer sees the body: a human editing an issue body
+	// on the forge, with no label change and no new run, would otherwise flip
+	// nothing the poller hashes and leave an open issue page stale (the #907
+	// failure class). Every body write bumps fetched_at, so folding it into the
+	// digest restores that signal without putting the body back on the wire.
+	FetchedAt string
+}
+
+// GetIssueSummary reads one issue WITHOUT its body. This is the read the event
+// poller and the loop view use, once per issue per sweep; selecting the body
+// there made modernc.org/sqlite's columnText the daemon's largest single
+// allocator (issue #1452). Callers that genuinely render the markdown -- the
+// issue detail page and the plan-diff view -- use GetIssue instead.
+func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
+	var (
+		out    IssueSummary
+		labels string
+	)
+	err := m.db.QueryRow(`
+		SELECT number, title, state, labels_json, body_preview, fetched_at
+		FROM issues WHERE number=?`, n).
+		Scan(&out.Number, &out.Title, &out.State, &labels, &out.BodyPreview, &out.FetchedAt)
+	if err == sql.ErrNoRows {
+		return IssueSummary{}, ErrNotFound
+	}
+	if err != nil {
+		return IssueSummary{}, fmt.Errorf("forgemirror: get issue summary %d: %w", n, err)
+	}
+	out.Labels = unmarshalLabels(labels)
+	return out, nil
 }

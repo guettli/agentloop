@@ -516,11 +516,11 @@ func TestTokenStats(t *testing.T) {
 	writeRunStatsFile(t, dataDir, "demo", 4, now.Add(-2*time.Hour), now.Add(-time.Hour), 0, 0)
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+	d.IssueMirror = func(_ string, n int, _ bool) IssueMirrorRow {
 		if n == 1 {
-			return nil, "", "Optimize the planner", "open", true
+			return IssueMirrorRow{Title: "Optimize the planner", State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 
 	got, err := d.TokenStats("demo", 0, now)
@@ -722,11 +722,11 @@ func TestRunCostStats(t *testing.T) {
 	writeRunStatsFile(t, dataDir, "beta", 5, now.Add(-3*time.Hour), now.Add(-2*time.Hour), 0, 0)
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+	d.IssueMirror = func(_ string, n int, _ bool) IssueMirrorRow {
 		if n == 1 {
-			return nil, "", "Runaway planner", "open", true
+			return IssueMirrorRow{Title: "Runaway planner", State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 
 	got, err := d.RunCostStats(0, now)
@@ -1139,8 +1139,8 @@ func TestReadIssueSurfacesOpenQuestions(t *testing.T) {
 		9: {"loop/code-done"}, // moved on to coding → historical only
 	}
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
-		return labelsFor[n], planBody, "t", "open", true
+	d.IssueMirror = func(_ string, n int, _ bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: labelsFor[n], Body: planBody, Title: "t", State: "open", OK: true}
 	}
 
 	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
@@ -1151,11 +1151,30 @@ func TestReadIssueSurfacesOpenQuestions(t *testing.T) {
 	for _, iv := range issues {
 		byNum[iv.Number] = iv
 	}
-	if !byNum[8].OpenQuestions {
-		t.Error("issue 8 (loop/plan-done) OpenQuestions = false, want true")
+	// The LIST path deliberately leaves this zero: OpenQuestions is derived
+	// from the body and rendered only by the issue detail page, so computing it
+	// per issue per event sweep was pure waste (issue #1452). Pinned so the
+	// omission stays deliberate rather than becoming an accident.
+	if byNum[8].OpenQuestions || byNum[9].OpenQuestions {
+		t.Error("list path should not compute OpenQuestions; it is detail-only")
 	}
-	if byNum[9].OpenQuestions {
-		t.Error("issue 9 (loop/code-done) OpenQuestions = true, want false (questions are historical)")
+
+	// The DETAIL path, which is what the SPA reads, still computes it.
+	for _, tc := range []struct {
+		number int
+		want   bool
+		why    string
+	}{
+		{8, true, "loop/plan-done still carries open questions"},
+		{9, false, "loop/code-done has moved on; questions are historical"},
+	} {
+		det, err := d.Issue("demo", tc.number, now)
+		if err != nil {
+			t.Fatalf("Issue(%d): %v", tc.number, err)
+		}
+		if det.OpenQuestions != tc.want {
+			t.Errorf("issue %d OpenQuestions = %v, want %v (%s)", tc.number, det.OpenQuestions, tc.want, tc.why)
+		}
 	}
 }
 
@@ -1889,14 +1908,14 @@ func TestWaitingForYou(t *testing.T) {
 	// Mirror the label sets the classifier reads: the escalation label on #1,
 	// the plan-done breadcrumb on the human waits, and the agent-owned label
 	// on #4. #4 must classify as WaitStateAgent and drop out of the view.
-	d.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+	d.IssueMirror = func(loop string, n int, _ bool) IssueMirrorRow {
 		switch {
 		case loop == "alpha" && n == 1:
-			return []string{"loop/code", "NeedSupervisor"}, "", "", "open", true
+			return IssueMirrorRow{Labels: []string{"loop/code", "NeedSupervisor"}, State: "open", OK: true}
 		case loop == "alpha" && n == 4:
-			return []string{"loop/plan"}, "", "", "open", true
+			return IssueMirrorRow{Labels: []string{"loop/plan"}, State: "open", OK: true}
 		default:
-			return []string{"loop/plan-done"}, "", "", "open", true
+			return IssueMirrorRow{Labels: []string{"loop/plan-done"}, State: "open", OK: true}
 		}
 	}
 	// The open code PR on alpha#2 is what promotes it into the PRs-ready
@@ -1958,8 +1977,8 @@ func TestWaitingForYou_Empty(t *testing.T) {
 	writeIssue(t, dataDir, "solo", 1, issueFixture{prompt: "plan"})
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return []string{"loop/plan"}, "", "", "open", true
+	d.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: []string{"loop/plan"}, State: "open", OK: true}
 	}
 	view, err := d.WaitingForYou(now)
 	if err != nil {
@@ -2018,11 +2037,11 @@ func TestWaitingForYou_ExcludesNonGreenCodePR(t *testing.T) {
 	}
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+	d.IssueMirror = func(_ string, n int, _ bool) IssueMirrorRow {
 		if n == 5 {
-			return []string{"loop/code", "NeedSupervisor"}, "", "", "open", true
+			return IssueMirrorRow{Labels: []string{"loop/code", "NeedSupervisor"}, State: "open", OK: true}
 		}
-		return []string{"loop/plan-done"}, "", "", "open", true
+		return IssueMirrorRow{Labels: []string{"loop/plan-done"}, State: "open", OK: true}
 	}
 	d.PRState = func(_ string, prNumber int) (string, bool) {
 		if prOpen[prNumber] {
@@ -2111,8 +2130,8 @@ func TestReadIssueSurfacesPlanDefect(t *testing.T) {
 		5: {"loop/plan"},
 	}
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
-		return labelsFor[n], bodies[n], "t", "open", true
+	d.IssueMirror = func(_ string, n int, _ bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: labelsFor[n], Body: bodies[n], Title: "t", State: "open", OK: true}
 	}
 
 	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
@@ -2123,19 +2142,37 @@ func TestReadIssueSurfacesPlanDefect(t *testing.T) {
 	for _, iv := range issues {
 		byNum[iv.Number] = iv
 	}
-	if got := byNum[1].PlanDefect; !strings.Contains(got, "leaked raw tool-call markup") {
+	// The LIST path deliberately leaves this empty: PlanDefect is derived from
+	// the body and rendered only by the issue detail page, so parsing every
+	// body on every event sweep was pure waste (issue #1452). Pinned so the
+	// omission stays deliberate.
+	for n := 1; n <= 5; n++ {
+		if got := byNum[n].PlanDefect; got != "" {
+			t.Errorf("list path computed PlanDefect for issue %d (%q); it is detail-only", n, got)
+		}
+	}
+
+	// The DETAIL path, which is what the SPA reads, still reports every case.
+	detail := func(n int) IssueView {
+		det, err := d.Issue("demo", n, now)
+		if err != nil {
+			t.Fatalf("Issue(%d): %v", n, err)
+		}
+		return det.IssueView
+	}
+	if got := detail(1).PlanDefect; !strings.Contains(got, "leaked raw tool-call markup") {
 		t.Errorf("issue 1 PlanDefect = %q, want it to name the leak", got)
 	}
-	if got := byNum[2].PlanDefect; got != "no plan block was stored" {
+	if got := detail(2).PlanDefect; got != "no plan block was stored" {
 		t.Errorf("issue 2 PlanDefect = %q, want %q", got, "no plan block was stored")
 	}
-	if got := byNum[3].PlanDefect; got != "" {
+	if got := detail(3).PlanDefect; got != "" {
 		t.Errorf("issue 3 (healthy plan) PlanDefect = %q, want empty", got)
 	}
-	if got := byNum[4].PlanDefect; got != "" {
+	if got := detail(4).PlanDefect; got != "" {
 		t.Errorf("issue 4 (plan discussing the markup) PlanDefect = %q, want empty", got)
 	}
-	if got := byNum[5].PlanDefect; got != "" {
+	if got := detail(5).PlanDefect; got != "" {
 		t.Errorf("issue 5 (still at loop/plan) PlanDefect = %q, want empty", got)
 	}
 }

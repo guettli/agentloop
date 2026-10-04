@@ -506,11 +506,11 @@ func (h *apiHandler) checkIssueOpen(w http.ResponseWriter, loopName string, numb
 	if mirror == nil {
 		return true
 	}
-	_, _, _, state, ok := mirror(loopName, number)
-	if !ok {
+	row := mirror(loopName, number, false)
+	if !row.OK {
 		return true
 	}
-	if state == "closed" {
+	if row.State == "closed" {
 		writeJSONErrorCode(w, http.StatusConflict,
 			fmt.Sprintf("issue %d in loop %q is closed on the forge; reopen it first", number, loopName),
 			codeIssueClosed)

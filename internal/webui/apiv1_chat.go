@@ -132,7 +132,7 @@ func issueMetaDir(dataDir, loopName string, number int) string {
 // A missing issueMirror (the daemon was started without one wired) is
 // treated as "labels unknown"; the check then falls back to lock liveness.
 func chatIsIdle(metaDir, loopName string, number int,
-	issueMirror func(string, int) ([]string, string, string, string, bool),
+	issueMirror func(loop string, number int, withBody bool) IssueMirrorRow,
 ) (bool, error) {
 	if _, live, err := chatLockLive(metaDir); err != nil {
 		return false, err
@@ -149,11 +149,11 @@ func chatIsIdle(metaDir, loopName string, number int,
 	if issueMirror == nil {
 		return true, nil
 	}
-	labels, _, _, _, ok := issueMirror(loopName, number)
-	if !ok {
+	row := issueMirror(loopName, number, false)
+	if !row.OK {
 		return true, nil
 	}
-	for _, l := range labels {
+	for _, l := range row.Labels {
 		if strings.HasPrefix(l, config.LabelNamespace) && strings.HasSuffix(l, "-waiting") {
 			return false, nil
 		}

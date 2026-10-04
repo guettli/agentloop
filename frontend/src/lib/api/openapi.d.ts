@@ -1868,6 +1868,10 @@ export interface components {
              *     the SPA does not show an "Answer questions" card for a code-done
              *     issue whose body still lists the historical plan questions
              *     (issue #1001).
+             *
+             *     POPULATED ON THE DETAIL ENDPOINT ONLY, for the same reason as
+             *     `planDefect`: body-derived and rendered only by the issue page
+             *     (#1452).
              */
             openQuestions: boolean;
             /**
@@ -1881,6 +1885,11 @@ export interface components {
              *     "Plan malformed" chip and the guard cannot drift. Display only: it
              *     writes no labels and triggers no re-run — it exists to point at a
              *     block stored broken before the guard existed (issue #1413).
+             *
+             *     POPULATED ON THE DETAIL ENDPOINT ONLY. It is derived from the issue
+             *     body and rendered only by the issue page, so the loop-view list
+             *     leaves it empty rather than parsing every body on every event sweep
+             *     (#1452). Read it from `GET .../issues/{number}`, not from the list.
              */
             planDefect: string;
             /**
@@ -1915,6 +1924,10 @@ export interface components {
              *     Added so a row does not have to carry the whole plan markdown to
              *     render a one-line label. `body` stays for now because `v1` is
              *     frozen; it is marked deprecated and goes away in `v2`.
+             *
+             *     Since #1452 this is a stored column on the forge mirror rather than
+             *     something computed per read, so the list path never reads the body
+             *     at all.
              */
             bodyPreview: string;
             /**

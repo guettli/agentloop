@@ -551,12 +551,14 @@ func (p *Poller) tickLock() {
 // stays stale until a label edit nudges the IssueView JSON (issue #907).
 //
 // Folded in:
+//   - the mirror's fetched_at for the issue, which is how a forge-side body
+//     edit stays observable now that the body is not on the list read.
 //   - the JSON encoding of the IssueView (the wire payload), which is where
-//     the issue body and every mirror-sourced field enter the digest.
+//     every other mirror-sourced field enters the digest.
 //   - `timeline.json` contents when present.
 //   - the run directory listing so a new run row (or an older run's Result
 //     landing under its existing dir) flips the fingerprint.
-func issueFingerprint(view apiv1.IssueView, metaDir string) []byte {
+func issueFingerprint(view apiv1.IssueView, mirrorFetchedAt, metaDir string) []byte {
 	h := sha256.New()
 	// Encode straight into the hash rather than taking json.Marshal's []byte.
 	// The poller fingerprints EVERY issue of EVERY loop on every tick
@@ -567,6 +569,12 @@ func issueFingerprint(view apiv1.IssueView, metaDir string) []byte {
 	// a hand-picked field list, keeps this automatically complete: a field
 	// added to IssueView is covered without touching this function, which is
 	// why the original marshalled in the first place.
+	// Folded in ahead of the view: the view no longer carries the issue body
+	// (issue #1452), so a forge-side body edit that leaves the preview and the
+	// labels untouched would flip nothing here. Every body write bumps the
+	// mirror's fetched_at, which keeps that change observable.
+	h.Write([]byte(mirrorFetchedAt))
+	h.Write([]byte{0})
 	if err := json.NewEncoder(h).Encode(view); err != nil {
 		// A view that cannot be encoded cannot be published either; fold the
 		// error in as a sentinel so the caller's compare stays meaningful
@@ -632,7 +640,7 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 			av := toAPIIssueView(iv, ciGates[iv.Prompt], agentLabels)
 			metaDir := filepath.Join(p.Data.DataDir, lv.Name, "issues",
 				strconv.Itoa(iv.Number)+MetaSuffix)
-			fp := issueFingerprint(av, metaDir)
+			fp := issueFingerprint(av, iv.MirrorFetchedAt, metaDir)
 			if !bytes.Equal(fp, p.lastIssues[key]) {
 				// Marshal only on change. Unchanged is the overwhelmingly
 				// common case, so the wire bytes are now produced a handful of
