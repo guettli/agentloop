@@ -800,8 +800,8 @@ func TestSubmitCodeToPtyRejectsAShortWrite(t *testing.T) {
 
 // TestScrubCodeHidesTheFragmentTheMaskedFieldReveals: the CLI's field is masked
 // but renders the last characters it received, so the buffer holds a short
-// SUFFIX of the code rather than the code -- measured at 6 characters, which an
-// earlier 6-character floor let through into a log record (#1449 review).
+// SUFFIX of the code rather than the whole value — measured at 6 characters,
+// which whole-value replacement alone left in the log (#1449 review).
 func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
 	const code = "Zm9vYmFyYmF6cXV1eA#c3RhdGV2YWx1ZXh5eg"
 	half := "c3RhdGV2YWx1ZXh5eg"

@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,6 +73,14 @@ const (
 	flowSetupToken = "setup-token"
 )
 
+// ptyCols and ptyRows are the terminal geometry every flow runs under. The CLI
+// renders to this size, so the screen replay that reads a credential back out
+// must assume exactly the same one: a different width wraps different cells.
+const (
+	ptyCols = 4000
+	ptyRows = 200
+)
+
 // claudeAuthURLTimeout bounds how long Start waits for the login flow to print
 // its authorize URL before giving up and killing the child.
 const claudeAuthURLTimeout = 45 * time.Second
@@ -130,6 +139,12 @@ type claudeAuth struct {
 	// once at construction so tests can point it at a temp dir.
 	home string
 
+	// verifyToken proves a captured or pasted token actually works before it
+	// becomes the fleet's credential. A func field, like the injectable hooks on
+	// loop.Runner: it resolves the CLI and makes one real API request, neither of
+	// which a test may do.
+	verifyToken func(ctx context.Context, token string) error
+
 	// codeTimeout bounds awaitCode's wait for the flow to accept the pasted
 	// code. A field rather than the constant so tests can exercise the deadline
 	// path without waiting out the production budget.
@@ -141,12 +156,25 @@ type claudeAuth struct {
 }
 
 func newClaudeAuth() *claudeAuth {
-	return &claudeAuth{
+	c := &claudeAuth{
 		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
 		home:        os.Getenv("HOME"),
 		codeTimeout: claudeAuthCodeTimeout,
 		now:         time.Now,
 	}
+	// The seam is "verify this token", not "verify it with this binary":
+	// resolving the CLI is part of verifying, so a stub replaces that too. With
+	// resolution outside the hook, every test that stubs verification still
+	// needed a `claude` on PATH — which CI does not have, and which is how four
+	// paste tests passed locally and failed there.
+	c.verifyToken = func(ctx context.Context, token string) error {
+		bin, err := c.resolveBin()
+		if err != nil {
+			return fmt.Errorf("verify the setup-token: %w", err)
+		}
+		return verifySetupToken(ctx, bin, token)
+	}
+	return c
 }
 
 // claudeAuthSession is one live `claude` flow invocation.
@@ -249,7 +277,9 @@ func (c *claudeAuth) startFlow(flow string, args []string) (string, error) {
 	}
 	// A wide terminal stops the line discipline from wrapping the ~250-char
 	// authorize URL across rows, which would otherwise split it with newlines.
-	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 200, Cols: 4000})
+	// The same geometry is what the screen replay must use to reproduce what the
+	// renderer drew (see vtScreen), so it is named rather than repeated.
+	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: ptyRows, Cols: ptyCols})
 
 	sess := &claudeAuthSession{
 		cmd:     cmd,
@@ -865,11 +895,16 @@ var wrappedSecretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]*(?:\n[A-Za-z0-9_-
 // minScrubFragment is the shortest piece of a code worth hiding.
 //
 // Whole-value replacement is not enough: the masked field renders only the last
-// few characters it received, so what lands in the buffer is a short suffix, not
-// the code. Measured at 6 characters -- which the previous 6-character floor let
-// through untouched. Four is the floor because shorter fragments damage the tail
-// more than hiding them is worth.
-const minScrubFragment = 4
+// few characters it received, so what lands in the buffer is a short SUFFIX of
+// the code, not the code. Measured at exactly 6 characters against the real
+// binary, and six is therefore the floor.
+//
+// Not lower. Scrubbing every 4-character fragment of the code redacts ordinary
+// prose that happens to share one — observed turning a tail into "Paste
+// [redacted] here if prompted" because the code ended in "code". The tail is
+// the only account of a failure, so making it unreadable to hide four
+// characters of an already-spent single-use code is the wrong trade.
+const minScrubFragment = 6
 
 // scrubCode removes the code awaitCode submitted from terminal output: the whole
 // value, each half of code#state, and every prefix and suffix of those down to
@@ -1075,4 +1110,13 @@ func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// errText renders an error for a log attribute, redacted, with "" for nil so a
+// success and a failure are distinguishable in the same field.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redact(err.Error())
 }

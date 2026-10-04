@@ -1116,6 +1116,39 @@ documented path.
 
 How it works, once enabled:
 
+### Reading the token back, and what happens when that fails
+
+A minted token is printed to a terminal exactly once, so capturing it is the
+part that can cost a real credential — and did, twice, on 2026-10-03 (#1456).
+Two mechanisms make that safe, and a third makes a failure recoverable.
+
+- **The screen is replayed, not the stream.** The CLI's renderer positions words
+  with cursor moves instead of spaces, advances rows without newlines, and on a
+  repaint omits any cell whose character already matches the screen. Pattern
+  matching the bytes therefore yields a token that is subtly wrong but still the
+  right shape — which would park every loop on a credential that cannot work.
+  The daemon replays the stream into a row buffer (`internal/webui/vtscreen.go`)
+  and reads the token off a rendered row. The replay is checked against tmux on
+  captured streams; anything it cannot model is recorded and the capture refused.
+- **The token is used before it is trusted.** One real request is made as that
+  token and nothing else, and must return a value only the model could produce.
+  An invalid token answers `401 OAuth access token is invalid` before any
+  generation, so the failing case is free. Nothing becomes the fleet credential
+  without that answer — which is also what catches a token the capture read
+  short, since no amount of rendering can detect a stream that stopped mid-token.
+- **Nothing is thrown away.** Before verification, the capture is written to
+  `$HOME/.agentloop/staged-setup-tokens/token-<stamp>.json` (0600). If the
+  daemon cannot read the screen at all, the raw terminal output goes to
+  `capture-<stamp>.pty` with a rendered `capture-<stamp>.screen.txt` beside it —
+  so the token is recoverable by eye and can be pasted into the same card. Both
+  failure messages name the file. Once a token becomes the live credential,
+  every staged copy of it is deleted.
+
+That directory is deliberately **outside** `$HOME/.claude`: `runstore`'s
+`agentCredentials` packs that whole directory into the credential blob every
+PV-free worker pulls, and an unverified token must not be shipped fleet-wide.
+
+
 - **Minting always needs a human, and there are two ways to do it.** `claude
   setup-token` requires a browser and a one-time consent, so nothing here is
   unattended. Both ways live in the "Long-lived token" card on the Web UI's

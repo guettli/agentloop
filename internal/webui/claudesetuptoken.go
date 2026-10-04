@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,13 +39,25 @@ import (
 //
 // This file is the PASTE path: `claude setup-token` prints the token to the
 // terminal and saves it nowhere, so the operator runs it wherever they have a
-// browser and pastes the result here. It exists, and shipped first, because it
-// cannot fail for environmental reasons — it is the path that guarantees a token
-// can always be supplied. Driving the binary under a pty from the daemon (as the
-// reconnect flow does for `auth login`) is the other way in and lives in
-// claudesetuptokenmint.go; it is better when it works, because the CLI reports
-// the token's real validity and the token never passes through a clipboard.
-// Both share the gate and the operator check below via setupTokenEntryAllowed.
+// browser and pastes the result here. It shipped first because it needed nothing
+// of the daemon but a text field.
+//
+// It no longer "cannot fail for environmental reasons", and the comment that
+// said so was left standing for one commit too long. Since #1456 a paste is
+// verified against the live API before it is stored, so this path now needs a
+// resolvable `claude` binary and egress just as the mint path does: on a fresh
+// Pod, before acpx has fetched the CLI into $HOME/.npm/_npx, an operator holding
+// a good token cannot store it. That is the intended trade -- storing an
+// unverified token is what parks the fleet, and a paste can lose a character to
+// a clipboard as easily as a capture can lose one to a repaint -- but it is a
+// weaker guarantee than this file used to make, and claiming otherwise is the
+// mistake this feature keeps being bitten by.
+//
+// Driving the binary under a pty from the daemon (as the reconnect flow does for
+// `auth login`) is the other way in and lives in claudesetuptokenmint.go; it is
+// better when it works, because the CLI reports the token's real validity and
+// the token never passes through a clipboard. Both share the gate and the
+// operator check below via setupTokenEntryAllowed.
 
 // claudeSetupTokenGateEnvVar opts the daemon into the experimental setup-token
 // entry points. It must equal claudeSetupTokenGateValue exactly — a bare
@@ -166,17 +179,44 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	}
 	rec.Account = readClaudeAccount(c.home)
 
+	// Verified before it becomes the fleet's credential, exactly as a minted one
+	// is. A paste can lose a character to a clipboard just as a capture can lose
+	// one to a repaint, and the shape check cannot tell either: storing an
+	// unusable token parks every loop. The operator still holds this one, so
+	// there is nothing to stage — a failure costs them a re-paste, not a
+	// credential.
+	if err := c.verifyPastedSetupToken(rec.Token); err != nil {
+		return claudeAuthStatus{}, err
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
 		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", err)
 	}
+	// A paste of a token recovered from a failed mint's capture leaves staged
+	// copies -- the record, the raw .pty, its rendered sidecar -- of what is now
+	// live. Drop them: material outside the credential store is only justified
+	// while the token is not the credential.
+	clearStagedCopies(c.home, rec.Token, "pasted")
 	// Logged without the token, obviously — but also without any derived value
 	// an attacker could confirm a guess against. The expiry and its provenance
 	// are what an operator needs in the log.
-	slog.Info("stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
+	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
 		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 	return c.statusLocked(), nil
+}
+
+// verifyPastedSetupToken proves a pasted token works before it is stored. The
+// error names what the API said, so an operator who pasted the wrong thing is
+// told that rather than discovering it when the fleet stops.
+func (c *claudeAuth) verifyPastedSetupToken(token string) error {
+	if err := c.verifyToken(context.Background(), token); err != nil {
+		slog.Error("a pasted setup-token did not verify; it was not stored", "component", "webui",
+			"subsystem", "claude-auth", "reason", redact(err.Error()))
+		return fmt.Errorf("that token did not verify, so it was NOT stored: %w", err)
+	}
+	return nil
 }
 
 // RemoveSetupToken deletes the stored setup-token, reverting the fleet to the
@@ -264,4 +304,72 @@ func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// clearStagedCopies removes every staged file holding a token that has just
+// become the fleet's credential — the JSON record, a raw .pty capture, its
+// rendered sidecar, a .tmp left by a crash. Advisory: the token is already
+// stored, so a failure here is logged, not returned.
+func clearStagedCopies(home, token, how string) {
+	n, err := agent.RemoveStagedSetupTokenFiles(home, func(data []byte) bool {
+		return holdsTokenInTerminalOutput(string(data), token)
+	})
+	if err != nil {
+		slog.Warn("could not remove staged copies of a setup-token that is now live",
+			"component", "webui", "subsystem", "claude-auth", "how", how, "reason", redact(err.Error()))
+		return
+	}
+	if n == 0 {
+		return
+	}
+	slog.Info("removed staged copies of a setup-token that is now live",
+		"component", "webui", "subsystem", "claude-auth", "how", how, "removed", n)
+}
+
+// refusedScreenSidecar renders a capture the scrape refused, with a header
+// saying so.
+//
+// The header matters: this is the render the daemon declined to trust, so a
+// token read out of it may be subtly wrong. Saying which sequences it could not
+// apply tells the operator how much to doubt it — and the paste path verifies
+// against the live API anyway, so a wrong token costs a re-paste rather than the
+// fleet.
+func refusedScreenSidecar(raw string) string {
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(raw)
+	lines := screen.lines()
+	if len(lines) == 0 {
+		return ""
+	}
+	header := "# agentloop: the screen below is a RENDER OF A CAPTURE THE DAEMON REFUSED.\n" +
+		"# A token read from it may be wrong; paste it into the Long-lived token card,\n" +
+		"# which verifies it against the API before storing it.\n"
+	if len(screen.unapplied) > 0 {
+		header += "# sequences this render could not apply: " + strings.Join(screen.unapplied, ", ") + "\n"
+	}
+	return header + "#\n" + strings.Join(lines, "\n") + "\n"
+}
+
+// holdsTokenInTerminalOutput reports whether content carries token in any layout
+// a terminal might have written it.
+//
+// A contiguous match is not enough, and three fixes to this leak missed why: a
+// raw capture holds the token split by the CLI's own colour change, so the bytes
+// never spell it out — and dropping only non-alphabet characters leaves the
+// DIGITS from inside those escapes ("\x1b[39m\x1b[38;5;246m" becomes
+// "39m385246m") wedged between the halves. The escape sequences have to go as
+// sequences, which is what normalizePtyText does: strip ANSI, then strip
+// whitespace, which also rejoins a token the renderer wrapped across rows.
+//
+// Two layouts would still defeat it, neither reachable: a foreign printable byte
+// wedged mid-token (the renderer writes a styled run into consecutive cells, so
+// it cannot), and a DCS or APC sequence mid-token, whose payload ansiSeqPattern
+// deliberately does not strip -- those arrive only as a terminal's REPLY to a
+// query, and the daemon's pty has no responder (which is why the tmux oracle
+// needs `stty -echo` and the daemon does not).
+func holdsTokenInTerminalOutput(content, token string) bool {
+	if strings.Contains(content, token) {
+		return true
+	}
+	return strings.Contains(normalizePtyText(content), token)
 }
