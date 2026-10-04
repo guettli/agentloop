@@ -41,9 +41,9 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	d := NewData(storeFromDir(t, loopDir), dataDir)
 	var gotLoop string
 	var gotN int
-	d.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+	d.IssueMirror = func(loop string, n int, _ bool) IssueMirrorRow {
 		gotLoop, gotN = loop, n
-		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", "Add the thing", "open", true
+		return IssueMirrorRow{Labels: []string{"loop/plan-done", "bug"}, Body: "## Plan\n\ndo the thing", Title: "Add the thing", State: "open", OK: true}
 	}
 
 	det, err := d.Issue("demo", 7, now)
@@ -79,8 +79,8 @@ func TestIssueViewMirrorClosedStatePropagates(t *testing.T) {
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan", runStart: now.Add(-time.Hour), runOutput: stopReasonResult("end_turn")})
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return nil, "", "Old bug", "closed", true
+	d.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Title: "Old bug", State: "closed", OK: true}
 	}
 
 	det, err := d.Issue("demo", 7, now)
@@ -104,8 +104,8 @@ func TestIssueSupervisorReasonFromComments(t *testing.T) {
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return []string{"loop/plan", loop.SupervisorLabel}, "", "T", "open", true
+	d.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: []string{"loop/plan", loop.SupervisorLabel}, Title: "T", State: "open", OK: true}
 	}
 	d.IssueComments = func(string, int) ([]CommentView, bool) {
 		return []CommentView{
@@ -137,8 +137,8 @@ func TestIssueSupervisorReasonSkippedWithoutLabel(t *testing.T) {
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return []string{"loop/plan"}, "", "T", "open", true
+	d.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: []string{"loop/plan"}, Title: "T", State: "open", OK: true}
 	}
 	called := false
 	d.IssueComments = func(string, int) ([]CommentView, bool) {
@@ -184,7 +184,7 @@ func TestIssueViewMirrorMissNotFatal(t *testing.T) {
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
 	// Mirror present but the issue is not mirrored yet (ok=false).
-	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) { return nil, "", "", "", false }
+	d.IssueMirror = func(string, int, bool) IssueMirrorRow { return IssueMirrorRow{} }
 	det, err := d.Issue("demo", 7, now)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)

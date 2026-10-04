@@ -58,7 +58,81 @@ func Open(path string) (*Mirror, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := backfillBodyPreviews(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return &Mirror{db: db, now: time.Now}, nil
+}
+
+// pendingBodyPreviews lists the rows needing a preview computed, so the scan's
+// cursor is closed by a defer rather than on every error path.
+func pendingBodyPreviews(db *sql.DB) ([]bodyPreviewFix, error) {
+	rows, err := db.Query(`SELECT number, body FROM issues WHERE body != '' AND body_preview = ''`)
+	if err != nil {
+		return nil, fmt.Errorf("forgemirror: scan for body_preview backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var todo []bodyPreviewFix
+	for rows.Next() {
+		var n int
+		var body string
+		if err := rows.Scan(&n, &body); err != nil {
+			return nil, fmt.Errorf("forgemirror: read row for body_preview backfill: %w", err)
+		}
+		// Only queue rows whose preview is actually non-empty: a body of pure
+		// markdown decoration reduces to "", which would requeue every open.
+		if p := BodyPreview(body); p != "" {
+			todo = append(todo, bodyPreviewFix{number: n, preview: p})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("forgemirror: iterate rows for body_preview backfill: %w", err)
+	}
+	return todo, nil
+}
+
+// bodyPreviewFix is one row the backfill has to rewrite.
+type bodyPreviewFix struct {
+	number  int
+	preview string
+}
+
+// backfillBodyPreviews fills issues.body_preview for rows written before the
+// column existed (schema v5). The reduction is Go logic, not SQL, so the
+// migration can only add the column with an empty default -- without this
+// pass every pre-existing row would render a blank preview until the forge
+// happened to resend that issue, which for a quiet issue is never.
+//
+// Bounded and idempotent: it touches only rows with a non-empty body and an
+// empty preview, so it does real work exactly once per database and is a
+// single indexless scan of a table that is at most a few thousand rows (the
+// largest live mirror is 7.4 MB). A row whose body is genuinely empty keeps
+// an empty preview and is skipped on every subsequent open.
+func backfillBodyPreviews(db *sql.DB) error {
+	todo, err := pendingBodyPreviews(db)
+	if err != nil {
+		return err
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	// One transaction: a partial backfill would leave some rows blank with no
+	// record of which, and the next open would redo them anyway.
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("forgemirror: begin body_preview backfill: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, p := range todo {
+		if _, err := tx.Exec(`UPDATE issues SET body_preview=? WHERE number=?`, p.preview, p.number); err != nil {
+			return fmt.Errorf("forgemirror: backfill body_preview for issue %d: %w", p.number, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("forgemirror: commit body_preview backfill: %w", err)
+	}
+	return nil
 }
 
 // Close releases the underlying database handle.

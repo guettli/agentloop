@@ -516,22 +516,49 @@ func joinResourceKeys(keys []forgemirror.ResourceKey) string {
 	return strings.Join(parts, ",")
 }
 
-// issueLabelsBody returns the mirrored label set, body, title and state
-// ("open"/"closed") for an issue, for the Web UI's read path
-// (webui.Data.IssueMirror). ok is false when the loop has no open mirror yet
-// or the issue is not mirrored, in which case IssueView leaves the fields
-// empty. It never issues a forge GET — the mirror is the read source of truth
-// (see internal/forgemirror).
-func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []string, body, title, state string, ok bool) {
+// issueMirrorRow returns the mirrored label set, title, state
+// ("open"/"closed") and one-line body preview for an issue, for the Web UI's
+// read path (webui.Data.IssueMirror). OK is false when the loop has no open
+// mirror yet or the issue is not mirrored, in which case IssueView leaves the
+// fields empty. It never issues a forge GET — the mirror is the read source of
+// truth (see internal/forgemirror).
+//
+// withBody selects which read runs. Without it this uses GetIssueSummary,
+// which does not SELECT the body at all: the event poller calls this once per
+// issue per 5s sweep, and fetching every body there made the mirror's
+// columnText the daemon's largest single allocator (issue #1452). The callers
+// that actually render the markdown — the issue detail page and the plan-diff
+// view — pass true and get the full row.
+func (r *mirrorRegistry) issueMirrorRow(loop string, number int, withBody bool) webui.IssueMirrorRow {
 	m := r.mirrorFor(loop)
 	if m == nil {
-		return nil, "", "", "", false
+		return webui.IssueMirrorRow{}
+	}
+	if !withBody {
+		sum, err := m.GetIssueSummary(number)
+		if err != nil {
+			return webui.IssueMirrorRow{}
+		}
+		return webui.IssueMirrorRow{
+			Labels:      sum.Labels,
+			Title:       sum.Title,
+			State:       sum.State,
+			BodyPreview: sum.BodyPreview,
+			OK:          true,
+		}
 	}
 	row, err := m.GetIssue(number)
 	if err != nil {
-		return nil, "", "", "", false
+		return webui.IssueMirrorRow{}
 	}
-	return row.Labels, row.Body, row.Title, row.State, true
+	return webui.IssueMirrorRow{
+		Labels:      row.Labels,
+		Title:       row.Title,
+		State:       row.State,
+		BodyPreview: forgemirror.BodyPreview(row.Body),
+		Body:        row.Body,
+		OK:          true,
+	}
 }
 
 // issueComments returns the mirrored comment thread (oldest first) for an

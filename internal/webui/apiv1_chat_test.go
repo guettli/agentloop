@@ -40,11 +40,11 @@ func seedParkedChat(t *testing.T, s *Server, loopName, prompt string, number int
 		t.Fatalf("set prompt meta: %v", err)
 	}
 	waiting := "loop/" + prompt + "-waiting"
-	s.cfg.Data.IssueMirror = func(l string, n int) ([]string, string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(l string, n int, _ bool) IssueMirrorRow {
 		if l == loopName && n == number {
-			return []string{waiting}, "", "", "open", true
+			return IssueMirrorRow{Labels: []string{waiting}, State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 }
 
@@ -213,8 +213,8 @@ func TestChatPostRejectsPromptKeyWithoutWaitingLabel(t *testing.T) {
 	}
 	// The issue has moved off the parked label (e.g. an operator transitioned
 	// it manually) — mirror reports the done label, not the waiting label.
-	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return []string{"loop/plan-done"}, "", "", "open", true
+	s.cfg.Data.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: []string{"loop/plan-done"}, State: "open", OK: true}
 	}
 
 	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/42/chat/messages", `{"text":"hi"}`)

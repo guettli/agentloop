@@ -26,15 +26,16 @@ func (m *Mirror) UpsertIssue(row IssueRow) (written bool, err error) {
 		etag = row.ETag
 	}
 	res, err := m.db.Exec(`
-		INSERT INTO issues (number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO issues (number, title, body, body_preview, state, author, html_url, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(number) DO UPDATE SET
-			title=excluded.title, body=excluded.body, state=excluded.state,
+			title=excluded.title, body=excluded.body,
+			body_preview=excluded.body_preview, state=excluded.state,
 			author=excluded.author, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
 		WHERE excluded.updated_at > issues.updated_at`,
-		row.Number, row.Title, row.Body, row.State, row.Author, row.HTMLURL,
+		row.Number, row.Title, row.Body, BodyPreview(row.Body), row.State, row.Author, row.HTMLURL,
 		marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
 		return false, fmt.Errorf("forgemirror: upsert issue %d: %w", row.Number, err)
@@ -184,4 +185,38 @@ func (m *Mirror) DeleteIssue(n int) error {
 		return fmt.Errorf("forgemirror: commit DeleteIssue: %w", err)
 	}
 	return nil
+}
+
+// IssueSummary is the body-free projection of an issue row: everything a
+// list/row view needs, with the one-line BodyPreview standing in for the body.
+type IssueSummary struct {
+	Number      int
+	Title       string
+	State       string
+	Labels      []string
+	BodyPreview string
+}
+
+// GetIssueSummary reads one issue WITHOUT its body. This is the read the event
+// poller and the loop view use, once per issue per sweep; selecting the body
+// there made modernc.org/sqlite's columnText the daemon's largest single
+// allocator (issue #1452). Callers that genuinely render the markdown -- the
+// issue detail page and the plan-diff view -- use GetIssue instead.
+func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
+	var (
+		out    IssueSummary
+		labels string
+	)
+	err := m.db.QueryRow(`
+		SELECT number, title, state, labels_json, body_preview
+		FROM issues WHERE number=?`, n).
+		Scan(&out.Number, &out.Title, &out.State, &labels, &out.BodyPreview)
+	if err == sql.ErrNoRows {
+		return IssueSummary{}, ErrNotFound
+	}
+	if err != nil {
+		return IssueSummary{}, fmt.Errorf("forgemirror: get issue summary %d: %w", n, err)
+	}
+	out.Labels = unmarshalLabels(labels)
+	return out, nil
 }

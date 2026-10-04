@@ -454,8 +454,8 @@ func TestAPIv1ListLoopIssuesTitleFromMirror(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
-	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return []string{"loop/plan"}, "## Plan\n", "Fix the loop view sort order", "open", true
+	s.cfg.Data.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{Labels: []string{"loop/plan"}, Body: "## Plan\n", Title: "Fix the loop view sort order", State: "open", OK: true}
 	}
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
@@ -502,11 +502,11 @@ func TestAPIv1ListLoopIssuesFilter(t *testing.T) {
 	// the no-label branch added in issue #949 — without it the fixture would
 	// silently reclassify as WaitStateNoLabel and the wait=human case would
 	// stop exercising the human bucket.
-	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loop string, n int, _ bool) IssueMirrorRow {
 		if loop == "demo" && n == 2 {
-			return []string{"area/infra", "Urgent", "loop/plan-done"}, "", "Fix flaky upload", "open", true
+			return IssueMirrorRow{Labels: []string{"area/infra", "Urgent", "loop/plan-done"}, Title: "Fix flaky upload", State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 
 	cases := []struct {
@@ -576,12 +576,12 @@ func TestAPIv1ListLoopIssuesExcludesClosed(t *testing.T) {
 	// would otherwise sort to the top of the default list.
 	writeAPITestIssue(t, dataDir, "demo", 1, "plan", base)
 	writeAPITestIssue(t, dataDir, "demo", 2, "plan", base.Add(time.Hour))
-	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loop string, n int, _ bool) IssueMirrorRow {
 		state := "open"
 		if n == 2 {
 			state = "closed"
 		}
-		return nil, "", "", state, true
+		return IssueMirrorRow{State: state, OK: true}
 	}
 
 	// Default: closed issue is excluded even though it is the newest.
@@ -751,11 +751,11 @@ func TestAPIv1GetPlanDiff(t *testing.T) {
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
 
 	// Case 1: no plan block in the mirrored body → 404.
-	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loopName string, n int, _ bool) IssueMirrorRow {
 		if loopName == "demo" && n == 7 {
-			return nil, "no plan here", "", "open", true
+			return IssueMirrorRow{Body: "no plan here", State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
 	if w.Code != http.StatusNotFound {
@@ -764,11 +764,11 @@ func TestAPIv1GetPlanDiff(t *testing.T) {
 
 	// Case 2: plan block present, no prev recorded → 200 with prev="".
 	planBody := "<!-- agentloop:plan -->\ncurrent plan text\n<!-- /agentloop:plan -->"
-	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loopName string, n int, _ bool) IssueMirrorRow {
 		if loopName == "demo" && n == 7 {
-			return nil, planBody, "", "open", true
+			return IssueMirrorRow{Body: planBody, State: "open", OK: true}
 		}
-		return nil, "", "", "", false
+		return IssueMirrorRow{}
 	}
 	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
 	if w.Code != http.StatusOK {

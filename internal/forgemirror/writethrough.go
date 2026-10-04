@@ -29,9 +29,13 @@ func (m *Mirror) SetIssueLabels(n int, labels []string) error {
 		marshalLabels(labels), rfc3339(m.now()), n)
 }
 
-// SetIssueBody overwrites an issue row's body.
+// SetIssueBody overwrites an issue row's body, and the derived preview with
+// it. The two must move together: readers take the preview from the column
+// now, so leaving it behind would show a stale first line against a fresh
+// body (issue #1452).
 func (m *Mirror) SetIssueBody(n int, body string) error {
-	return m.exec(`UPDATE issues SET body=?, fetched_at=? WHERE number=?`, body, rfc3339(m.now()), n)
+	return m.exec(`UPDATE issues SET body=?, body_preview=?, fetched_at=? WHERE number=?`,
+		body, BodyPreview(body), rfc3339(m.now()), n)
 }
 
 // SetIssueState overwrites an issue row's state (e.g. "closed").

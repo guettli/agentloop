@@ -821,8 +821,8 @@ func TestCloseIssueNoForgeConnected(t *testing.T) {
 // closed. Used by the closed-issue guard tests to flip the guard on without
 // needing to spin up a real forgemirror.
 func installClosedMirror(s *Server, _ int) {
-	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
-		return nil, "", "", "closed", true
+	s.cfg.Data.IssueMirror = func(string, int, bool) IssueMirrorRow {
+		return IssueMirrorRow{State: "closed", OK: true}
 	}
 }
 
