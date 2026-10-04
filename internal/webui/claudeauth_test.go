@@ -819,3 +819,20 @@ func TestScrubCodeHidesTheFragmentTheMaskedFieldReveals(t *testing.T) {
 		t.Errorf("a 3-character fragment was scrubbed: %q", got)
 	}
 }
+
+// TestStripANSIRemovesTheTerminalRestoreBurst: #1449's own error message reached
+// the operator as "(B[>4m[<u78[>4m[<u" — the restore burst with only its ESC
+// bytes removed. Every sequence the renderer uses must be matched whole, or its
+// tail survives into error details and log tails.
+func TestStripANSIRemovesTheTerminalRestoreBurst(t *testing.T) {
+	burst := "\x1b(B\x1b[>4m\x1b[<u\x1b7\x1b8\x1b[>4;2m\x1b[?2004h\x1b[38;5;246m"
+
+	if got := stripANSI("done" + burst); got != "done" {
+		t.Errorf("stripANSI left %q, want %q", got, "done")
+	}
+	// lastLine and ptyTail both read through stripANSI, so the detail an
+	// operator sees must be the CLI's words, not the burst.
+	if got := lastLine("OAuth error: Invalid code\r\n" + burst); got != "OAuth error: Invalid code" {
+		t.Errorf("lastLine = %q", got)
+	}
+}
