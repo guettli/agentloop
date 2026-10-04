@@ -939,3 +939,74 @@ func TestMintedTokenScrapeRefusesATokenAtTheLastColumn(t *testing.T) {
 		t.Errorf("scrape = %q, want the token when it stops short of the edge", got)
 	}
 }
+
+// stagedFiles lists every file in the staging directory, so a test can assert
+// that nothing holding a live credential is left behind.
+func stagedFiles(t *testing.T, home string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(agent.ClaudeStagedSetupTokenDir(home))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// TestStagedCapturesAreRemovedOnceTheTokenIsLive is the leak this file keeps
+// re-growing: a refused mint leaves the token in a raw capture and its rendered
+// sidecar, and an operator who recovers it from there and pastes it would leave
+// the LIVE credential sitting in cleartext outside the credential store.
+func TestStagedCapturesAreRemovedOnceTheTokenIsLive(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	// A screen the replay refuses, so the capture path runs.
+	payload := "\x1b[3b" + mintSuccessScreen("1 year", testSetupToken)
+	s, home := newMintServer(t, now, "goodcode", payload)
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	if w := mintCode(t, s, "goodcode"); w.Code == http.StatusOK {
+		t.Fatal("an unreadable screen reported success")
+	}
+	before := stagedFiles(t, home)
+	if len(before) == 0 {
+		t.Fatal("nothing was staged for a refused capture")
+	}
+	// The sidecar is what makes the capture recoverable by a human.
+	var sidecar bool
+	for _, n := range before {
+		if strings.HasSuffix(n, ".screen.txt") {
+			sidecar = true
+			body, err := os.ReadFile(filepath.Join(agent.ClaudeStagedSetupTokenDir(home), n))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(body), testSetupToken) {
+				t.Error("the rendered sidecar does not show the token")
+			}
+		}
+	}
+	if !sidecar {
+		t.Errorf("no rendered sidecar was written: %v", before)
+	}
+
+	// The operator recovers the token and pastes it.
+	if w := postSetupToken(t, s, testSetupToken, ""); w.Code != http.StatusOK {
+		t.Fatalf("the recovered token was not accepted: %s", w.Body.String())
+	}
+
+	for _, n := range stagedFiles(t, home) {
+		body, err := os.ReadFile(filepath.Join(agent.ClaudeStagedSetupTokenDir(home), n))
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(body), testSetupToken) {
+			t.Errorf("%s still holds the now-live credential", n)
+		}
+	}
+}

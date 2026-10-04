@@ -182,19 +182,14 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
 		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", err)
 	}
+	// A paste of a token recovered from a failed mint's capture leaves staged
+	// copies -- the record, the raw .pty, its rendered sidecar -- of what is now
+	// live. Drop them: material outside the credential store is only justified
+	// while the token is not the credential.
+	clearStagedCopies(c.home, rec.Token, "pasted")
 	// Logged without the token, obviously — but also without any derived value
 	// an attacker could confirm a guess against. The expiry and its provenance
 	// are what an operator needs in the log.
-	// A paste of a token that was also captured by a failed mint leaves staged
-	// copies of what is now live. Drop them: unverified material outside the
-	// credential store is only justified while the token is not the credential.
-	if n, err := agent.RemoveStagedClaudeSetupTokensFor(c.home, rec.Token); err != nil {
-		slog.Warn("could not remove staged copies of the pasted setup-token", "component", "webui",
-			"subsystem", "claude-auth", "reason", redact(err.Error()))
-	} else if n > 0 {
-		slog.Info("removed staged copies of the pasted setup-token", "component", "webui",
-			"subsystem", "claude-auth", "removed", n)
-	}
 	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
 		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 	return c.statusLocked(), nil

@@ -239,7 +239,7 @@ func WriteStagedClaudeSetupToken(home string, tok ClaudeSetupToken) (string, err
 // token was minted, printed once, and is in these bytes somewhere. Refusing is
 // the right call -- a half-read token would park the fleet -- but it must not
 // also throw the evidence away.
-func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, now time.Time) (string, error) {
+func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, rendered string, now time.Time) (string, error) {
 	if home == "" {
 		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
@@ -247,7 +247,17 @@ func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, now time.Time) 
 	if err != nil {
 		return "", err
 	}
-	return path, writeFileAtomic(path, raw)
+	if err := writeFileAtomic(path, raw); err != nil {
+		return "", err
+	}
+	// A sidecar of the SCREEN, not the stream. Raw pty bytes are unreadable by
+	// anything but the replay that just refused them, which would leave an
+	// operator eyeballing kilobytes of escapes to find the token they just paid
+	// for. Best-effort: the raw bytes above are the thing that must not be lost.
+	if rendered != "" {
+		_ = writeFileAtomic(strings.TrimSuffix(path, ".pty")+".screen.txt", []byte(rendered))
+	}
+	return path, nil
 }
 
 // ReadStagedClaudeSetupToken returns the staged record at path.
@@ -255,17 +265,31 @@ func ReadStagedClaudeSetupToken(path string) (ClaudeSetupToken, bool) {
 	return readSetupTokenFile(func(string) string { return path }, path)
 }
 
-// RemoveStagedClaudeSetupTokensFor drops every staged record holding token, and
+// stagedFileScanLimit caps how much of a staged file is read while looking for a
+// token. Captures are a few kilobytes; a larger file is not one of ours.
+const stagedFileScanLimit = 4 << 20
+
+// RemoveStagedClaudeSetupTokensFor drops every staged FILE containing token, and
 // reports how many it removed. Called once that token has become the real
-// credential, so no copy of a LIVE credential lingers unverified on disk.
+// credential, so no copy of a LIVE credential lingers in cleartext outside the
+// credential store.
 //
-// Matched by value rather than by path because the same token can have been
-// staged more than once (a retried mint, a daemon restart mid-verification).
+// Every form counts, not just the JSON records: a raw .pty capture and its
+// rendered sidecar hold the token too, and an operator who recovers a token from
+// a capture and pastes it would otherwise leave the live credential sitting
+// there for ever. Matched by CONTENT rather than by path, because the same token
+// can have been staged more than once -- a retried mint, a daemon restart
+// mid-verification -- and because a .tmp left by a crash between write and
+// rename holds it just the same.
 func RemoveStagedClaudeSetupTokensFor(home, token string) (int, error) {
 	if home == "" {
 		return 0, errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
-	entries, err := os.ReadDir(ClaudeStagedSetupTokenDir(home))
+	if strings.TrimSpace(token) == "" {
+		return 0, errors.New("setup-token is empty")
+	}
+	dir := ClaudeStagedSetupTokenDir(home)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
@@ -274,12 +298,18 @@ func RemoveStagedClaudeSetupTokensFor(home, token string) (int, error) {
 	}
 	removed := 0
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() {
 			continue
 		}
-		path := filepath.Join(ClaudeStagedSetupTokenDir(home), e.Name())
-		rec, ok := ReadStagedClaudeSetupToken(path)
-		if !ok || rec.Token != token {
+		path := filepath.Join(dir, e.Name())
+		if info, err := e.Info(); err == nil && info.Size() > stagedFileScanLimit {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if !strings.Contains(string(data), token) {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

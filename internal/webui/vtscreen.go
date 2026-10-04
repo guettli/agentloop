@@ -181,11 +181,26 @@ func (s *vtScreen) csi(p string) int {
 	// of them (?1049, the alternate screen) changes what every row means, so
 	// mode sequences are recorded rather than assumed cosmetic.
 	if strings.HasPrefix(params, ">") || strings.HasPrefix(params, "<") {
+		// The keyboard and version protocols. Only their query and attribute
+		// finals are harmless; an erase hiding behind a private prefix is not.
+		if !vtCosmeticFinals[final] && final != 'u' && final != 'm' {
+			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c", params, final))
+		}
 		return i
 	}
 	if strings.HasPrefix(params, "?") {
-		if !vtHarmlessModes[params] {
+		// Keyed on the mode AND the final: "?25" is harmless as a mode set
+		// (CSI ?25 h/l), but "CSI ?25 J" is a selective erase, and keying on the
+		// parameter alone would launder it. Each mode in a combined list is
+		// checked, since the renderer may set several at once.
+		if final != 'h' && final != 'l' {
 			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c", params, final))
+			return i
+		}
+		for _, mode := range strings.Split(params, ";") {
+			if !vtHarmlessModes[strings.TrimPrefix(mode, "?")] {
+				s.unapplied = append(s.unapplied, fmt.Sprintf("CSI ?%s%c", strings.TrimPrefix(mode, "?"), final))
+			}
 		}
 		return i
 	}
@@ -193,7 +208,7 @@ func (s *vtScreen) csi(p string) int {
 	// DECSTBM with no parameters resets the scroll region to the whole screen,
 	// which is the only region this replay models: a no-op. WITH parameters it
 	// changes what a row means, so it is recorded (above, as the default case).
-	if final == 'r' && params == "" {
+	if final == 'r' && (params == "" || params == fmt.Sprintf("1;%d", s.rows)) {
 		return i
 	}
 
@@ -202,11 +217,18 @@ func (s *vtScreen) csi(p string) int {
 		s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c (unreadable parameter)", params, final))
 		return i
 	}
-	switch final {
-	case 's': // DECSC
-		s.savedRow, s.savedCol = s.row, s.col
-		return i
-	case 'u': // DECRC
+	// DECSC/DECRC take no parameters. With them, "s" is DECSLRM (margins), which
+	// this replay does not model, so it must be recorded rather than mistaken
+	// for a cursor save.
+	if final == 's' || final == 'u' {
+		if params != "" {
+			s.unapplied = append(s.unapplied, fmt.Sprintf("CSI %s%c", params, final))
+			return i
+		}
+		if final == 's' {
+			s.savedRow, s.savedCol = s.row, s.col
+			return i
+		}
 		s.row, s.col, s.pendingWrap = s.savedRow, s.savedCol, false
 		return i
 	}
@@ -318,12 +340,18 @@ func (s *vtScreen) lines() []string {
 	return out
 }
 
-// vtHarmlessModes are the private modes observed in real output that change no
-// cell: cursor visibility, bracketed paste, focus and in-band resize reporting.
-// Any other mode is recorded — ?1049 (alternate screen) would change what every
-// row means.
+// vtHarmlessModes are the private modes that change no cell, keyed WITHOUT the
+// "?": cursor visibility, bracketed paste, focus reporting and in-band resize
+// notification. These four are exactly what an enumeration of the real captures
+// contains -- nothing is listed here on the strength of being "probably fine",
+// which is how ?7 (DECAWM) nearly got in: autowrap off changes where every
+// character after an overflow lands, and tmux honours it.
+//
+// Any other mode is recorded, so the caller refuses: ?1049 (alternate screen)
+// would change what every row means, and ?7 the wrap model the token guard
+// depends on.
 var vtHarmlessModes = map[string]bool{
-	"?25": true, "?2004": true, "?1004": true, "?2031": true, "?1": true, "?7": true, "?12": true,
+	"25": true, "2004": true, "1004": true, "2031": true,
 }
 
 // vtParam1 reads the idx-th parameter of a cursor-motion sequence: absent, empty

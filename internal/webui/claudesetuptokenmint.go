@@ -180,7 +180,7 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			// right -- a half-read token parks the fleet -- but the operator has
 			// just spent a one-time credential, and these bytes are the only copy
 			// of it. Keep them, and say where.
-			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out), c.now())
+			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out), renderedScreen(out), c.now())
 			slog.Error("the mint flow printed a token the scrape would not accept", append(diag,
 				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
 				"capture", capture, "capture_error", errText(captureErr),
@@ -246,14 +246,9 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken, stagedP
 	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
 		return fmt.Errorf("store the verified setup-token: %w", err)
 	}
-	// Only now: no copy of a live credential may linger unverified on disk.
-	if n, err := agent.RemoveStagedClaudeSetupTokensFor(c.home, rec.Token); err != nil {
-		slog.Warn("could not remove the staged copies of a promoted setup-token", "component", "webui",
-			"subsystem", "claude-auth", "reason", redact(err.Error()))
-	} else if n > 0 {
-		slog.Info("removed staged copies of the promoted setup-token", "component", "webui",
-			"subsystem", "claude-auth", "removed", n)
-	}
+	// Only now: no copy of a live credential may linger in cleartext outside the
+	// credential store.
+	clearStagedCopies(c.home, rec.Token, "promoted")
 	// No token, and no digest of one, in the log — only what an operator needs
 	// to know about the credential the fleet just switched to.
 	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
@@ -308,10 +303,13 @@ func scrapeMintedSetupToken(raw string) string {
 	//
 	// normalizePtyText is a regexp rewrite plus a rune-by-rune rebuild: measured
 	// 0.9ms on 5KB and 44ms on 200KB, which is not a gate, it is the cost. So a
-	// plain substring scan comes first, over fragments of the prefix rather than
-	// the prefix itself -- the renderer can split it with a colour change, but an
-	// escape would have to land between every pair of characters to break all
-	// four, which no observed output does.
+	// plain substring scan comes first, over overlapping fragments of the prefix
+	// rather than the prefix itself, since the renderer can split the prefix with
+	// a colour change. Two escapes placed just so would still defeat all five
+	// fragments; what makes that unreachable is that the buffer is cumulative and
+	// the FIRST paint of the token row elides nothing. If the session buffer is
+	// ever capped or rotated, this gate -- and the diagnosis -- start missing
+	// tokens, so cap it with care.
 	if !containsAnyFragment(raw, setupTokenPrefixFragments) {
 		return ""
 	}

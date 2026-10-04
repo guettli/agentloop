@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 // Proving a captured token actually works, before the fleet depends on it.
@@ -110,7 +112,7 @@ func runVerify(ctx context.Context, bin, token, home, nonce string) (string, err
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "-p",
-		promptMarker+": reply with exactly this text and nothing else: "+nonce)
+		"Reply with exactly this text and nothing else: "+nonce)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
@@ -120,20 +122,28 @@ func runVerify(ctx context.Context, bin, token, home, nonce string) (string, err
 	return string(out), err
 }
 
-// promptMarker is sent with the nonce and must NOT come back with it.
+// promptPhrase is the instruction the nonce is wrapped in. A line carrying both
+// it and the nonce is an echo of the request, not an answer to it.
 //
-// The nonce travels in the prompt, so anything that quotes the arguments -- a
-// usage error, a debug transcript -- contains it, and a plain substring match
-// would verify a token that does not work. An echo necessarily carries the
-// marker too; the model's answer, asked for the nonce alone, does not. So the
-// proof is a line with the nonce and without the marker.
-const promptMarker = "AGENTLOOP-VERIFY"
+// The nonce travels in argv, so anything that quotes the arguments -- a usage
+// error, a debug transcript -- contains it, and a plain substring match would
+// verify a token that does not work. Nothing is added to the PROMPT to make the
+// distinction: an extra marker in front of "this text" made the instruction
+// ambiguous, and a model that answered with the marker attached would then read
+// as an echo -- a false negative on the one flow whose failure costs a
+// credential.
+const promptPhrase = "reply with exactly this text"
 
 // answered reports whether some line is the model's answer rather than an echo
-// of what it was asked.
+// of what it was asked. A line that IS the nonce is the answer; a line that
+// merely contains it qualifies only if it is not quoting the instruction.
 func answered(out, nonce string) bool {
 	for _, line := range strings.Split(stripANSI(out), "\n") {
-		if strings.Contains(line, nonce) && !strings.Contains(line, promptMarker) {
+		t := strings.TrimSpace(line)
+		if t == nonce {
+			return true
+		}
+		if strings.Contains(t, nonce) && !strings.Contains(strings.ToLower(t), promptPhrase) {
 			return true
 		}
 	}
@@ -167,4 +177,35 @@ func verifyNonce() (string, error) {
 		return "", err
 	}
 	return "agentloop-ok-" + hex.EncodeToString(b), nil
+}
+
+// clearStagedCopies removes every staged file holding a token that has just
+// become the fleet's credential — the JSON record, a raw .pty capture, its
+// rendered sidecar, a .tmp left by a crash. Advisory: the token is already
+// stored, so a failure here is logged, not returned.
+func clearStagedCopies(home, token, how string) {
+	n, err := agent.RemoveStagedClaudeSetupTokensFor(home, token)
+	if err != nil {
+		slog.Warn("could not remove staged copies of a setup-token that is now live",
+			"component", "webui", "subsystem", "claude-auth", "how", how, "reason", redact(err.Error()))
+		return
+	}
+	if n == 0 {
+		return
+	}
+	slog.Info("removed staged copies of a setup-token that is now live",
+		"component", "webui", "subsystem", "claude-auth", "how", how, "removed", n)
+}
+
+// renderedScreen is the replay's view of a capture, for the human-readable
+// sidecar written next to a refused one. Empty when the stream renders to
+// nothing, which keeps a useless file off disk.
+func renderedScreen(raw string) string {
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(raw)
+	lines := screen.lines()
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
 }

@@ -319,6 +319,12 @@ func TestVTScreenRecordsWhatItCannotModel(t *testing.T) {
 		"insert line (IL)":        "\x1b[2L",
 		"delete character (DCH)":  "\x1b[2P",
 		"unreadable parameter":    "\x1b[99999999999999999999G",
+		// Review found each of these passing through unrecorded.
+		"autowrap off (DECAWM)": "\x1b[?7l",
+		"selective erase":       "\x1b[?25J",
+		"erase behind a mode":   "\x1b[?1K",
+		"margins (DECSLRM)":     "\x1b[1;5s",
+		"erase behind > prefix": "\x1b[>2J",
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newVTScreen(20, 4)
@@ -331,7 +337,11 @@ func TestVTScreenRecordsWhatItCannotModel(t *testing.T) {
 	// And the modes that really are harmless stay quiet, or every screen would
 	// be refused: these appear in every real capture.
 	quiet := newVTScreen(20, 4)
-	quiet.write("\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?25h\x1b[38;5;246mx\x1b[39m\x1b[0q\x1b[c")
+	quiet.write("\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?25h\x1b[38;5;246mx\x1b[39m\x1b[0q\x1b[c" +
+		// Several modes in one sequence, and a scroll region that is explicitly
+		// the whole screen: both are what the renderer really emits, and both
+		// used to be refused for nothing.
+		"\x1b[?25;2004h\x1b[1;4r\x1b[r\x1b[s\x1b[u")
 	if len(quiet.unapplied) != 0 {
 		t.Errorf("harmless sequences from real output were recorded: %v", quiet.unapplied)
 	}
