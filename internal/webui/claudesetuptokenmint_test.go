@@ -405,8 +405,10 @@ func TestMintedTokenScrapeNeedsATerminator(t *testing.T) {
 	if got := scrapeMintedSetupToken(partial); got != "" {
 		t.Errorf("scraped %q from a buffer that may still be mid-token", got)
 	}
-	// One more byte — the colour reset the real binary emits — and it is done.
-	if got := scrapeMintedSetupToken(partial + "\x1b"); got != testSetupToken {
+	// The colour reset and newline the real binary emits after it, and it is
+	// done. (A lone ESC byte would not do: stripANSI removes it, leaving the
+	// token at the end of the text again — still unproven.)
+	if got := scrapeMintedSetupToken(partial + "\x1b[39m\r\n"); got != testSetupToken {
 		t.Errorf("scrape = %q, want the whole token", got)
 	}
 	if got := scrapeMintedSetupToken("no token here\r\n"); got != "" {
@@ -638,5 +640,82 @@ func TestOneCodePerSession(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "already being verified") {
 		t.Errorf("the error does not name the reason: %v", err)
+	}
+}
+
+// mintSuccessScreenChunked is the layout that cost a real credential in prod
+// (#1456): the renderer splits a long string into separately-coloured pieces,
+// exactly as it emits the authorize URL as five segments, so the token's own
+// bytes are interrupted mid-string.
+func mintSuccessScreenChunked(token string) string {
+	cut := len(token) - 29
+	return "\x1b[2GYour\x1b[7GOAuth\x1b[13Gtoken\x1b[19G(valid\x1b[26Gfor\x1b[30G1\x1b[32Gyear):\r\r\n" +
+		"\x1b[2G\x1b[38;5;246m" + token[:cut] + "\x1b[39m\x1b[38;5;246m" + token[cut:] + "\x1b[39m\r\r\n" +
+		"\x1b[2GStore\x1b[8Gthis\x1b[13Gtoken\x1b[19Gsecurely.\r\r\n"
+}
+
+// TestScrapeFindsAChunkedToken: the prod failure. The CLI minted the token and
+// printed it; the raw-bytes pattern saw a chunk boundary inside it and the
+// daemon reported "the flow exited without completing", losing a credential the
+// CLI shows once.
+func TestScrapeFindsAChunkedToken(t *testing.T) {
+	raw := mintSuccessScreenChunked(testSetupToken)
+
+	got := scrapeMintedSetupToken(raw)
+
+	if got != testSetupToken {
+		t.Fatalf("scrape = %q, want the whole token", got)
+	}
+	// The near-miss is the dangerous one: a truncated chunk of 20+ characters
+	// still satisfies the shape check, so it would be STORED as the fleet's
+	// credential rather than reported.
+	if err := validateSetupTokenShape(got); err != nil {
+		t.Fatalf("the scraped token does not validate: %v", err)
+	}
+}
+
+// TestScrapeStopsAtTheNewline: the token ends its line and the next line begins
+// "Store this token securely", so joining across the newline would scrape prose
+// into the credential. normalizePtyText (which the expiry prose needs) strips
+// every newline and must not be used here.
+func TestScrapeStopsAtTheNewline(t *testing.T) {
+	// No space after the token, and the next line starts with token-alphabet
+	// characters: the only thing separating them is the newline.
+	raw := "\x1b[2G\x1b[33m" + testSetupToken + "\x1b[39m\r\n" + "Storethistokensecurely\r\n"
+
+	if got := scrapeMintedSetupToken(raw); got != testSetupToken {
+		t.Errorf("scrape = %q, want the token alone", got)
+	}
+	// And the same text with the newlines gone is what must NOT be scraped.
+	if got := scrapeMintedSetupToken(normalizePtyText(raw)); got == testSetupToken {
+		t.Error("the whitespace-stripped form scraped cleanly; this test's premise is gone")
+	}
+}
+
+// TestMintScrapeDiagnosisNamesTheLayoutWithoutTheToken: a failed capture costs
+// the operator a real year-long credential, so the one record it leaves has to
+// be enough to fix the layout — and must not carry the token it is about.
+func TestMintScrapeDiagnosisNamesTheLayoutWithoutTheToken(t *testing.T) {
+	// A prefix broken by a chunk boundary: the case that produces no match at
+	// all, so nothing but this record exists.
+	raw := "\x1b[2G\x1b[33msk-ant-\x1b[39m\x1b[33moat01AAAABBBBCCCCDDDDEEEE\x1b[39m\r\n"
+
+	diag := mintScrapeDiagnosis(raw)
+
+	if diag == nil {
+		t.Fatal("no diagnosis for output that printed a token")
+	}
+	rec := fmt.Sprint(diag...)
+	for _, want := range []string{"prefix_in_raw", "prefix_in_stripped", "prefix_in_normalized", "stripped_run_len"} {
+		if !strings.Contains(rec, want) {
+			t.Errorf("the diagnosis is missing %s: %s", want, rec)
+		}
+	}
+	if strings.Contains(rec, "AAAABBBB") {
+		t.Errorf("the diagnosis carries token bytes: %s", rec)
+	}
+	// Ordinary failures need no extra record.
+	if diag := mintScrapeDiagnosis("OAuth error: Invalid code\r\nPress Enter to retry.\r\n"); diag != nil {
+		t.Errorf("diagnosed output that printed no token: %v", diag)
 	}
 }

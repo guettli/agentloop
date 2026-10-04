@@ -173,25 +173,121 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
 		return true, nil
 	}); err != nil {
+		// A token was printed but not captured: the operator has just spent a
+		// one-time credential, so say what the layout looked like rather than
+		// making them mint another one to find out.
+		if diag := mintScrapeDiagnosis(sess.snapshot()); diag != nil {
+			slog.Error("the mint flow printed a token the scrape could not use", append(diag,
+				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
+				"reason", redact(err.Error()))...)
+		}
 		return claudeAuthStatus{}, err
 	}
 	return c.Status(), nil
 }
 
-// scrapeMintedSetupToken returns the token in raw pty output, or "" when no
-// complete one has been printed yet.
+// scrapeMintedSetupToken returns the token in pty output, or "" when no complete
+// one has been printed yet.
 //
-// It reads the RAW buffer deliberately. redact() turns exactly this string into
-// "[redacted]", so scraping a redacted buffer would never succeed and the flow
-// would hang until its deadline with the credential sitting right there.
-// redact() belongs on the error paths — lastLine, detectAuthError — and the
-// buffer has to stay raw for the success path to work at all.
+// It must never be given redacted text: redact() turns exactly this string into
+// "[redacted]", so scraping a redacted buffer could not succeed and the flow
+// would fail with the credential sitting right there. redact() belongs on the
+// error paths — lastLine, detectAuthError, ptyTail.
+//
+// ANSI sequences are stripped first, and that is the whole fix of #1456. The
+// renderer chunks a long string into coloured pieces -- the same way it emits
+// the 346-character authorize URL as five segments -- so the raw buffer can hold
+//
+//	sk-ant-oat01AAAA…[39m[38;5;246m…BBBB
+//
+// and a pattern over raw bytes then matches a truncated token, or none at all
+// when a piece boundary lands inside the prefix. That is what happened in prod:
+// the CLI minted the token, printed it, and the daemon reported "the flow exited
+// without completing" -- and the token is printed once, so it was lost.
+//
+// NEWLINES ARE KEPT (unlike normalizePtyText, which the expiry prose needs): the
+// token ends its line, and the next line begins "Store this token securely", so
+// text joined across the newline would be scraped as part of the token and
+// stored as the fleet's credential. Whitespace inside the line is kept for the
+// same reason -- the renderer positions words with cursor moves rather than
+// spaces, so a space here is a real boundary.
+//
+// The longest match wins. There is only ever one token on the screen; preferring
+// the longest means a stray short run cannot shadow it.
 func scrapeMintedSetupToken(raw string) string {
-	m := mintedSetupTokenRE.FindStringSubmatch(raw)
-	if m == nil {
+	best := ""
+	for _, m := range mintedSetupTokenRE.FindAllStringSubmatch(stripANSI(raw), -1) {
+		if len(m[1]) > len(best) {
+			best = m[1]
+		}
+	}
+	return best
+}
+
+// mintScrapeDiagnosis describes a token the scrape could not use, carrying no
+// part of it: booleans for where the prefix is visible, the length of the run
+// after it, and how many escape sequences sit in that run in the raw buffer.
+//
+// It exists because the alternative is another attempt: the CLI shows a minted
+// token once, so every diagnostic retry costs the operator a real year-long
+// credential. Returns nil when no token was printed at all, which is the
+// ordinary failure and needs no extra record.
+func mintScrapeDiagnosis(raw string) []any {
+	clean := stripANSI(raw)
+	normalized := normalizePtyText(raw)
+	if !strings.Contains(raw, setupTokenPrefix) &&
+		!strings.Contains(clean, setupTokenPrefix) &&
+		!strings.Contains(normalized, setupTokenPrefix) {
+		return nil
+	}
+	diag := []any{
+		"prefix_in_raw", strings.Contains(raw, setupTokenPrefix),
+		"prefix_in_stripped", strings.Contains(clean, setupTokenPrefix),
+		"prefix_in_normalized", strings.Contains(normalized, setupTokenPrefix),
+		"stripped_run_len", tokenRunLen(clean),
+		"raw_run_len", tokenRunLen(raw),
+		"escapes_in_raw_run", strings.Count(rawTokenWindow(raw), "\x1b"),
+	}
+	return diag
+}
+
+// tokenRunLen is the length of the token-alphabet run starting at the prefix, or
+// 0 when the prefix is not there. A short run is a chunked token; a run longer
+// than a token is one joined to its neighbours.
+func tokenRunLen(s string) int {
+	i := strings.Index(s, setupTokenPrefix)
+	if i < 0 {
+		return 0
+	}
+	n := 0
+	for _, r := range s[i:] {
+		if !isTokenRune(r) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// rawTokenWindow is the raw bytes from the prefix to the end of its line, capped,
+// so the escapes inside a chunked token can be counted without logging any of it.
+func rawTokenWindow(raw string) string {
+	i := strings.Index(raw, setupTokenPrefix)
+	if i < 0 {
 		return ""
 	}
-	return m[1]
+	w := raw[i:]
+	if nl := strings.IndexByte(w, '\n'); nl >= 0 {
+		w = w[:nl]
+	}
+	if len(w) > 600 {
+		w = w[:600]
+	}
+	return w
+}
+
+func isTokenRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
 }
 
 // mintedSetupTokenExpiry reads the validity the CLI printed above the token and
