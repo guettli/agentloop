@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -843,5 +844,36 @@ func TestStripANSIRemovesTheTerminalRestoreBurst(t *testing.T) {
 	// shown must be the CLI's words.
 	if got := lastLine("OAuth error: Invalid code\r\n" + burst); got != "OAuth error: Invalid code" {
 		t.Errorf("lastLine = %q", got)
+	}
+}
+
+// TestAnsiSeqPatternRejectsIncompleteSequences is the guard on the grammar that
+// mintedSetupTokenRE borrows for its terminator.
+//
+// A token is accepted as complete when a whole escape sequence follows it, so an
+// alternative satisfiable by an INCOMPLETE sequence hands a split pty read a
+// fabricated terminator — and a 20+ character truncation passes
+// validateSetupTokenShape, so it would be stored as the fleet's credential. Any
+// new alternative must keep this true (#1456).
+func TestAnsiSeqPatternRejectsIncompleteSequences(t *testing.T) {
+	whole := regexp.MustCompile(`^(?:` + ansiSeqPattern + `)$`)
+
+	for _, partial := range []string{
+		"\x1b", "\x1b[", "\x1b[3", "\x1b[39", "\x1b[>", "\x1b[>4",
+		"\x1b]", "\x1b]8", "\x1b]8;;", "\x1b(", "\x1b#", "\x1bP", "\x1b_",
+	} {
+		if whole.MatchString(partial) {
+			t.Errorf("%q matches as a complete sequence; a split read would fabricate a terminator", partial)
+		}
+	}
+	// And the complete forms the real binary emits must still match, or a
+	// genuine capture is lost.
+	for _, complete := range []string{
+		"\x1b[39m", "\x1b[38;5;246m", "\x1b[2G", "\x1b[1B", "\x1b[>4;2m", "\x1b[<u",
+		"\x1b[?2004h", "\x1b(B", "\x1b7", "\x1b8", "\x1b#8", "\x1b]8;;\x07",
+	} {
+		if !whole.MatchString(complete) {
+			t.Errorf("%q does not match; the renderer emits it", complete)
+		}
 	}
 }

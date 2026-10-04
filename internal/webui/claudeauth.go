@@ -960,6 +960,14 @@ func ptyTail(out, submittedCode string) string {
 //
 // ESC # takes a digit (ESC # 8 is DECALN), so it is matched as two bytes: eating
 // the "#" alone would leave a digit behind, and a digit is token alphabet.
+//
+// WIDENING THIS WEAKENS THE CREDENTIAL CHECK. The two consumers pull in opposite
+// directions: another alternative removes more garbage for stripANSI, and adds
+// another way for a token to look finished. A family added with a lenient tail
+// (DCS, APC, PM, SOS are not here yet) would reintroduce the hole #1456 closed.
+// The invariant is that no INCOMPLETE sequence may match — asserted by
+// TestAnsiSeqPatternRejectsIncompleteSequences — and every new alternative needs
+// a case in TestMintedTokenScrapeNeedsATerminator.
 const ansiSeqPattern = `\x1b\[[0-9;:<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+][ -~]|\x1b#[0-9]|\x1b[78=><]`
 
 // ansiRE is the grammar above plus the stray control bytes a pty leaves behind.
