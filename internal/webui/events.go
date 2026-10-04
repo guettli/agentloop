@@ -27,6 +27,13 @@ import (
 // from #138) while keeping the per-tick stat-read budget modest.
 const DefaultEventPollInterval = 5 * time.Second
 
+// idleDashboardInterval is how often the dashboard snapshot is refreshed while
+// no subscriber is connected. Expressed as a duration rather than a tick count
+// so it states its own guarantee and survives anyone setting Poller.Interval:
+// GetDashboard's cached answer is at most this stale while idle, against one
+// Interval while someone is watching, and never nil (issue #1017).
+const idleDashboardInterval = time.Minute
+
 // SSEKeepAliveInterval is the time between empty `:keepalive` comments
 // written to an idle SSE stream. Picked under the default reverse-proxy idle
 // timeout (~60s) so the connection survives long quiet stretches.
@@ -77,9 +84,13 @@ type Event struct {
 //
 // Publishes are non-blocking: a subscriber whose buffer is full silently
 // drops the event so a slow client cannot stall publishers or starve other
-// subscribers. The contract is "best effort" — a missed event is recovered by
-// the next full snapshot the Poller emits, so the SPA's view converges within
-// one poll interval even after a drop.
+// subscribers. The contract is "best effort", but note what actually recovers
+// a drop: the Poller emits DELTAS, not full snapshots, so a dropped event is
+// not re-sent by the next sweep -- that sweep sees an unchanged fingerprint
+// and stays quiet. Convergence relies on the client refetching over REST (both
+// page handlers are `() => refetch()`), on the next genuine change to the same
+// view, or on the SPA's non-live fallback poll. Do not lean on this sentence
+// to argue that suppressing a publish is safe; it is not (issue #1452).
 type Broker struct {
 	mu     sync.Mutex
 	subs   map[*Subscriber]struct{}
@@ -98,8 +109,10 @@ func NewBroker() *Broker {
 	return &Broker{subs: make(map[*Subscriber]struct{})}
 }
 
-// Subscribers returns the count of currently connected subscribers. Used by
-// tests and (potentially) operator-facing metrics.
+// Subscribers returns the count of currently connected subscribers. This is
+// the Poller's gate: pollOnce skips the whole sweep when it reports zero
+// (issue #1452). It was previously described as being for "tests and
+// (potentially) operator-facing metrics".
 func (b *Broker) Subscribers() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -180,14 +193,67 @@ type Poller struct {
 	lastRuns       map[string][]byte
 	lastRateLimits []byte
 	lastChats      map[string][]byte
+
+	// coalescing, when non-nil, holds back the per-issue event names listed in
+	// coalescedWhileCatchingUp and keeps only the last payload of each, which
+	// pollOnce then emits once at the end of the sweep.
+	//
+	// It exists for the catch-up sweep that runs when a subscriber arrives
+	// after an idle stretch. The snapshot maps are stale by then, so a normal
+	// sweep would publish one event per issue that changed while nobody was
+	// listening. An earlier version of this simply DROPPED those publishes,
+	// which lost data: the window between a client's REST fetch and the
+	// catch-up sweep is a permanent loss window, because the sweep folds the
+	// change into the snapshot and no later sweep can report it (the snapshot
+	// already matches disk). Coalescing keeps the burst at one event while
+	// making "something changed" undroppable -- both page handlers ignore the
+	// payload and just refetch, so one event is as good as four hundred.
+	coalescing map[EventName][]byte
+
+	// snapshotsStale is true when the snapshot maps may have drifted from disk
+	// because sweeps were skipped, so the next sweep must coalesce rather than
+	// emit per-issue events. A field rather than a Run local so the whole
+	// state machine is drivable from a test.
+	snapshotsStale bool
+
+	// idleDashboardAt is when the dashboard snapshot was last refreshed during
+	// an idle stretch, so it can be kept warm on a duration rather than a tick
+	// count (see pollOnce).
+	idleDashboardAt time.Time
+}
+
+// coalescedWhileCatchingUp lists the events whose payload the SPA ignores --
+// both handlers are `() => refetch()` -- so collapsing a sweep's worth of them
+// into one costs nothing. Everything else (dashboard, lock, rate-limits, chat)
+// carries a single self-contained payload per sweep, so there is no burst to
+// avoid and suppressing them would only lose information: a stale dashboard
+// first paint is corrected by republishing the current snapshot, and chat
+// events are keyed per conversation.
+var coalescedWhileCatchingUp = map[EventName]bool{
+	EventIssue: true,
+	EventRun:   true,
+}
+
+// publish routes a tick's event through the broker, or into the coalescing map
+// when this sweep is catching up after an idle stretch.
+func (p *Poller) publish(name EventName, data []byte) {
+	if p.coalescing != nil && coalescedWhileCatchingUp[name] {
+		p.coalescing[name] = data
+		return
+	}
+	p.Broker.publishRaw(name, data)
 }
 
 // LatestDashboard returns the JSON bytes of the most recent DashboardView the
 // Poller published, or nil if no tick has run yet. The returned slice is a
 // copy so the caller may hold it while the next tick swaps in a new snapshot.
 // Used by GetDashboard to short-circuit the initial page load into a byte
-// copy — up to one poll interval stale, which is the same freshness clients
-// on the SSE stream already accept (issue #908).
+// copy. Freshness is one poll interval while a subscriber is connected, which
+// is what clients on the SSE stream already accept (issue #908) -- but up to
+// idleDashboardInterval while nobody is, because the sweep is gated on having
+// a subscriber (issue #1452). GetDashboard serves this without an age check,
+// so the catch-up sweep in pollOnce republishes the dashboard rather than
+// coalescing it; that is what corrects a stale first paint.
 func (p *Poller) LatestDashboard() []byte {
 	p.dashboardMu.Lock()
 	defer p.dashboardMu.Unlock()
@@ -207,8 +273,12 @@ type RateLimitsSnapshotter interface {
 
 // Run blocks until ctx is cancelled, polling the data layer every Interval
 // (defaulting to DefaultEventPollInterval) and publishing any detected
-// changes. The first tick fires immediately so a freshly-connected subscriber
-// gets one full snapshot of dashboard + lock without waiting an interval.
+// changes. The first tick fires immediately, which warms the snapshots (and so
+// the REST dashboard cache) before the listener takes traffic; it is not a
+// snapshot for a subscriber, since it runs at daemon startup long before one
+// connects. A freshly-connected subscriber instead gets the catch-up sweep in
+// pollOnce, which publishes the dashboard and one coalesced event per changed
+// view.
 func (p *Poller) Run(ctx context.Context) {
 	interval := p.Interval
 	if interval <= 0 {
@@ -220,6 +290,12 @@ func (p *Poller) Run(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	p.tick()
+	// NOT seeded from Subscribers(): the sweep above just ran unconditionally,
+	// so the snapshots are fresh and there is nothing for the next sweep to
+	// catch up on. Seeding it true (as an earlier version did) made a
+	// subscriber connecting in the daemon's first interval pay a catch-up
+	// sweep for no reason.
+	p.snapshotsStale = false
 	for {
 		select {
 		case <-ctx.Done():
@@ -237,9 +313,70 @@ func (p *Poller) Run(ctx context.Context) {
 				return
 			default:
 			}
-			p.tick()
+
+			p.pollOnce()
 		}
 	}
+}
+
+// pollOnce performs one gated sweep and reports whether it found nobody
+// listening, which the next call needs in order to prime.
+//
+// Split out of Run's loop so the gate can be driven directly: exercising it
+// through Run means racing the goroutine's unconditional first sweep against
+// the test's own setup, which is both flaky and a cross-goroutine read of the
+// snapshot maps.
+func (p *Poller) pollOnce() {
+	// Nothing is listening: skip the sweep. This is where almost all of the
+	// daemon's allocation went. A sweep walks every issue of every loop twice
+	// (tickDashboard and tickIssuesAndRuns) and ran unconditionally every
+	// interval whether or not a browser was connected -- 85% of total
+	// allocation, measured on v0.0.591 at 2.38 GiB/min with the goroutine
+	// count showing no subscribers (issue #1452). Safe to skip because the
+	// tick functions have no effect beyond publishing and maintaining these
+	// snapshots: verified that none of them writes, deletes or mutates state
+	// anywhere else, and that LatestDashboard is the only Poller snapshot
+	// served over REST.
+	if p.Broker.Subscribers() == 0 {
+		// That one exception: tickDashboard's snapshot backs the REST
+		// GetDashboard short-circuit (issue #908), and WarmDashboard exists so
+		// the first request after startup does not pay a live directory scan
+		// (issue #1017). Dropping it entirely would undo that, so keep it warm
+		// on idleDashboardInterval instead of never.
+		now := p.Now()
+		if p.idleDashboardAt.IsZero() || now.Sub(p.idleDashboardAt) >= idleDashboardInterval {
+			p.tickDashboard(now)
+			p.idleDashboardAt = now
+		}
+		p.snapshotsStale = true
+		return
+	}
+	p.idleDashboardAt = time.Time{}
+	if p.snapshotsStale {
+		// Catching up after an idle stretch. Per-issue events are coalesced to
+		// one apiece rather than dropped -- dropping them lost data, because a
+		// change landing between a client's REST fetch and this sweep would be
+		// folded into the snapshot with nothing emitted, and no later sweep
+		// could report it. Everything else publishes normally: those payloads
+		// are single and self-contained, and the dashboard in particular MUST
+		// be republished here, since its cached copy may be up to
+		// idleDashboardInterval stale and GetDashboard serves it without an
+		// age check.
+		p.coalescing = make(map[EventName][]byte, len(coalescedWhileCatchingUp))
+		p.tick()
+		pending := p.coalescing
+		p.coalescing = nil
+		// Emit in a fixed order rather than map order so the sequence a client
+		// sees is deterministic.
+		for _, name := range []EventName{EventIssue, EventRun} {
+			if b, ok := pending[name]; ok {
+				p.Broker.publishRaw(name, b)
+			}
+		}
+		p.snapshotsStale = false
+		return
+	}
+	p.tick()
 }
 
 // tick walks every loop and emits events for whichever views changed since
@@ -295,7 +432,7 @@ func (p *Poller) tickChats() {
 			if err != nil {
 				continue
 			}
-			p.Broker.publishRaw(EventChat, payload)
+			p.publish(EventChat, payload)
 		}
 	}
 }
@@ -321,7 +458,7 @@ func (p *Poller) tickRateLimits(now time.Time) {
 		return
 	}
 	p.lastRateLimits = b
-	p.Broker.publishRaw(EventRateLimits, b)
+	p.publish(EventRateLimits, b)
 }
 
 // tickDashboard rebuilds the DashboardView, emits a "dashboard" event when
@@ -376,7 +513,7 @@ func (p *Poller) tickDashboard(now time.Time) {
 	if same {
 		return
 	}
-	p.Broker.publishRaw(EventDashboard, b)
+	p.publish(EventDashboard, b)
 }
 
 // tickLock reads the global lock and emits a "lock" event when its rendered
@@ -400,7 +537,7 @@ func (p *Poller) tickLock() {
 		return
 	}
 	p.lastLock = b
-	p.Broker.publishRaw(EventLock, b)
+	p.publish(EventLock, b)
 }
 
 // issueFingerprint returns a stable digest that flips whenever any input
@@ -505,7 +642,7 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 					continue
 				}
 				p.lastIssues[key] = fp
-				p.Broker.publishRaw(EventIssue, b)
+				p.publish(EventIssue, b)
 			}
 			if !iv.HasLatestRun || iv.LatestRun == "" {
 				continue
@@ -528,7 +665,7 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 			rkey := key + "/" + iv.LatestRun
 			if !bytes.Equal(rb, p.lastRuns[rkey]) {
 				p.lastRuns[rkey] = rb
-				p.Broker.publishRaw(EventRun, rb)
+				p.publish(EventRun, rb)
 			}
 		}
 	}
