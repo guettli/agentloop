@@ -141,8 +141,9 @@ type claudeAuth struct {
 
 	// verifyToken proves a captured or pasted token actually works before it
 	// becomes the fleet's credential. A func field, like the injectable hooks on
-	// loop.Runner: it makes one real API request, which tests must not.
-	verifyToken func(ctx context.Context, bin, token string) error
+	// loop.Runner: it resolves the CLI and makes one real API request, neither of
+	// which a test may do.
+	verifyToken func(ctx context.Context, token string) error
 
 	// codeTimeout bounds awaitCode's wait for the flow to accept the pasted
 	// code. A field rather than the constant so tests can exercise the deadline
@@ -155,13 +156,25 @@ type claudeAuth struct {
 }
 
 func newClaudeAuth() *claudeAuth {
-	return &claudeAuth{
+	c := &claudeAuth{
 		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
 		home:        os.Getenv("HOME"),
 		codeTimeout: claudeAuthCodeTimeout,
-		verifyToken: verifySetupToken,
 		now:         time.Now,
 	}
+	// The seam is "verify this token", not "verify it with this binary":
+	// resolving the CLI is part of verifying, so a stub replaces that too. With
+	// resolution outside the hook, every test that stubs verification still
+	// needed a `claude` on PATH — which CI does not have, and which is how four
+	// paste tests passed locally and failed there.
+	c.verifyToken = func(ctx context.Context, token string) error {
+		bin, err := c.resolveBin()
+		if err != nil {
+			return fmt.Errorf("verify the setup-token: %w", err)
+		}
+		return verifySetupToken(ctx, bin, token)
+	}
+	return c
 }
 
 // claudeAuthSession is one live `claude` flow invocation.

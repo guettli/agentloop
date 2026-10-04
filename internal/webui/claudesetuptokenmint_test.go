@@ -712,7 +712,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 func TestMintStagesTheTokenBeforeVerifying(t *testing.T) {
 	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
-	s.claudeAuth.verifyToken = func(context.Context, string, string) error {
+	s.claudeAuth.verifyToken = func(context.Context, string) error {
 		return fmt.Errorf("%w: 401 OAuth access token is invalid", errTokenRejected)
 	}
 
@@ -752,7 +752,7 @@ func TestMintPromotesAVerifiedToken(t *testing.T) {
 	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
 
 	var verified string
-	s.claudeAuth.verifyToken = func(_ context.Context, _, token string) error {
+	s.claudeAuth.verifyToken = func(_ context.Context, token string) error {
 		verified = token
 		return nil
 	}

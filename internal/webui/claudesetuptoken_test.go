@@ -33,7 +33,7 @@ func newSetupTokenServer(t *testing.T, now time.Time) (*Server, string) {
 	s.claudeAuth.home = home
 	// Verification makes a real API request; the tests that care about it stub
 	// it themselves (TestSetupTokenIsVerifiedBeforeItIsStored).
-	s.claudeAuth.verifyToken = func(context.Context, string, string) error { return nil }
+	s.claudeAuth.verifyToken = func(context.Context, string) error { return nil }
 	t.Setenv(claudeSetupTokenGateEnvVar, claudeSetupTokenGateValue)
 	return s, home
 }
@@ -524,7 +524,7 @@ func TestSetupTokenGateRejectionsAreLogged(t *testing.T) {
 func TestSetupTokenIsVerifiedBeforeItIsStored(t *testing.T) {
 	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	s, home := newSetupTokenServer(t, now)
-	s.claudeAuth.verifyToken = func(context.Context, string, string) error {
+	s.claudeAuth.verifyToken = func(context.Context, string) error {
 		return fmt.Errorf("%w: 401 OAuth access token is invalid", errTokenRejected)
 	}
 	logs := captureLogs(t)

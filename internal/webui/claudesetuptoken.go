@@ -199,11 +199,7 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 // error names what the API said, so an operator who pasted the wrong thing is
 // told that rather than discovering it when the fleet stops.
 func (c *claudeAuth) verifyPastedSetupToken(token string) error {
-	bin, err := c.resolveBin()
-	if err != nil {
-		return fmt.Errorf("verify the pasted setup-token: %w", err)
-	}
-	if err := c.verifyToken(context.Background(), bin, token); err != nil {
+	if err := c.verifyToken(context.Background(), token); err != nil {
 		slog.Error("a pasted setup-token did not verify; it was not stored", "component", "webui",
 			"subsystem", "claude-auth", "reason", redact(err.Error()))
 		return fmt.Errorf("that token did not verify, so it was NOT stored: %w", err)

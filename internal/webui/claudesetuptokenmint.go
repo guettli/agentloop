@@ -231,11 +231,7 @@ func containsAnyFragment(raw string, fragments []string) bool {
 // -- it is the only copy of something the operator consented to once -- and the
 // active credential is not touched.
 func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken, stagedPath string) error {
-	bin, err := c.resolveBin()
-	if err != nil {
-		return fmt.Errorf("verify the minted setup-token: %w", err)
-	}
-	if err := c.verifyToken(context.Background(), bin, rec.Token); err != nil {
+	if err := c.verifyToken(context.Background(), rec.Token); err != nil {
 		slog.Error("a minted setup-token did not verify; it is staged, not active",
 			"component", "webui", "subsystem", "claude-auth",
 			"staged_at", stagedPath, "reason", redact(err.Error()))
