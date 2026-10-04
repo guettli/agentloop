@@ -70,6 +70,25 @@ const claudeSetupTokenEnvVar = "CLAUDE_CODE_OAUTH_TOKEN"
 // out of the way of files Claude Code itself owns.
 const claudeSetupTokenFile = ".agentloop-setup-token.json"
 
+// claudeStagedSetupTokenDir holds material captured from a mint but not yet
+// proven to work: token records, and the raw terminal output of a capture the
+// daemon could not parse.
+//
+// `claude setup-token` prints a minted token ONCE. Anything that goes wrong
+// between printing it and storing it destroys a year-long credential -- which is
+// exactly what happened on 2026-10-03, twice. So a capture is written here
+// first, before it is verified and before it becomes the credential the fleet
+// authenticates with.
+//
+// DELIBERATELY OUTSIDE $HOME/.claude. runstore's agentCredentials packs that
+// whole directory into the credential blob served to every PV-free worker, so a
+// staged file there would ship an UNVERIFIED (possibly API-rejected) token to
+// every worker Pod in the fleet. Nothing packs $HOME/.agentloop.
+//
+// Files are named per capture and never overwritten: a second mint must not
+// silently replace the token a previous failure promised was not lost.
+const claudeStagedSetupTokenDir = ".agentloop/staged-setup-tokens"
+
 // claudeSetupTokenLifetime is how long a setup-token lasts when nothing better
 // is known: `claude setup-token` announces "long-lived (1-year) auth token" and
 // the published docs say "generate a one-year OAuth token". It is the LAST
@@ -144,6 +163,13 @@ func claudeSetupTokenPath(home string) string {
 	return filepath.Join(home, ".claude", claudeSetupTokenFile)
 }
 
+// ClaudeStagedSetupTokenDir is $HOME/.agentloop/staged-setup-tokens. Exported
+// because an operator told "your token is staged" needs to be told where, and
+// the message is built in internal/webui.
+func ClaudeStagedSetupTokenDir(home string) string {
+	return filepath.Join(home, claudeStagedSetupTokenDir)
+}
+
 // NewClaudeSetupToken builds a record for a token accepted at now. A zero
 // expiresAt falls through to the estimated MintedAt+claudeSetupTokenLifetime
 // and is labelled as such; a non-zero one is recorded with the given source.
@@ -181,6 +207,156 @@ func NewClaudeSetupToken(token string, now, expiresAt time.Time, source string) 
 // at 0600, via a temp file and a rename so a concurrent reader (or a credential
 // archive being packed) never observes a half-written token.
 func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
+	return writeSetupTokenFile(claudeSetupTokenPath, home, tok)
+}
+
+// WriteStagedClaudeSetupToken persists a captured-but-unproven token and returns
+// the path it was written to, 0600, atomically. Written BEFORE verification, so
+// a token the API rejects is preserved rather than lost -- see
+// claudeStagedSetupTokenDir. Never overwrites: each capture gets its own file.
+func WriteStagedClaudeSetupToken(home string, tok ClaudeSetupToken) (string, error) {
+	if home == "" {
+		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	if strings.TrimSpace(tok.Token) == "" {
+		return "", errors.New("setup-token is empty")
+	}
+	out, err := json.MarshalIndent(tok, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	path, err := stagedPath(home, "token", "json", tok.MintedAt)
+	if err != nil {
+		return "", err
+	}
+	return path, writeFileAtomic(path, append(out, '\n'))
+}
+
+// WriteStagedClaudeSetupTokenCapture persists the RAW terminal output of a mint
+// the daemon could not parse, and returns the path.
+//
+// Without this, a capture the parser refuses is a destroyed credential: the
+// token was minted, printed once, and is in these bytes somewhere. Refusing is
+// the right call -- a half-read token would park the fleet -- but it must not
+// also throw the evidence away.
+func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, rendered string, now time.Time) (string, error) {
+	if home == "" {
+		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	path, err := stagedPath(home, "capture", "pty", now)
+	if err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(path, raw); err != nil {
+		return "", err
+	}
+	// A sidecar of the SCREEN, not the stream. Raw pty bytes are unreadable by
+	// anything but the replay that just refused them, which would leave an
+	// operator eyeballing kilobytes of escapes to find the token they just paid
+	// for. Best-effort: the raw bytes above are the thing that must not be lost.
+	if rendered == "" {
+		return path, nil
+	}
+	sidecar := strings.TrimSuffix(path, ".pty") + ".screen.txt"
+	if err := writeFileAtomic(sidecar, []byte(rendered)); err != nil {
+		return path, fmt.Errorf("wrote the raw capture to %s but could not write the readable copy: %w", path, err)
+	}
+	return path, nil
+}
+
+// ReadStagedClaudeSetupToken returns the staged record at path.
+func ReadStagedClaudeSetupToken(path string) (ClaudeSetupToken, bool) {
+	return readSetupTokenFile(func(string) string { return path }, path)
+}
+
+// stagedFileScanLimit caps how much of a staged file is read while looking for a
+// token. Captures are a few kilobytes; a larger file is not one of ours.
+const stagedFileScanLimit = 4 << 20
+
+// RemoveStagedSetupTokenFiles drops every staged FILE for which holds reports
+// that it carries the credential, and returns how many it removed. Called once a
+// token has become the real credential, so no copy of a LIVE one lingers in
+// cleartext outside the credential store.
+//
+// Every form counts, not just the JSON records: a raw .pty capture, its rendered
+// sidecar and a .tmp left by a crash between write and rename all hold the token
+// too, and an operator who recovers one from a capture and pastes it would
+// otherwise leave the live credential sitting there for ever.
+//
+// The predicate comes from the CALLER because recognising a token in terminal
+// output needs the escape grammar, which lives in internal/webui. Three rounds
+// of this leak were fixed with a plain substring match before it was noticed
+// that a raw capture never spells the token out: the CLI splits it with its own
+// colour change, and the digits inside those escapes land between the halves.
+func RemoveStagedSetupTokenFiles(home string, holds func(data []byte) bool) (int, error) {
+	if home == "" {
+		return 0, errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	if holds == nil {
+		return 0, errors.New("no predicate: refusing to guess which staged files hold the credential")
+	}
+	dir := ClaudeStagedSetupTokenDir(home)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if info, err := e.Info(); err != nil || info.Size() > stagedFileScanLimit {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if !holds(data) {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// stagedPath names a capture file after the moment it was taken, with a counter
+// so two captures in the same second cannot collide.
+func stagedPath(home, kind, ext string, now time.Time) (string, error) {
+	dir := ClaudeStagedSetupTokenDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	stamp := now.UTC().Format("20060102T150405Z")
+	for n := range 100 {
+		name := fmt.Sprintf("%s-%s.%s", kind, stamp, ext)
+		if n > 0 {
+			name = fmt.Sprintf("%s-%s-%d.%s", kind, stamp, n, ext)
+		}
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("could not find an unused name for a staged %s in %s", kind, dir)
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func writeSetupTokenFile(pathFor func(string) string, home string, tok ClaudeSetupToken) error {
 	if home == "" {
 		return errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
@@ -191,7 +367,7 @@ func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
 	if err != nil {
 		return err
 	}
-	path := claudeSetupTokenPath(home)
+	path := pathFor(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -214,10 +390,14 @@ func WriteClaudeSetupToken(home string, tok ClaudeSetupToken) error {
 // trustworthiness of the DATE that degrades, and "estimated" is the honest
 // label for a date of unknown provenance.
 func ReadClaudeSetupToken(home string) (ClaudeSetupToken, bool) {
+	return readSetupTokenFile(claudeSetupTokenPath, home)
+}
+
+func readSetupTokenFile(pathFor func(string) string, home string) (ClaudeSetupToken, bool) {
 	if home == "" {
 		return ClaudeSetupToken{}, false
 	}
-	data, err := os.ReadFile(claudeSetupTokenPath(home))
+	data, err := os.ReadFile(pathFor(home))
 	if err != nil {
 		return ClaudeSetupToken{}, false
 	}
