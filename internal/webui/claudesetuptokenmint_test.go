@@ -1100,33 +1100,6 @@ func TestMintKeepsTheCaptureWhenTheTokenFormatIsUnknown(t *testing.T) {
 	}
 }
 
-// TestPrefixFragmentsCoverEverySplit holds setupTokenPrefixFragments to
-// setupTokenPrefix, which nothing else does: the fragments are hand-derived
-// literals, so changing the prefix leaves them stale with no compile error and
-// no other failing test. A stale gate means the expensive path never runs and
-// the token is never found — the shape of the bug this file keeps hitting.
-func TestPrefixFragmentsCoverEverySplit(t *testing.T) {
-	for i := range len(setupTokenPrefix) + 1 {
-		// A colour change at every possible position inside the prefix, which is
-		// what the renderer can really do to it.
-		split := setupTokenPrefix[:i] + "\x1b[39m\x1b[38;5;246m" + setupTokenPrefix[i:]
-		if !containsAnyFragment(split, setupTokenPrefixFragments) {
-			t.Errorf("a prefix split after %d characters passes no fragment: %q", i, split)
-		}
-	}
-	// And the gate must not fire on ordinary prose, or every poll pays for the
-	// expensive normalisation.
-	for _, prose := range []string{
-		"Browser didn't open? Use the url below to sign in",
-		"a float and a boat and an oatmeal",
-		"Store this token securely. You won't be able to see it again.",
-	} {
-		if containsAnyFragment(prose, setupTokenPrefixFragments) {
-			t.Errorf("the gate fires on prose: %q", prose)
-		}
-	}
-}
-
 // TestMintErrorNamesOnlyFilesThatExist: a failure message pointing at a file
 // that is not there turns a safety net into false hope, and the sidecar is
 // best-effort — so it must be named only when it was actually written.
@@ -1204,5 +1177,61 @@ func TestMintSaysSoWhenNothingCouldBeKept(t *testing.T) {
 	}
 	if strings.Contains(out, "the terminal output was kept") {
 		t.Errorf("the log claims the output was kept when it was not: %s", out)
+	}
+}
+
+// mintSuccessScreenOutOfOrder writes the token the way the renderer really does
+// on the screen that cost a credential: the cells are placed with cursor motion,
+// so the bytes never spell the token out in order.
+//
+// This is a fixture no flat search can satisfy and the replay handles without
+// noticing. It is NOT a transcript of the real failure: driving the real CLI
+// (2.1.268) at 4000x200 shows only FORWARD cursor jumps, so the backwards jump
+// here is a model, and the likelier real mechanism is repaint elision across
+// frames. What it pins is the property that matters -- that a flat search over
+// the stream cannot stand in for the render -- which is what the 2026-10-05
+// capture proved when its sidecar rendered "sk-ant-oat01-G…" from a buffer the
+// gate had just declared tokenless. A capture of a real success screen would be
+// the better fixture; getting one costs a consent and a credential. If a future
+// rotation ever produces one, keep it: internal/webui/testdata/ is where it
+// belongs, with a .screen.txt oracle beside it like startup.bin and error.bin.
+func mintSuccessScreenOutOfOrder(token string) string {
+	// The split falls INSIDE the prefix: "sk-ant" is written last, and
+	// everything from "-oat01…" onwards first. Flattened in stream order the
+	// bytes read "-oat01…sk-ant", so the prefix appears nowhere — which is the
+	// property the old pre-render gate could not survive.
+	head := token[:6]
+	tail := token[6:]
+	return "\x1b[2GYour\x1b[7GOAuth\x1b[13Gtoken:\r\r\n" +
+		// The tail is written FIRST, at the column it belongs in, then the
+		// cursor jumps back to column 2 and the head is written.
+		"\x1b[2G\x1b[" + strconv.Itoa(2+len(head)) + "G" + tail +
+		"\x1b[2G" + head + "\r\r\n" +
+		"\x1b[2GStore\x1b[8Gthis\x1b[13Gtoken\x1b[19Gsecurely.\r\r\n"
+}
+
+// TestMintReadsATokenWrittenOutOfOrder: the renderer positions cells with cursor
+// motion, so the token can be complete on screen while appearing nowhere in the
+// stream — in any flattening. The scrape used to pre-filter the stream for the
+// prefix and refuse before rendering, which is exactly how a minted credential
+// was discarded on 2026-10-05 while the capture's own sidecar showed it.
+func TestMintReadsATokenWrittenOutOfOrder(t *testing.T) {
+	raw := mintSuccessScreenOutOfOrder(testSetupToken)
+
+	// The premise: no flat search over these bytes can find the token.
+	if strings.Contains(raw, setupTokenPrefix) {
+		t.Fatal("the fixture spells the prefix out in the stream; it no longer models the failure")
+	}
+	if strings.Contains(normalizePtyText(raw), setupTokenPrefix) {
+		t.Fatal("the flattened stream contains the prefix; it no longer models the failure")
+	}
+
+	if got := scrapeMintedSetupToken(raw); got != testSetupToken {
+		t.Errorf("scrape = %q, want the token the screen shows", got)
+	}
+	// And the cleanup must see it too, or a capture holding a live credential
+	// survives removal — which is what happened to the 11:36 capture.
+	if !holdsTokenInTerminalOutput(raw, testSetupToken) {
+		t.Error("the cleanup predicate cannot see a token written out of order")
 	}
 }

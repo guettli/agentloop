@@ -121,19 +121,31 @@ func tmuxRender(t *testing.T, path string) []string {
 	// reads a half-drawn screen, which made this test flaky — and requiring it to
 	// be non-empty never settles for a stream that legitimately clears the
 	// screen, which is a case worth testing.
+	// An empty pane needs MORE patience than a drawn one: "nothing yet" and
+	// "nothing ever" look identical, and accepting the first stable pair made
+	// this test flake by reading a pane before cat had drawn into it.
+	const stableForDrawn, stableForEmpty = 2, 8
 	var prev []string
-	seen := false
-	for range 40 {
+	stable := 0
+	for range 60 {
 		time.Sleep(50 * time.Millisecond)
 		out, err := exec.Command("tmux", "capture-pane", "-p", "-t", session).Output()
 		if err != nil {
 			t.Fatalf("tmux capture-pane: %v", err)
 		}
 		lines := trimPane(string(out))
-		if seen && slices.Equal(lines, prev) {
+		if !slices.Equal(lines, prev) {
+			prev, stable = lines, 0
+			continue
+		}
+		stable++
+		want := stableForDrawn
+		if len(lines) == 0 {
+			want = stableForEmpty
+		}
+		if stable >= want {
 			return lines
 		}
-		prev, seen = lines, true
 	}
 	t.Fatal("the tmux pane never settled")
 	return nil
