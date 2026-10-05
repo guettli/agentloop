@@ -581,6 +581,39 @@ func joinResourceKeys(keys []forgemirror.ResourceKey) string {
 	return strings.Join(parts, ",")
 }
 
+// issueMirrorRows returns every mirrored issue of a loop in ONE query, keyed by
+// number, for webui.Data.IssueMirrorAll. The read path prefetches with this
+// rather than calling issueMirrorRow once per issue (issue #1452): a sweep of
+// 1,671 issues was 1,671 point queries, twice per five-second tick.
+//
+// Never carries bodies -- same reasoning as the body-free point read.
+func (r *mirrorRegistry) issueMirrorRows(loop string) map[int]webui.IssueMirrorRow {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return nil
+	}
+	sums, err := m.ListIssueSummaries()
+	if err != nil {
+		// Returning nil makes the caller fall back to per-issue lookups, which
+		// is the pre-batch behaviour: slower, but not wrong.
+		slog.WarnContext(r.ctx, "batch mirror read failed; falling back to per-issue lookups",
+			"component", "forgemirror", "loop", loop, "err", err)
+		return nil
+	}
+	out := make(map[int]webui.IssueMirrorRow, len(sums))
+	for n, s := range sums {
+		out[n] = webui.IssueMirrorRow{
+			Labels:      s.Labels,
+			Title:       s.Title,
+			State:       s.State,
+			BodyPreview: s.BodyPreview,
+			FetchedAt:   s.FetchedAt,
+			OK:          true,
+		}
+	}
+	return out
+}
+
 // issueMirrorRow returns the mirrored label set, title, state
 // ("open"/"closed") and one-line body preview for an issue, for the Web UI's
 // read path (webui.Data.IssueMirror). OK is false when the loop has no open

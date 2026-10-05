@@ -228,3 +228,41 @@ func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
 	out.Labels = unmarshalLabels(labels)
 	return out, nil
 }
+
+// ListIssueSummaries returns the body-free projection of EVERY issue in the
+// loop, in one query.
+//
+// This exists to kill an N+1. The web UI's read path walked each issue
+// directory and asked for one summary apiece, so a sweep of production's 1,671
+// issues was 1,671 point queries -- twice per five-second tick, since the
+// dashboard and the issues/runs ticks each do their own sweep. One query per
+// loop makes it 11.
+//
+// Returned keyed by issue number so the caller can look up the issues it finds
+// on disk without caring that the mirror may know about more (or fewer) than
+// the filesystem does.
+func (m *Mirror) ListIssueSummaries() (map[int]IssueSummary, error) {
+	rows, err := m.db.Query(`
+		SELECT number, title, state, labels_json, body_preview, fetched_at
+		FROM issues WHERE loop=?`, m.loop)
+	if err != nil {
+		return nil, fmt.Errorf("forgemirror: list issue summaries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[int]IssueSummary{}
+	for rows.Next() {
+		var (
+			s      IssueSummary
+			labels string
+		)
+		if err := rows.Scan(&s.Number, &s.Title, &s.State, &labels, &s.BodyPreview, &s.FetchedAt); err != nil {
+			return nil, fmt.Errorf("forgemirror: scan issue summary: %w", err)
+		}
+		s.Labels = unmarshalLabels(labels)
+		out[s.Number] = s
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("forgemirror: iterate issue summaries: %w", err)
+	}
+	return out, nil
+}

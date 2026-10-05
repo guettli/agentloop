@@ -487,3 +487,33 @@ func TestLoopIsolationDirtyQueueWritePath(t *testing.T) {
 		t.Errorf("failDirty(%q) pushed its backoff onto %q: %+v", loopA, loopB, bDue)
 	}
 }
+
+// TestLoopIsolationListIssueSummaries: the batch read must be scoped like the
+// point read. It is the query the whole web UI sweep now depends on, so an
+// unscoped version would serve every repo's issues to every loop view.
+func TestLoopIsolationListIssueSummaries(t *testing.T) {
+	_, a, b := twoLoops(t)
+	for _, m := range []*Mirror{a, b} {
+		for _, n := range []int{7, 8} {
+			if _, err := m.UpsertIssue(IssueRow{
+				Number: n, Title: m.loop, State: "open", UpdatedAt: ts(0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, m := range []*Mirror{a, b} {
+		got, err := m.ListIssueSummaries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 {
+			t.Errorf("ListIssueSummaries(%s) returned %d rows, want 2 -- it is seeing another loop", m.loop, len(got))
+		}
+		for n, s := range got {
+			if s.Title != m.loop {
+				t.Errorf("ListIssueSummaries(%s)[%d] crossed loops: title=%q", m.loop, n, s.Title)
+			}
+		}
+	}
+}

@@ -1,8 +1,11 @@
 package forgemirror
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenMigratesToCurrent(t *testing.T) {
@@ -123,5 +126,79 @@ func TestResourceKeyConstructors(t *testing.T) {
 		if c.got.String() != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)
 		}
+	}
+}
+
+// TestSchemaV7IndexesAndStats pins the index work from schema v7 and the
+// statistics that make the planner able to use it. Both were found by reading
+// EXPLAIN QUERY PLAN against the live production mirror, and both are the kind
+// of thing that silently regresses: an index nobody queries and a plan nobody
+// checks look identical to a working one.
+func TestSchemaV7IndexesAndStats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forge.db")
+	m, err := openTestLoop(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+
+	// Enough rows that the planner has something to reason about, with
+	// DISTINCT head_shas: the point of the index is selectivity, and sixty PRs
+	// sharing one SHA would correctly look non-selective and be ignored.
+	for n := range 60 {
+		if _, err := m.UpsertPR(PRRow{
+			Number: n + 1, State: "open", Mergeability: "unknown",
+			HeadBranch: fmt.Sprintf("branch-%d", n), HeadSHA: fmt.Sprintf("sha-%d", n),
+			UpdatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.db.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := func(q string) string {
+		t.Helper()
+		rows, err := m.db.Query("EXPLAIN QUERY PLAN " + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out string
+		for rows.Next() {
+			var a, b, c int
+			var detail string
+			if err := rows.Scan(&a, &b, &c, &detail); err != nil {
+				t.Fatal(err)
+			}
+			out += detail + "\n"
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// The head_sha lookup must use its own index, not fall back to seeking on
+	// the loop prefix of the primary key and scanning the loop's PRs.
+	if got := plan(`SELECT number FROM prs WHERE loop='test' AND head_sha='sha-7' AND state='open' ORDER BY number LIMIT 1`); !strings.Contains(got, "prs_head_sha") {
+		t.Errorf("head_sha lookup is not using prs_head_sha:\n%s", got)
+	}
+
+	// listComments orders by (created_at, id); the index must cover both so
+	// there is no sort.
+	if got := plan(`SELECT id FROM comments WHERE loop='test' AND parent_kind='issue' AND parent_num=1 ORDER BY created_at, id`); strings.Contains(got, "TEMP B-TREE") {
+		t.Errorf("comments list still sorts; comments_parent should cover the id tiebreak:\n%s", got)
+	}
+
+	// PRAGMA optimize on open must leave statistics behind, or the planner is
+	// guessing. Production ran with no sqlite_stat1 at all.
+	var n int
+	if err := m.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Error("no sqlite_stat1: the planner has no statistics and will guess index choices")
 	}
 }
