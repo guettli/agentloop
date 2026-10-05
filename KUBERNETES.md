@@ -1136,12 +1136,27 @@ Two mechanisms make that safe, and a third makes a failure recoverable.
   generation, so the failing case is free. Nothing becomes the fleet credential
   without that answer — which is also what catches a token the capture read
   short, since no amount of rendering can detect a stream that stopped mid-token.
+- **The token's prefix is `sk-ant-oat`, matched the way the CLI matches it.**
+  `sk-ant-oat01` was assumed when the feature shipped and never checked against
+  a real token; on 2026-10-05 the CLI printed one that matched nothing, so the
+  mint path could not read it and the paste path would have refused it too. Two
+  artifacts in the binary settle it: its own predicate is digit-agnostic
+  (`(e)=>e.startsWith("sk-ant-oat")`), while its own secret-detector rule shows
+  the structure, `sk-ant-(?:oat|ort)\d{2}-[\w-]{20,}` — so two digits really are
+  part of a token's prefix, and what the CLI declines to pin is their value.
+  Matching it digit-agnostically accepts `oat01`, `oat02` and whatever comes
+  next; `ort` is a sibling family the CLI refuses locally, and the shape check
+  still rejects it.
 - **Nothing is thrown away.** Before verification, the capture is written to
   `$HOME/.agentloop/staged-setup-tokens/token-<stamp>.json` (0600). If the
   daemon cannot read the screen at all, the raw terminal output goes to
   `capture-<stamp>.pty` with a rendered `capture-<stamp>.screen.txt` beside it —
   so the token is recoverable by eye and can be pasted into the same card. Both
-  failure messages name the file. Once a token becomes the live credential,
+  failure messages name the file. This happens on **every** failed submit, with
+  no test of whether anything in the bytes looks like a token: gating it on
+  recognising the token is what destroyed a credential on 2026-10-05, because
+  the recogniser was the thing that was wrong. A safety net may not share a
+  premise with the failure it catches. Once a token becomes the live credential,
   every staged copy of it is deleted.
 
 That directory is deliberately **outside** `$HOME/.claude`: `runstore`'s
@@ -1161,7 +1176,7 @@ PV-free worker pulls, and an unverified token must not be shipped fleet-wide.
     the CLI prints its validity line — if it does not, you get the same
     labelled estimate a blank paste would give you, and nothing breaks.
   - **Paste one you minted elsewhere.** Run the command wherever you have a
-    browser and paste the `sk-ant-oat01…` token it prints. Slightly worse on
+    browser and paste the `sk-ant-oat…` token it prints. Slightly worse on
     both counts above, but it cannot fail for environmental reasons, so it is
     the path that always works.
 - **Storage and delivery reuse the existing credential path.** The token is

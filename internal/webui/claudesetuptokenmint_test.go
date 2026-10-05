@@ -1041,3 +1041,168 @@ func holdsTokenInAnyLayout(content, token string) bool {
 	}, flat)
 	return strings.Contains(content, token) || strings.Contains(flat, token)
 }
+
+// TestMintKeepsTheCaptureWhenTheTokenFormatIsUnknown is the regression test for
+// the credential lost on 2026-10-05.
+//
+// The CLI printed a token whose prefix the daemon did not recognise. The scrape
+// found nothing — correct, it could not know what it was looking at — but the
+// capture that exists to preserve exactly that situation was gated on the same
+// prefix check and never fired, so the bytes were discarded and a year-long
+// credential went with them. The capture must not share a premise with the thing
+// it catches.
+func TestMintKeepsTheCaptureWhenTheTokenFormatIsUnknown(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	// A shape nothing in the daemon knows: not sk-ant-oat anything.
+	const futureToken = "sk-ant-zzz42-AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH_iiii"
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", futureToken))
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("a token of unknown shape was accepted: %s", w.Body.String())
+	}
+	if _, ok := agent.ReadClaudeSetupToken(home); ok {
+		t.Error("a token of unknown shape became the credential")
+	}
+
+	// The bytes survive, with the unrecognised token in them, and the operator
+	// is told where — the whole point.
+	var capture string
+	for _, n := range stagedFiles(t, home) {
+		if strings.HasSuffix(n, ".pty") {
+			capture = filepath.Join(agent.ClaudeStagedSetupTokenDir(home), n)
+		}
+	}
+	if capture == "" {
+		t.Fatalf("nothing was kept; the credential was destroyed. staged: %v", stagedFiles(t, home))
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), futureToken) {
+		t.Error("the kept capture does not contain what the CLI printed")
+	}
+	if !strings.Contains(w.Body.String(), capture) {
+		t.Errorf("the error does not say where the bytes are: %s", w.Body.String())
+	}
+	// And the readable copy shows it too, since that is what a human reads.
+	sidecar, err := os.ReadFile(strings.TrimSuffix(capture, ".pty") + ".screen.txt")
+	if err != nil {
+		t.Fatalf("no readable copy: %v", err)
+	}
+	if !strings.Contains(string(sidecar), futureToken) {
+		t.Error("the readable copy does not show the token")
+	}
+}
+
+// TestPrefixFragmentsCoverEverySplit holds setupTokenPrefixFragments to
+// setupTokenPrefix, which nothing else does: the fragments are hand-derived
+// literals, so changing the prefix leaves them stale with no compile error and
+// no other failing test. A stale gate means the expensive path never runs and
+// the token is never found — the shape of the bug this file keeps hitting.
+func TestPrefixFragmentsCoverEverySplit(t *testing.T) {
+	for i := range len(setupTokenPrefix) + 1 {
+		// A colour change at every possible position inside the prefix, which is
+		// what the renderer can really do to it.
+		split := setupTokenPrefix[:i] + "\x1b[39m\x1b[38;5;246m" + setupTokenPrefix[i:]
+		if !containsAnyFragment(split, setupTokenPrefixFragments) {
+			t.Errorf("a prefix split after %d characters passes no fragment: %q", i, split)
+		}
+	}
+	// And the gate must not fire on ordinary prose, or every poll pays for the
+	// expensive normalisation.
+	for _, prose := range []string{
+		"Browser didn't open? Use the url below to sign in",
+		"a float and a boat and an oatmeal",
+		"Store this token securely. You won't be able to see it again.",
+	} {
+		if containsAnyFragment(prose, setupTokenPrefixFragments) {
+			t.Errorf("the gate fires on prose: %q", prose)
+		}
+	}
+}
+
+// TestMintErrorNamesOnlyFilesThatExist: a failure message pointing at a file
+// that is not there turns a safety net into false hope, and the sidecar is
+// best-effort — so it must be named only when it was actually written.
+//
+// The sidecar's name is derived from the pinned clock, so a directory planted at
+// that path makes its write fail deterministically. A screen that renders to
+// nothing would be the other way in, but a real flow has always drawn the prompt
+// by the time a code can be submitted, so this is the reachable case.
+func TestMintErrorNamesOnlyFilesThatExist(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", "sk-ant-zzz42-AAAABBBBCCCCDDDDEEEEFFFF"))
+
+	blocked := filepath.Join(agent.ClaudeStagedSetupTokenDir(home), "capture-20261002T120000Z.screen.txt")
+	if err := os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+	body := w.Body.String()
+
+	// The raw capture still happened, and is named.
+	capture := filepath.Join(agent.ClaudeStagedSetupTokenDir(home), "capture-20261002T120000Z.pty")
+	if _, err := os.Stat(capture); err != nil {
+		t.Fatalf("the raw capture was not kept: %v", err)
+	}
+	if !strings.Contains(body, capture) {
+		t.Errorf("the error does not name the capture: %s", body)
+	}
+	// The sidecar could not be written, so it must not be offered.
+	if strings.Contains(body, ".screen.txt") {
+		t.Errorf("the error names a readable copy that was never written: %s", body)
+	}
+}
+
+// TestMintSaysSoWhenNothingCouldBeKept: when even the raw capture fails, the
+// log must not say "the terminal output was kept" and the error must not offer
+// a file. A record asserting the safety net caught something it did not is the
+// exact failure shape that cost a credential on 2026-10-05.
+func TestMintSaysSoWhenNothingCouldBeKept(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a read-only directory would not deny the write")
+	}
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+
+	// A staging directory that exists but cannot be written to: the capture
+	// fails outright, which is the only way into that branch.
+	dir := agent.ClaudeStagedSetupTokenDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	logs := captureLogs(t)
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("the mint reported success with no credential stored: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "was saved at") {
+		t.Errorf("the error offers a capture that was never written: %s", w.Body.String())
+	}
+	out := logs.String()
+	if !strings.Contains(out, "could not be kept") {
+		t.Errorf("the log does not say the output was lost: %s", out)
+	}
+	if strings.Contains(out, "the terminal output was kept") {
+		t.Errorf("the log claims the output was kept when it was not: %s", out)
+	}
+}

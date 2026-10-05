@@ -19,7 +19,7 @@ import (
 // the fleet, alongside the subscription OAuth session the reconnect flow in
 // claudeauth.go manages (issue #1352).
 //
-// `claude setup-token` mints an `sk-ant-oat01…` token that is valid for a year
+// `claude setup-token` mints an `sk-ant-oat…` token that is valid for a year
 // and that Claude Code reads from CLAUDE_CODE_OAUTH_TOKEN. Minting it needs a
 // browser and a one-time consent, so it cannot be automated — but it turns
 // "reconnect whenever the ~24d session lapses" into "rotate one credential once
@@ -74,11 +74,35 @@ const claudeSetupTokenGateValue = "experimental"
 // token is stored so an operator who pastes the authorize URL, a shell prompt
 // or a truncated copy is told so immediately, rather than discovering it when
 // the whole fleet starts failing auth.
-var setupTokenRE = regexp.MustCompile(`^sk-ant-oat01[A-Za-z0-9_-]{20,500}$`)
+var setupTokenRE = regexp.MustCompile(`^` + setupTokenPrefix + `[A-Za-z0-9_-]{20,500}$`)
 
-// setupTokenPrefix is what every minted token starts with. Named because both
-// the validator and the rejection log report on it.
-const setupTokenPrefix = "sk-ant-oat01"
+// setupTokenPrefix is what every minted token starts with: "sk-ant-oat", NOT
+// "sk-ant-oat01".
+//
+// The version digits were assumed when #1445 shipped this feature and never
+// checked against a real token, which cost the operator a minted credential on
+// 2026-10-05: the CLI printed a token whose prefix nothing here matched, so the
+// scrape found nothing, the diagnosis declined to describe it, and the capture
+// that exists to preserve exactly this situation was gated on the same
+// assumption and did not fire.
+//
+// Two artifacts in the binary (2.1.268) settle the shape. Its own predicate for
+// deciding Bearer-vs-x-api-key is digit-agnostic:
+//
+//	var VH=(e)=>e.startsWith("sk-ant-oat");HS.isAnthropicOAuthToken=VH;
+//
+// and its own secret-detector rule shows the structure, including a sibling
+// family the CLI refuses locally:
+//
+//	sk-ant-(?:oat|ort)\d{2}-[\w-]{20,}
+//
+// So two digits ARE part of a real token's prefix -- what the CLI declines to
+// pin is their VALUE, and matching it the way the CLI itself does accepts oat01,
+// oat02 and anything later. Nobody here has read a real token; being
+// digit-agnostic is what makes that not matter.
+//
+// Named because both the validator and the rejection log report on it.
+const setupTokenPrefix = "sk-ant-oat"
 
 // claudeSetupTokenEnabled reports whether the experimental entry points are
 // open on this daemon.
@@ -100,8 +124,9 @@ func validateSetupTokenShape(token string) error {
 		return errors.New("token must not contain whitespace — paste only the token itself")
 	}
 	if !strings.HasPrefix(token, setupTokenPrefix) {
-		return errors.New(`token does not look like a setup-token: expected it to start with "sk-ant-oat01". ` +
-			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code")
+		return fmt.Errorf("token does not look like a setup-token: expected it to start with %q. "+
+			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code",
+			setupTokenPrefix)
 	}
 	if !setupTokenRE.MatchString(token) {
 		return errors.New("token does not look like a setup-token: unexpected length or characters after the prefix. " +
