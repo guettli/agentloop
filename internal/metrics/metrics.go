@@ -254,6 +254,33 @@ type Registry struct {
 	// so alert on the specific *_preflight_failed kinds, not on "other".)
 	runFailures metric.Int64Counter
 
+	// Event-sweep instruments. The web UI's SSE poller walks every issue of
+	// every loop and was 85% of the daemon's total allocation; none of that was
+	// visible as a metric, so it had to be found in a pprof alloc profile and
+	// its fix verified the same way (guettli/agentloop#1452).
+	//
+	// sweepDuration / sweepIssues answer "what does a sweep cost and over how
+	// many issues", which is the thing the remaining work on #1452 is trying to
+	// reduce. sweepSkipped and sseSubscribers together make the subscriber gate
+	// auditable: the gate's whole premise is "nobody is watching, so skip", and
+	// the only way to check that premise held in production was to eyeball a
+	// goroutine count. A skip ratio near 1 with zero subscribers is the gate
+	// working; a skip ratio near 0 means something holds a stream open and the
+	// saving is not being realised -- which is exactly the all-or-nothing-on-tab
+	// -presence caveat, now measurable instead of argued.
+	// sweepAlloc is the one that matters most and was missing from the first
+	// cut: every number in #1452 is an ALLOCATION number (85% of total, 2.38
+	// GiB/min -> 0.64), and wall-clock duration cannot answer whether the next
+	// readIssue fix reduced churn. rate(sweepAlloc)/rate(sweepIssues) is bytes
+	// allocated per issue walked, which is precisely the figure the remaining
+	// work turns on -- and the only alternative is another pprof fetch, the
+	// thing these metrics exist to retire.
+	sweepDuration  metric.Float64Histogram
+	sweepIssues    metric.Int64Counter
+	sweepAlloc     metric.Int64Counter
+	sweepSkipped   metric.Int64Counter
+	sseSubscribers metric.Int64Gauge
+
 	// forgemirror + webhook instruments, incremented continuously by the
 	// Reconciler / mirror / webhook receiver rather than folded in per tick.
 	forgeReconcile      metric.Int64Counter
@@ -335,6 +362,7 @@ func NewRegistry() *Registry {
 	mp := sdkmetric.NewMeterProvider(opts...)
 	otel.SetMeterProvider(mp)
 	m := mp.Meter(scopeName)
+	registerGoRuntime(m)
 
 	r := &Registry{
 		promReg:     promReg,
@@ -347,6 +375,17 @@ func NewRegistry() *Registry {
 		tickErrors:   int64Counter(m, "agentloop.tick.errors", "Ticks that returned a non-nil error."),
 		tickDuration: secondsHistogram(m, "agentloop.tick.duration", "Wall-clock duration of a tick.", tickDurationBuckets),
 		tickFinish:   int64Gauge(m, "agentloop.tick.last_finish_timestamp", "Unix time of the most recent tick completion. Alert on time() - this.", "s"),
+
+		sweepDuration: secondsHistogram(m, "agentloop.webui.sweep.duration",
+			"Wall-clock duration of one web-UI event sweep over a loop's issues. Labelled by sweep (dashboard|issues).", tickDurationBuckets),
+		sweepIssues: int64Counter(m, "agentloop.webui.sweep.issues",
+			"Issues walked by web-UI event sweeps. Divide by the sweep.duration count for the SAME sweep label to get issues-per-sweep; against an unfiltered count it reads half, because the dashboard sweep has a duration and no issues."),
+		sweepAlloc: int64Counter(m, "agentloop.webui.sweep.allocated_bytes",
+			"Bytes allocated by the Go heap during web-UI event sweeps. Divide by sweep.issues for bytes-per-issue-walked."),
+		sweepSkipped: int64Counter(m, "agentloop.webui.sweep.skipped",
+			"Event sweeps skipped because no SSE subscriber was connected. Compare with sweep.duration count: a high ratio is the subscriber gate paying off."),
+		sseSubscribers: int64Gauge(m, "agentloop.webui.sse.subscribers",
+			"Currently connected SSE subscribers. The subscriber gate skips the sweep at zero, so this is what says whether the gate can engage at all.", ""),
 
 		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
 		reviewerHold:         int64Gauge(m, "agentloop.reviewer_hold", "1 while the loop's review lane is parked because the reviewing agent cannot start at all. A parked lane escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
@@ -754,4 +793,59 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 	// tick after the last escalation clears rather than sticking at its peak.
 	r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
 	r.reviewerHold.Record(ctx, int64(snap.ReviewerHold), loop)
+}
+
+// RecordSweep records one completed web-UI event sweep: which sweep it was
+// ("dashboard" or "issues"), how long it took, how many issues it walked and
+// how many bytes it allocated.
+//
+// Exists because the sweep was 85% of the daemon's allocation and entirely
+// invisible: it had to be found in a pprof alloc profile and its fix verified
+// the same way. Nil-tolerant so webui can call it unconditionally.
+//
+// issues is 0 for the dashboard sweep, whose issue walk happens inside the
+// Data helpers; a 0 is skipped rather than added, so sweep.issues stays a
+// count of issues actually walked instead of being diluted by the dashboard
+// sweep's zeroes.
+func (r *Registry) RecordSweep(sweep string, d time.Duration, issues int, allocBytes uint64) {
+	if r == nil {
+		return
+	}
+	ctx := context.Background()
+	attrs := metric.WithAttributes(attribute.String("sweep", sweep))
+	r.sweepDuration.Record(ctx, d.Seconds(), attrs)
+	if issues > 0 {
+		r.sweepIssues.Add(ctx, int64(issues), attrs)
+	}
+	// Guard the conversion: the delta is process-wide, so an int64 overflow
+	// would need an absurd value, but a counter must never go backwards.
+	if allocBytes > 0 && allocBytes <= 1<<62 {
+		r.sweepAlloc.Add(ctx, int64(allocBytes), attrs)
+	}
+}
+
+// RecordSweepSkipped records one sweep skipped for want of a subscriber. With
+// RecordSubscribers it makes the gate auditable: the premise is "nobody is
+// watching", and before this the only way to check it in production was to
+// eyeball a goroutine count.
+//
+// Takes no subscriber count on purpose -- it is only ever called inside a
+// "subscribers == 0" branch, so a parameter here would be a compile-time
+// constant 0. The count comes from RecordSubscribers, which the caller invokes
+// on BOTH branches.
+func (r *Registry) RecordSweepSkipped() {
+	if r == nil {
+		return
+	}
+	r.sweepSkipped.Add(context.Background(), 1)
+}
+
+// RecordSubscribers records the live SSE subscriber count. Called on every
+// sweep, skipped or not, so the gauge reflects reality in both branches rather
+// than only ever going to zero.
+func (r *Registry) RecordSubscribers(n int) {
+	if r == nil {
+		return
+	}
+	r.sseSubscribers.Record(context.Background(), int64(n))
 }
