@@ -239,29 +239,33 @@ func WriteStagedClaudeSetupToken(home string, tok ClaudeSetupToken) (string, err
 // token was minted, printed once, and is in these bytes somewhere. Refusing is
 // the right call -- a half-read token would park the fleet -- but it must not
 // also throw the evidence away.
-func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, rendered string, now time.Time) (string, error) {
+// Returns the path of the raw capture and, separately, of the readable copy --
+// empty when that one was not written. The caller must not derive the sidecar's
+// name itself: a message naming a file that is not there turns a safety net into
+// false hope, and only the writer knows what it managed to write.
+func WriteStagedClaudeSetupTokenCapture(home string, raw []byte, rendered string, now time.Time) (capture, sidecar string, err error) {
 	if home == "" {
-		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
+		return "", "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
 	}
 	path, err := stagedPath(home, "capture", "pty", now)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := writeFileAtomic(path, raw); err != nil {
-		return "", err
+		return "", "", err
 	}
 	// A sidecar of the SCREEN, not the stream. Raw pty bytes are unreadable by
 	// anything but the replay that just refused them, which would leave an
 	// operator eyeballing kilobytes of escapes to find the token they just paid
 	// for. Best-effort: the raw bytes above are the thing that must not be lost.
 	if rendered == "" {
-		return path, nil
+		return path, "", nil
 	}
-	sidecar := strings.TrimSuffix(path, ".pty") + ".screen.txt"
-	if err := writeFileAtomic(sidecar, []byte(rendered)); err != nil {
-		return path, fmt.Errorf("wrote the raw capture to %s but could not write the readable copy: %w", path, err)
+	readable := strings.TrimSuffix(path, ".pty") + ".screen.txt"
+	if err := writeFileAtomic(readable, []byte(rendered)); err != nil {
+		return path, "", fmt.Errorf("wrote the raw capture to %s but could not write the readable copy: %w", path, err)
 	}
-	return path, nil
+	return path, readable, nil
 }
 
 // ReadStagedClaudeSetupToken returns the staged record at path.

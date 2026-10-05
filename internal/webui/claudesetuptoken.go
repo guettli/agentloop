@@ -76,22 +76,32 @@ const claudeSetupTokenGateValue = "experimental"
 // the whole fleet starts failing auth.
 var setupTokenRE = regexp.MustCompile(`^` + setupTokenPrefix + `[A-Za-z0-9_-]{20,500}$`)
 
-// setupTokenPrefix is what every minted token starts with.
+// setupTokenPrefix is what every minted token starts with: "sk-ant-oat", NOT
+// "sk-ant-oat01".
 //
-// "sk-ant-oat", NOT "sk-ant-oat01". The version digits were assumed when #1445
-// shipped this feature and never checked against a real token, which cost the
-// operator a minted credential on 2026-10-05: the mint flow printed a token
-// whose prefix nothing here matched, so the scrape found nothing, the diagnosis
-// declined to describe it, and the capture that exists to preserve exactly this
-// situation was gated on the same assumption and did not fire.
+// The version digits were assumed when #1445 shipped this feature and never
+// checked against a real token, which cost the operator a minted credential on
+// 2026-10-05: the CLI printed a token whose prefix nothing here matched, so the
+// scrape found nothing, the diagnosis declined to describe it, and the capture
+// that exists to preserve exactly this situation was gated on the same
+// assumption and did not fire.
 //
-// The CLI's own constant is "sk-ant-oat" -- the only form in the binary's string
-// table (2.1.268), where an admin token by contrast really is "sk-ant-admin01".
-// So the digits belong to the token, not to the prefix, and anything after the
-// prefix is validated as token alphabet rather than guessed at.
+// Two artifacts in the binary (2.1.268) settle the shape. Its own predicate for
+// deciding Bearer-vs-x-api-key is digit-agnostic:
 //
-// Named because both
-// the validator and the rejection log report on it.
+//	var VH=(e)=>e.startsWith("sk-ant-oat");HS.isAnthropicOAuthToken=VH;
+//
+// and its own secret-detector rule shows the structure, including a sibling
+// family the CLI refuses locally:
+//
+//	sk-ant-(?:oat|ort)\d{2}-[\w-]{20,}
+//
+// So two digits ARE part of a real token's prefix -- what the CLI declines to
+// pin is their VALUE, and matching it the way the CLI itself does accepts oat01,
+// oat02 and anything later. Nobody here has read a real token; being
+// digit-agnostic is what makes that not matter.
+//
+// Named because both the validator and the rejection log report on it.
 const setupTokenPrefix = "sk-ant-oat"
 
 // claudeSetupTokenEnabled reports whether the experimental entry points are
@@ -114,8 +124,9 @@ func validateSetupTokenShape(token string) error {
 		return errors.New("token must not contain whitespace — paste only the token itself")
 	}
 	if !strings.HasPrefix(token, setupTokenPrefix) {
-		return errors.New(`token does not look like a setup-token: expected it to start with "sk-ant-oat". ` +
-			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code")
+		return fmt.Errorf("token does not look like a setup-token: expected it to start with %q. "+
+			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code",
+			setupTokenPrefix)
 	}
 	if !setupTokenRE.MatchString(token) {
 		return errors.New("token does not look like a setup-token: unexpected length or characters after the prefix. " +

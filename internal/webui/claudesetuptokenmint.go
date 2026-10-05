@@ -187,24 +187,36 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// catches. The asymmetry decides it: an unnecessary capture is a small
 		// 0600 file, a missing one is a year-long credential.
 		out := sess.snapshot()
-		capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
+		capture, sidecar, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
 			refusedScreenSidecar(out), c.now())
 		fields := []any{
 			"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
-			"capture", capture, "capture_error", errText(captureErr),
+			"capture", capture, "readable_copy", sidecar, "capture_error", errText(captureErr),
 			"reason", redact(err.Error()),
 		}
 		if diag := mintScrapeDiagnosis(out); diag != nil {
 			fields = append(diag, fields...)
 		}
-		slog.Error("the mint flow failed; the terminal output was kept", fields...)
-		if capture != "" {
-			return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s, "+
-				"with a readable copy at %s; if it shows a token, paste it into the Long-lived "+
-				"token card and the credential is not lost", err, capture,
-				strings.TrimSuffix(capture, ".pty")+".screen.txt")
+		// Two messages, because one that says "kept" when nothing was kept is the
+		// very failure shape that cost a credential: a record asserting the
+		// safety net caught something it did not.
+		if capture == "" {
+			slog.Error("the mint flow failed AND the terminal output could not be kept", fields...)
+			return claudeAuthStatus{}, err
 		}
-		return claudeAuthStatus{}, err
+		slog.Error("the mint flow failed; the terminal output was kept", fields...)
+		// The readable copy is best-effort, and its path comes from the writer
+		// rather than being derived here: naming a file that is not there is how
+		// a safety net becomes false hope. (Deriving it and calling os.Stat is
+		// not enough either -- a directory at that path passes a stat.)
+		if sidecar == "" {
+			return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s; "+
+				"if it shows a token, paste it into the Long-lived token card and the credential "+
+				"is not lost", err, capture)
+		}
+		return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s, "+
+			"with a readable copy at %s; if it shows a token, paste it into the Long-lived "+
+			"token card and the credential is not lost", err, capture, sidecar)
 	}
 
 	if err := c.promoteStagedSetupToken(staged, stagedPath); err != nil {
@@ -221,7 +233,10 @@ var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z
 
 // setupTokenPrefixFragments are overlapping pieces of the prefix, for the cheap
 // first gate in scrapeMintedSetupToken. Overlapping so that a colour change
-// inside the prefix still leaves one of them whole in the raw stream.
+// inside the prefix still leaves one of them whole in the raw stream --
+// TestPrefixFragmentsCoverEverySplit holds them to the constant, because
+// nothing else does: change setupTokenPrefix and these literals go stale with
+// no compile error.
 var setupTokenPrefixFragments = []string{"sk-ant", "k-ant-", "ant-oat", "nt-oat", "-oat"}
 
 func containsAnyFragment(raw string, fragments []string) bool {

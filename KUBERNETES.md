@@ -1136,12 +1136,17 @@ Two mechanisms make that safe, and a third makes a failure recoverable.
   generation, so the failing case is free. Nothing becomes the fleet credential
   without that answer — which is also what catches a token the capture read
   short, since no amount of rendering can detect a stream that stopped mid-token.
-- **The token's prefix is `sk-ant-oat`, not a guessed version.** `sk-ant-oat01`
-  was assumed when the feature shipped and never checked against a real token;
-  on 2026-10-05 the CLI printed one that matched nothing, so the mint path could
-  not read it and the paste path would have refused it too. The CLI's own
-  constant is `sk-ant-oat`, and everything after it is validated as token
-  alphabet rather than predicted.
+- **The token's prefix is `sk-ant-oat`, matched the way the CLI matches it.**
+  `sk-ant-oat01` was assumed when the feature shipped and never checked against
+  a real token; on 2026-10-05 the CLI printed one that matched nothing, so the
+  mint path could not read it and the paste path would have refused it too. Two
+  artifacts in the binary settle it: its own predicate is digit-agnostic
+  (`(e)=>e.startsWith("sk-ant-oat")`), while its own secret-detector rule shows
+  the structure, `sk-ant-(?:oat|ort)\d{2}-[\w-]{20,}` — so two digits really are
+  part of a token's prefix, and what the CLI declines to pin is their value.
+  Matching it digit-agnostically accepts `oat01`, `oat02` and whatever comes
+  next; `ort` is a sibling family the CLI refuses locally, and the shape check
+  still rejects it.
 - **Nothing is thrown away.** Before verification, the capture is written to
   `$HOME/.agentloop/staged-setup-tokens/token-<stamp>.json` (0600). If the
   daemon cannot read the screen at all, the raw terminal output goes to
