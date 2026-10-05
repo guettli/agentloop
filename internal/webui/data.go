@@ -947,6 +947,23 @@ type Data struct {
 	// when the loop has no mirror yet or the issue is not mirrored.
 	IssueMirror func(loop string, number int, withBody bool) IssueMirrorRow
 
+	// IssueMirrorAll, when set, returns the mirrored rows for the given issue
+	// numbers of a loop in one query, keyed by issue number. The read path
+	// prefetches with this instead of calling IssueMirror once per issue: a
+	// sweep of production's 1,671 issues was 1,671 point queries, four times
+	// per five-second tick. Nil-tolerant -- callers fall back to the per-issue
+	// path, which is what `agentloop serve` and the tests that only set
+	// IssueMirror rely on.
+	//
+	// Takes the numbers rather than returning the whole loop so the batch
+	// stays bounded by what the caller walks. The mirror's issues table is
+	// never pruned, so an unbounded read would grow without limit relative to
+	// the filesystem and eventually allocate more than the point path it
+	// replaced.
+	//
+	// Rows never carry bodies. A caller that needs one must use IssueMirror.
+	IssueMirrorAll func(loop string, numbers []int) map[int]IssueMirrorRow
+
 	// IssueComments, when set, returns the forge-mirrored comment thread for an
 	// issue (oldest first) so the issue-detail read path can surface the
 	// NeedSupervisor escalation reason (issue #1317). nil leaves
@@ -1832,6 +1849,26 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesT
 		return nil, 0, t, err
 	}
 	t.Entries = len(entries)
+	// One query for the whole loop instead of one per issue (see
+	// Data.IssueMirrorAll). nil when no mirror is wired, in which case
+	// readIssue falls back to its per-issue lookup.
+	//
+	// The numbers come from the directory listing above, so the batch reads
+	// exactly what the per-issue path would have and cannot drift as the
+	// never-pruned mirror outgrows the filesystem.
+	var mirrored map[int]IssueMirrorRow
+	if d.IssueMirrorAll != nil {
+		numbers := make([]int, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if n, ok := metaDirNumber(e.Name()); ok {
+				numbers = append(numbers, n)
+			}
+		}
+		mirrored = d.IssueMirrorAll(loopName, numbers)
+	}
 	out := make([]IssueView, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -1842,7 +1879,17 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesT
 			continue
 		}
 		riStart := time.Now()
-		v, err := d.readIssue(loopName, n, l, now, false)
+		var pre *IssueMirrorRow
+		if mirrored != nil {
+			if row, ok := mirrored[n]; ok {
+				pre = &row
+			} else {
+				// Mirrored set but this issue absent: an explicit miss, not a
+				// reason to fall back to a point query that would also miss.
+				pre = &IssueMirrorRow{}
+			}
+		}
+		v, err := d.readIssue(loopName, n, l, now, false, pre)
 		elapsed := time.Since(riStart)
 		if err != nil {
 			return nil, 0, t, err
@@ -2191,7 +2238,7 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 		}
 		return nil, err
 	}
-	base, err := d.readIssue(loopName, number, l, now, true)
+	base, err := d.readIssue(loopName, number, l, now, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2721,7 +2768,10 @@ func runDirID(name string) string {
 // renders neither -- both appear only on the issue detail page -- and paying
 // for them once per issue per 5s sweep was ~31 GB of the daemon's ~60 GB of
 // readIssue allocation (issue #1452).
-func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Time, withBody bool) (IssueView, error) {
+// mirrored is the prefetched mirror row for this issue, or nil to look it up.
+// The loop view passes one in from a single batch query; the detail view, which
+// reads exactly one issue (and needs the body), passes nil.
+func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Time, withBody bool, mirrored *IssueMirrorRow) (IssueView, error) {
 	cfg := repo.Config
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
 	v := IssueView{
@@ -2813,9 +2863,33 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 	// mirror when one is wired. Failures (no mirror, issue not yet mirrored)
 	// leave the fields empty rather than failing the read — the rest of the
 	// view comes from local meta and stays useful.
-	if d.IssueMirror != nil {
-		if row := d.IssueMirror(loopName, n, withBody); row.OK {
-			v.Labels = row.Labels
+	row := IssueMirrorRow{}
+	switch {
+	case mirrored != nil && !withBody:
+		row = *mirrored
+	case mirrored != nil && withBody && d.IssueMirror == nil:
+		// Nothing better available; the body stays empty as it would have
+		// without a mirror at all.
+		row = *mirrored
+	case mirrored != nil:
+		// A batch row NEVER carries a body (ListIssueSummaries selects
+		// body_preview), so serving one here would silently render an empty
+		// body and empty OpenQuestions/PlanDefect with no error. No live
+		// caller does this today -- the list path passes withBody=false and
+		// the detail path passes no batch -- but the combination is reachable
+		// from the signature, so fall through to the point read rather than
+		// trusting the next caller to know.
+		row = d.IssueMirror(loopName, n, withBody)
+	case d.IssueMirror != nil:
+		row = d.IssueMirror(loopName, n, withBody)
+	}
+	{
+		if row.OK {
+			// Cloned: the batch map hands the same slice to every view of this
+			// issue in a sweep, where the point path returned a fresh one. All
+			// current readers only iterate, but a shared mutable slice across
+			// views is a trap not worth leaving.
+			v.Labels = slices.Clone(row.Labels)
 			v.Body = row.Body
 			v.BodyPreview = row.BodyPreview
 			v.MirrorFetchedAt = row.FetchedAt

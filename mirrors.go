@@ -65,6 +65,11 @@ type mirrorRegistry struct {
 
 	mu    sync.Mutex
 	loops map[string]*loopMirror
+	// warnedBatch records the loops whose batch mirror read has already been
+	// warned about, so a persistently broken DB logs once per loop instead of
+	// on every sweep. Guarded by mu: issueMirrorRows is called from the poller
+	// and from HTTP handlers concurrently.
+	warnedBatch map[string]bool
 	// delivered caches the last verified webhook delivery per loop, mirroring
 	// the on-disk record written by noteWebhookDelivery. A zero value means
 	// "not loaded yet"; loadDeliveryLocked fills it from disk on first use.
@@ -579,6 +584,71 @@ func joinResourceKeys(keys []forgemirror.ResourceKey) string {
 		parts[i] = k.String()
 	}
 	return strings.Join(parts, ",")
+}
+
+// issueMirrorRows returns the mirrored rows for the named issues of a loop in
+// one query, keyed by number, for webui.Data.IssueMirrorAll. The read path
+// prefetches with this rather than calling issueMirrorRow once per issue
+// (issue #1452): a sweep of 1,671 issues was 1,671 point queries, four times
+// per five-second tick.
+//
+// Never carries bodies -- same reasoning as the body-free point read.
+func (r *mirrorRegistry) issueMirrorRows(loop string, numbers []int) map[int]webui.IssueMirrorRow {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return nil
+	}
+	sums, err := m.ListIssueSummaries(numbers)
+	if err != nil {
+		// Returning nil makes the caller fall back to per-issue lookups, which
+		// is the pre-batch behaviour: slower, but not wrong.
+		//
+		// Logged once per loop rather than every sweep. This runs four times
+		// per loop per tick plus once per HTTP request, so an unthrottled warn
+		// on a persistently broken DB is ~9 lines a second forever, drowning
+		// the log that would explain it.
+		if r.markBatchWarned(loop) {
+			slog.WarnContext(r.ctx, "batch mirror read failed; falling back to per-issue lookups",
+				"component", "forgemirror", "loop", loop, "err", err)
+		}
+		return nil
+	}
+	r.clearBatchWarned(loop)
+	out := make(map[int]webui.IssueMirrorRow, len(sums))
+	for n, s := range sums {
+		out[n] = webui.IssueMirrorRow{
+			Labels:      s.Labels,
+			Title:       s.Title,
+			State:       s.State,
+			BodyPreview: s.BodyPreview,
+			FetchedAt:   s.FetchedAt,
+			OK:          true,
+		}
+	}
+	return out
+}
+
+// markBatchWarned reports whether this is the first batch-read failure for the
+// loop, recording it either way.
+func (r *mirrorRegistry) markBatchWarned(loop string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.warnedBatch == nil {
+		r.warnedBatch = map[string]bool{}
+	}
+	if r.warnedBatch[loop] {
+		return false
+	}
+	r.warnedBatch[loop] = true
+	return true
+}
+
+// clearBatchWarned re-arms the warning after a successful read, so a problem
+// that recurs after recovering is reported again.
+func (r *mirrorRegistry) clearBatchWarned(loop string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.warnedBatch, loop)
 }
 
 // issueMirrorRow returns the mirrored label set, title, state

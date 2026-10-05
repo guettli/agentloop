@@ -355,6 +355,7 @@ func newDaemonCmd() *cobra.Command {
 			// show state-appropriate action buttons and render the plan body.
 			uiData := webui.NewData(repoStore, resolvedData)
 			uiData.IssueMirror = mirrors.issueMirrorRow
+			uiData.IssueMirrorAll = mirrors.issueMirrorRows
 			// Mirrored comment thread, read on the issue-detail page to surface
 			// why an escalated issue was moved to NeedSupervisor (issue #1317).
 			uiData.IssueComments = mirrors.issueComments
