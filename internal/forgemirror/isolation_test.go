@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -491,19 +492,26 @@ func TestLoopIsolationDirtyQueueWritePath(t *testing.T) {
 // TestLoopIsolationListIssueSummaries: the batch read must be scoped like the
 // point read. It is the query the whole web UI sweep now depends on, so an
 // unscoped version would serve every repo's issues to every loop view.
+//
+// Bodies are deliberately multi-line here. The first version of this test
+// seeded issues with no body at all, so body_preview and body were both "" and
+// a mutation selecting `body` instead of `body_preview` was undetectable --
+// which would render full markdown in the preview slot and silently undo the
+// #1452 allocation win.
 func TestLoopIsolationListIssueSummaries(t *testing.T) {
 	_, a, b := twoLoops(t)
+	const body = "first line of the body\n\nsecond paragraph that must never reach a preview"
 	for _, m := range []*Mirror{a, b} {
 		for _, n := range []int{7, 8} {
 			if _, err := m.UpsertIssue(IssueRow{
-				Number: n, Title: m.loop, State: "open", UpdatedAt: ts(0),
+				Number: n, Title: m.loop, State: "open", Body: body, UpdatedAt: ts(0),
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	for _, m := range []*Mirror{a, b} {
-		got, err := m.ListIssueSummaries()
+		got, err := m.ListIssueSummaries([]int{7, 8})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -514,6 +522,63 @@ func TestLoopIsolationListIssueSummaries(t *testing.T) {
 			if s.Title != m.loop {
 				t.Errorf("ListIssueSummaries(%s)[%d] crossed loops: title=%q", m.loop, n, s.Title)
 			}
+			// The batch projection must equal the point projection exactly.
+			// That pins body_preview (not body) without restating what a
+			// preview is, and catches any column drift between the two.
+			want, err := m.GetIssueSummary(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(s, want) {
+				t.Errorf("ListIssueSummaries(%s)[%d] = %+v, want the same projection as GetIssueSummary: %+v", m.loop, n, s, want)
+			}
+			if s.BodyPreview == body {
+				t.Errorf("ListIssueSummaries(%s)[%d] returned the full body as the preview", m.loop, n)
+			}
 		}
+	}
+}
+
+// TestListIssueSummariesIsBoundedByItsArgument: the batch must read only the
+// issues it was asked for. The mirror's issues table is never pruned (Compact
+// only touches comments), so an unbounded read grows without limit relative to
+// the filesystem the caller actually walks, and inverts the win into a
+// measured 5.6x allocation regression once the mirror holds ~10x the disk.
+func TestListIssueSummariesIsBoundedByItsArgument(t *testing.T) {
+	_, a, _ := twoLoops(t)
+	for n := range 40 {
+		if _, err := a.UpsertIssue(IssueRow{
+			Number: n + 1, Title: "issue", State: "open", UpdatedAt: ts(0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := a.ListIssueSummaries([]int{3, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("asked for 2 of 40 issues, got %d -- the batch is reading the whole loop", len(got))
+	}
+	for _, n := range []int{3, 9} {
+		if _, ok := got[n]; !ok {
+			t.Errorf("issue %d missing from the result", n)
+		}
+	}
+	// An empty request must not degenerate into "everything".
+	if got, err := a.ListIssueSummaries(nil); err != nil {
+		t.Fatal(err)
+	} else if len(got) != 0 {
+		t.Errorf("ListIssueSummaries(nil) returned %d rows, want 0", len(got))
+	}
+	// More than one chunk, to exercise the 500-wide batching.
+	numbers := make([]int, 0, 40)
+	for n := range 40 {
+		numbers = append(numbers, n+1)
+	}
+	if got, err := a.ListIssueSummaries(numbers); err != nil {
+		t.Fatal(err)
+	} else if len(got) != 40 {
+		t.Errorf("asked for all 40, got %d", len(got))
 	}
 }

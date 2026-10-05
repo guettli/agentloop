@@ -229,40 +229,79 @@ func (m *Mirror) GetIssueSummary(n int) (IssueSummary, error) {
 	return out, nil
 }
 
-// ListIssueSummaries returns the body-free projection of EVERY issue in the
-// loop, in one query.
+// ListIssueSummaries returns the body-free projection of the named issues, in
+// as few queries as possible.
 //
 // This exists to kill an N+1. The web UI's read path walked each issue
 // directory and asked for one summary apiece, so a sweep of production's 1,671
-// issues was 1,671 point queries -- twice per five-second tick, since the
-// dashboard and the issues/runs ticks each do their own sweep. One query per
-// loop makes it 11.
+// issues was 1,671 point queries -- four times per five-second tick, since
+// tickDashboard's three helpers (Summaries, RecentIssues, WaitingForYou) and
+// tickIssuesAndRuns each sweep every loop. One query per loop makes that 11.
 //
-// Returned keyed by issue number so the caller can look up the issues it finds
-// on disk without caring that the mirror may know about more (or fewer) than
-// the filesystem does.
-func (m *Mirror) ListIssueSummaries() (map[int]IssueSummary, error) {
+// Takes the numbers the caller actually wants rather than returning the whole
+// loop. That matters: the mirror is never pruned of issues (Compact only
+// touches comments), so its issues table grows monotonically while the caller
+// only ever walks what is on disk. An unbounded read would start out faster
+// than the point path and then invert into a regression in the one metric
+// #1452 is about -- measured at 5.6x the allocations once the mirror holds 10x
+// the filesystem. Bounding it by the caller's set keeps the win permanent and
+// makes the batch read exactly what the point reads would have.
+//
+// Returned keyed by issue number. A number with no mirrored row is simply
+// absent from the map, which the caller must treat as a miss rather than as a
+// reason to retry a point query against the same table.
+func (m *Mirror) ListIssueSummaries(numbers []int) (map[int]IssueSummary, error) {
+	out := map[int]IssueSummary{}
+	if len(numbers) == 0 {
+		return out, nil
+	}
+	// Chunked rather than one giant IN list: SQLITE_MAX_VARIABLE_NUMBER is
+	// 32766 on current SQLite but 999 on older builds, and this must not
+	// depend on which the driver was compiled against. 500 keeps a production
+	// loop at four queries instead of 1,671.
+	const chunk = 500
+	for start := 0; start < len(numbers); start += chunk {
+		end := min(start+chunk, len(numbers))
+		batch := numbers[start:end]
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, m.loop)
+		placeholders := make([]byte, 0, len(batch)*2)
+		for i, n := range batch {
+			if i > 0 {
+				placeholders = append(placeholders, ',')
+			}
+			placeholders = append(placeholders, '?')
+			args = append(args, n)
+		}
+		if err := m.appendIssueSummaries(out, string(placeholders), args); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// appendIssueSummaries runs one chunk of ListIssueSummaries into out.
+func (m *Mirror) appendIssueSummaries(out map[int]IssueSummary, placeholders string, args []any) error {
 	rows, err := m.db.Query(`
 		SELECT number, title, state, labels_json, body_preview, fetched_at
-		FROM issues WHERE loop=?`, m.loop)
+		FROM issues WHERE loop=? AND number IN (`+placeholders+`)`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("forgemirror: list issue summaries: %w", err)
+		return fmt.Errorf("forgemirror: list issue summaries: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	out := map[int]IssueSummary{}
 	for rows.Next() {
 		var (
 			s      IssueSummary
 			labels string
 		)
 		if err := rows.Scan(&s.Number, &s.Title, &s.State, &labels, &s.BodyPreview, &s.FetchedAt); err != nil {
-			return nil, fmt.Errorf("forgemirror: scan issue summary: %w", err)
+			return fmt.Errorf("forgemirror: scan issue summary: %w", err)
 		}
 		s.Labels = unmarshalLabels(labels)
 		out[s.Number] = s
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("forgemirror: iterate issue summaries: %w", err)
+		return fmt.Errorf("forgemirror: iterate issue summaries: %w", err)
 	}
-	return out, nil
+	return nil
 }

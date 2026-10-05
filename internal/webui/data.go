@@ -947,13 +947,22 @@ type Data struct {
 	// when the loop has no mirror yet or the issue is not mirrored.
 	IssueMirror func(loop string, number int, withBody bool) IssueMirrorRow
 
-	// IssueMirrorAll, when set, returns every mirrored issue of a loop in one
-	// query, keyed by issue number. The read path prefetches with this instead
-	// of calling IssueMirror once per issue: a sweep of production's 1,671
-	// issues was 1,671 point queries, twice per five-second tick. Nil-tolerant
-	// -- callers fall back to the per-issue path, which is what `agentloop
-	// serve` and the tests that only set IssueMirror rely on.
-	IssueMirrorAll func(loop string) map[int]IssueMirrorRow
+	// IssueMirrorAll, when set, returns the mirrored rows for the given issue
+	// numbers of a loop in one query, keyed by issue number. The read path
+	// prefetches with this instead of calling IssueMirror once per issue: a
+	// sweep of production's 1,671 issues was 1,671 point queries, four times
+	// per five-second tick. Nil-tolerant -- callers fall back to the per-issue
+	// path, which is what `agentloop serve` and the tests that only set
+	// IssueMirror rely on.
+	//
+	// Takes the numbers rather than returning the whole loop so the batch
+	// stays bounded by what the caller walks. The mirror's issues table is
+	// never pruned, so an unbounded read would grow without limit relative to
+	// the filesystem and eventually allocate more than the point path it
+	// replaced.
+	//
+	// Rows never carry bodies. A caller that needs one must use IssueMirror.
+	IssueMirrorAll func(loop string, numbers []int) map[int]IssueMirrorRow
 
 	// IssueComments, when set, returns the forge-mirrored comment thread for an
 	// issue (oldest first) so the issue-detail read path can surface the
@@ -1843,9 +1852,22 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesT
 	// One query for the whole loop instead of one per issue (see
 	// Data.IssueMirrorAll). nil when no mirror is wired, in which case
 	// readIssue falls back to its per-issue lookup.
+	//
+	// The numbers come from the directory listing above, so the batch reads
+	// exactly what the per-issue path would have and cannot drift as the
+	// never-pruned mirror outgrows the filesystem.
 	var mirrored map[int]IssueMirrorRow
 	if d.IssueMirrorAll != nil {
-		mirrored = d.IssueMirrorAll(loopName)
+		numbers := make([]int, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if n, ok := metaDirNumber(e.Name()); ok {
+				numbers = append(numbers, n)
+			}
+		}
+		mirrored = d.IssueMirrorAll(loopName, numbers)
 	}
 	out := make([]IssueView, 0, len(entries))
 	for _, e := range entries {
@@ -2843,14 +2865,31 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 	// view comes from local meta and stays useful.
 	row := IssueMirrorRow{}
 	switch {
-	case mirrored != nil:
+	case mirrored != nil && !withBody:
 		row = *mirrored
+	case mirrored != nil && withBody && d.IssueMirror == nil:
+		// Nothing better available; the body stays empty as it would have
+		// without a mirror at all.
+		row = *mirrored
+	case mirrored != nil:
+		// A batch row NEVER carries a body (ListIssueSummaries selects
+		// body_preview), so serving one here would silently render an empty
+		// body and empty OpenQuestions/PlanDefect with no error. No live
+		// caller does this today -- the list path passes withBody=false and
+		// the detail path passes no batch -- but the combination is reachable
+		// from the signature, so fall through to the point read rather than
+		// trusting the next caller to know.
+		row = d.IssueMirror(loopName, n, withBody)
 	case d.IssueMirror != nil:
 		row = d.IssueMirror(loopName, n, withBody)
 	}
 	{
 		if row.OK {
-			v.Labels = row.Labels
+			// Cloned: the batch map hands the same slice to every view of this
+			// issue in a sweep, where the point path returned a fresh one. All
+			// current readers only iterate, but a shared mutable slice across
+			// views is a trap not worth leaving.
+			v.Labels = slices.Clone(row.Labels)
 			v.Body = row.Body
 			v.BodyPreview = row.BodyPreview
 			v.MirrorFetchedAt = row.FetchedAt

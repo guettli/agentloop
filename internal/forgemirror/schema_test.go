@@ -192,13 +192,64 @@ func TestSchemaV7IndexesAndStats(t *testing.T) {
 		t.Errorf("comments list still sorts; comments_parent should cover the id tiebreak:\n%s", got)
 	}
 
-	// PRAGMA optimize on open must leave statistics behind, or the planner is
-	// guessing. Production ran with no sqlite_stat1 at all.
+}
+
+// TestOpenWritesPlannerStatistics: PRAGMA optimize on open must leave
+// statistics behind, or the planner guesses every index choice. Production ran
+// with no sqlite_stat1 at all, which is how prs_head_branch came to be ignored
+// by a query that filtered on exactly that column.
+//
+// Deliberately never calls ANALYZE. The assertion used to live in
+// TestSchemaV7IndexesAndStats, which runs ANALYZE itself four lines earlier, so
+// it passed with the PRAGMA replaced by SELECT 1 -- it was testing the test.
+// Here the only thing that can create sqlite_stat1 is the open path.
+func TestOpenWritesPlannerStatistics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forge.db")
+	st, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Loop("test")
+	for n := range 40 {
+		if _, err := m.UpsertPR(PRRow{
+			Number: n + 1, State: "open", Mergeability: "unknown",
+			HeadBranch: fmt.Sprintf("branch-%d", n), HeadSHA: fmt.Sprintf("sha-%d", n),
+			UpdatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.UpsertIssue(IssueRow{
+		Number: 1, Title: "t", State: "open", UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: this is the call whose PRAGMA optimize must write stats.
+	st2, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	m2 := st2.Loop("test")
+
 	var n int
-	if err := m.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'`).Scan(&n); err != nil {
+	if err := m2.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
-		t.Error("no sqlite_stat1: the planner has no statistics and will guess index choices")
+		t.Fatal("no sqlite_stat1 after a reopen: the planner has no statistics and will guess index choices")
+	}
+	// And the stats must actually cover the tables the read path queries, not
+	// merely exist.
+	var tbls int
+	if err := m2.db.QueryRow(`SELECT count(DISTINCT tbl) FROM sqlite_stat1 WHERE tbl IN ('issues','prs')`).Scan(&tbls); err != nil {
+		t.Fatal(err)
+	}
+	if tbls < 2 {
+		t.Errorf("sqlite_stat1 covers %d of the two hot tables (issues, prs); PRAGMA optimize did not analyse them", tbls)
 	}
 }

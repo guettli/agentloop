@@ -138,6 +138,9 @@ func openMigrated(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := warnOnUnscopedRows(db, path); err != nil {
+		// Close first: every other error path in this function does, and
+		// leaking the handle here leaks the file lock with it.
+		_ = db.Close()
 		return nil, err
 	}
 	// The planner had NO statistics in production: sqlite_stat1 did not exist,

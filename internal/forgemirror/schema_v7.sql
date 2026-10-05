@@ -28,7 +28,13 @@
 -- using the state index would trade a scan for a sort. That is the planner
 -- being right, not a missing index.
 
-CREATE INDEX prs_head_sha ON prs(loop, head_sha);
+CREATE INDEX IF NOT EXISTS prs_head_sha ON prs(loop, head_sha);
 
-DROP INDEX comments_parent;
-CREATE INDEX comments_parent ON comments(loop, parent_kind, parent_num, created_at, id);
+-- IF EXISTS, not bare DROP. A bare drop against a file whose index is
+-- already absent fails the whole migration, and OpenStore turns that into
+-- passthrough for EVERY loop: all reads go live to the forge, the rate limit
+-- becomes binding, and mirrored titles/labels/state vanish from the UI. v6
+-- always creates it, so this should be unreachable -- which is exactly the
+-- kind of assumption that is worth one keyword.
+DROP INDEX IF EXISTS comments_parent;
+CREATE INDEX IF NOT EXISTS comments_parent ON comments(loop, parent_kind, parent_num, created_at, id);
