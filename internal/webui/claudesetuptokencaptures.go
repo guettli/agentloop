@@ -2,6 +2,7 @@ package webui
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
@@ -43,7 +45,10 @@ func (s *Server) handleClaudeSetupTokenCaptures(w http.ResponseWriter, r *http.R
 	if !s.setupTokenEntryAllowed(w, r) {
 		return
 	}
-	dir := agent.ClaudeStagedSetupTokenDir(s.claudeAuth.home)
+	dir, ok := s.capturesDir(w)
+	if !ok {
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		slog.Error("could not list the staged setup-token captures", "component", "webui",
@@ -53,9 +58,15 @@ func (s *Server) handleClaudeSetupTokenCaptures(w http.ResponseWriter, r *http.R
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() && captureNameRE.MatchString(e.Name()) {
-			names = append(names, e.Name())
+		if !captureNameRE.MatchString(e.Name()) {
+			continue
 		}
+		// Regular files only: a symlink is not a capture, and os.Stat below
+		// would otherwise report its target's size.
+		if !e.Type().IsRegular() {
+			continue
+		}
+		names = append(names, e.Name())
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 
@@ -87,19 +98,79 @@ func (s *Server) handleClaudeSetupTokenCapture(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusBadRequest, "not a capture name")
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(agent.ClaudeStagedSetupTokenDir(s.claudeAuth.home), name))
+	dir, ok := s.capturesDir(w)
+	if !ok {
+		return
+	}
+	raw, err := readCaptureFile(filepath.Join(dir, name))
 	if err != nil {
 		if os.IsNotExist(err) {
 			writeJSONError(w, http.StatusNotFound, "no such capture")
 			return
 		}
-		writeJSONError(w, http.StatusInternalServerError, "could not read that capture")
+		slog.Error("could not read a staged capture", "component", "webui", "subsystem", "claude-auth",
+			"capture", name, "reason", redact(err.Error()))
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// Logged so that handing out a credential is never silent.
 	slog.Warn("served a staged setup-token capture to an operator", "component", "webui",
 		"subsystem", "claude-auth", "capture", name, "bytes", len(raw))
-	writeText(w, refusedScreenSidecar(string(raw)))
+	rendered := refusedScreenSidecar(string(raw))
+	if rendered == "" {
+		writeText(w, "That capture renders to an empty screen: "+
+			fmt.Sprintf("%d bytes of terminal output that drew nothing.\n", len(raw)))
+		return
+	}
+	writeText(w, rendered)
+}
+
+// capturesDir is the staging directory, or false having answered the request.
+//
+// An unset HOME must FAIL here. ClaudeStagedSetupTokenDir("") is a relative
+// path, so the listing would read the daemon's working directory and answer "No
+// staged captures" — a safety-net endpoint reporting a false all-clear, which is
+// the shape of failure that cost three credentials. Every sibling entry point
+// guards it; so does this one.
+func (s *Server) capturesDir(w http.ResponseWriter) (string, bool) {
+	if s.claudeAuth.home == "" {
+		slog.Error("cannot serve staged captures: HOME is not set", "component", "webui", "subsystem", "claude-auth")
+		writeJSONError(w, http.StatusInternalServerError,
+			"HOME is not set; cannot locate the staged captures")
+		return "", false
+	}
+	return agent.ClaudeStagedSetupTokenDir(s.claudeAuth.home), true
+}
+
+// maxServedCaptureBytes bounds what will be rendered for a request. A capture of
+// the real flow is a few kilobytes; rendering is quadratic-ish in newlines
+// (every scroll allocates a row), so a hand-planted megabyte would cost seconds
+// of CPU and gigabytes of churn per request.
+const maxServedCaptureBytes = 1 << 20
+
+// readCaptureFile reads a capture without following a symlink and without
+// trusting its size. The anchored name pattern is the only other boundary on
+// this directory, and a symlink planted there would otherwise be served
+// rendered — it needs write access as the daemon user, so this is depth, not
+// the last line.
+func readCaptureFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if info.Size() > maxServedCaptureBytes {
+		return nil, fmt.Errorf("that capture is %d bytes, over the %d-byte limit this endpoint renders",
+			info.Size(), maxServedCaptureBytes)
+	}
+	return io.ReadAll(io.LimitReader(f, maxServedCaptureBytes))
 }
 
 // writeText serves plain text, so a browser shows it instead of downloading it.

@@ -550,8 +550,10 @@ func (s *Server) routes() {
 	// 404s unless the daemon opts in via AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental.
 	// They all route through setupTokenEntryAllowed so the gate and the auth check
 	// cannot drift apart between them. The first two are the paste path
-	// (claudesetuptoken.go); the two under /setup-token/ drive `claude setup-token`
-	// under a pty to mint one (claudesetuptokenmint.go).
+	// (claudesetuptoken.go); start and code drive `claude setup-token` under a
+	// pty to mint one (claudesetuptokenmint.go); the two captures routes read
+	// back what a failed mint kept (claudesetuptokencaptures.go) -- they can
+	// return a credential, which is their purpose.
 	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token", s.handleClaudeSetupToken)
 	s.mux.HandleFunc("DELETE /api/v1/claude-auth/setup-token", s.handleClaudeSetupToken)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token/start", s.handleClaudeSetupTokenMintStart)

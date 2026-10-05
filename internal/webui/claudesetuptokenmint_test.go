@@ -1184,9 +1184,15 @@ func TestMintSaysSoWhenNothingCouldBeKept(t *testing.T) {
 // on the screen that cost a credential: the cells are placed with cursor motion,
 // so the bytes never spell the token out in order.
 //
-// This is the fixture no flat search can satisfy and the replay handles without
-// noticing — the shape of the 2026-10-05 failure, where the sidecar rendered
-// "sk-ant-oat01-G…" from a buffer the gate had just declared tokenless.
+// This is a fixture no flat search can satisfy and the replay handles without
+// noticing. It is NOT a transcript of the real failure: driving the real CLI
+// (2.1.268) at 4000x200 shows only FORWARD cursor jumps, so the backwards jump
+// here is a model, and the likelier real mechanism is repaint elision across
+// frames. What it pins is the property that matters -- that a flat search over
+// the stream cannot stand in for the render -- which is what the 2026-10-05
+// capture proved when its sidecar rendered "sk-ant-oat01-G…" from a buffer the
+// gate had just declared tokenless. A capture of a real success screen would be
+// the better fixture; getting one costs a consent and a credential.
 func mintSuccessScreenOutOfOrder(token string) string {
 	// The split falls INSIDE the prefix: "sk-ant" is written last, and
 	// everything from "-oat01…" onwards first. Flattened in stream order the

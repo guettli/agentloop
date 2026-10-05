@@ -188,14 +188,14 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// and whatever the CLI printed is in these bytes. KEEP THEM, always --
 		// with no test of whether anything in them looks like a token.
 		//
-		// This used to be gated on recognising the token's prefix, and on
-		// 2026-10-05 that cost a real credential: the prefix constant was wrong
-		// (sk-ant-oat01 for what the CLI calls sk-ant-oat), so the scrape missed
-		// the token, the diagnosis declined to describe it, and the capture that
-		// exists for exactly that situation was gated on the same wrong
-		// assumption. A safety net may not share a premise with the thing it
-		// catches. The asymmetry decides it: an unnecessary capture is a small
-		// 0600 file, a missing one is a year-long credential.
+		// This used to be gated on recognising a token in the output, and on
+		// 2026-10-05 that cost a real credential: the recogniser searched the
+		// stream as text before anything was rendered, so it declared a buffer
+		// tokenless that in fact held one -- and the capture meant to preserve
+		// precisely that case was gated on the same recogniser. A safety net may
+		// not share a premise with the thing it catches. The asymmetry decides
+		// it: an unnecessary capture is a small 0600 file, a missing one is a
+		// year-long credential.
 		out := sess.snapshot()
 		capture, sidecar, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
 			refusedScreenSidecar(out), c.now())
@@ -204,9 +204,7 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 			"capture", capture, "readable_copy", sidecar, "capture_error", errText(captureErr),
 			"reason", redact(err.Error()),
 		}
-		if diag := mintScrapeDiagnosis(out); diag != nil {
-			fields = append(diag, fields...)
-		}
+		fields = append(mintScrapeDiagnosis(out), fields...)
 		// Two messages, because one that says "kept" when nothing was kept is the
 		// very failure shape that cost a credential: a record asserting the
 		// safety net caught something it did not.
@@ -265,12 +263,14 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken, stagedP
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
-		return fmt.Errorf("store the verified setup-token: %w", err)
+	storeErr := agent.WriteClaudeSetupToken(c.home, rec)
+	c.mu.Unlock()
+	if storeErr != nil {
+		return fmt.Errorf("store the verified setup-token: %w", storeErr)
 	}
 	// Only now: no copy of a live credential may linger in cleartext outside the
-	// credential store.
+	// credential store. Outside the lock, because this renders every staged file
+	// and Status() -- which the SPA polls -- waits on the same mutex.
 	clearStagedCopies(c.home, rec.Token, "promoted")
 	// No token, and no digest of one, in the log — only what an operator needs
 	// to know about the credential the fleet just switched to.
@@ -367,8 +367,8 @@ func scrapeMintedSetupToken(raw string) string {
 //
 // It exists because the alternative is another attempt, and the CLI shows a
 // minted token once — so every diagnostic retry costs the operator a real
-// year-long credential. Returns nil when no token was printed at all, which is
-// the ordinary failure and needs no extra record.
+// year-long credential. Always returns a record: it used to go quiet when it
+// recognised no token, which is the one case where the record matters most.
 func mintScrapeDiagnosis(raw string) []any {
 	normalized := normalizePtyText(raw)
 	screen := newVTScreen(ptyCols, ptyRows)

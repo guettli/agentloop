@@ -80,11 +80,11 @@ var setupTokenRE = regexp.MustCompile(`^` + setupTokenPrefix + `[A-Za-z0-9_-]{20
 // "sk-ant-oat01".
 //
 // The version digits were assumed when #1445 shipped this feature and never
-// checked against a real token, which cost the operator a minted credential on
-// 2026-10-05: the CLI printed a token whose prefix nothing here matched, so the
-// scrape found nothing, the diagnosis declined to describe it, and the capture
-// that exists to preserve exactly this situation was gated on the same
-// assumption and did not fire.
+// checked against a real token. They were not, in the end, what broke the mint:
+// a capture recovered on 2026-10-05 shows a real token DOES start
+// "sk-ant-oat01-", and the cause was a text search that ran before the screen
+// was rendered (see scrapeMintedSetupToken). Matching the way the CLI matches
+// is still the right rule -- it does not pin the digits, so neither does this.
 //
 // Two artifacts in the binary (2.1.268) settle the shape. Its own predicate for
 // deciding Bearer-vs-x-api-key is digit-agnostic:
@@ -215,21 +215,24 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
-		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", err)
+	storeErr := agent.WriteClaudeSetupToken(c.home, rec)
+	c.mu.Unlock()
+	if storeErr != nil {
+		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", storeErr)
 	}
 	// A paste of a token recovered from a failed mint's capture leaves staged
 	// copies -- the record, the raw .pty, its rendered sidecar -- of what is now
 	// live. Drop them: material outside the credential store is only justified
 	// while the token is not the credential.
+	// Outside the lock: this renders every staged file, and Status() waits on the
+	// same mutex.
 	clearStagedCopies(c.home, rec.Token, "pasted")
 	// Logged without the token, obviously — but also without any derived value
 	// an attacker could confirm a guess against. The expiry and its provenance
 	// are what an operator needs in the log.
 	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
 		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
-	return c.statusLocked(), nil
+	return c.Status(), nil
 }
 
 // verifyPastedSetupToken proves a pasted token works before it is stored. The
