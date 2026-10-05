@@ -268,8 +268,16 @@ type Registry struct {
 	// working; a skip ratio near 0 means something holds a stream open and the
 	// saving is not being realised -- which is exactly the all-or-nothing-on-tab
 	// -presence caveat, now measurable instead of argued.
+	// sweepAlloc is the one that matters most and was missing from the first
+	// cut: every number in #1452 is an ALLOCATION number (85% of total, 2.38
+	// GiB/min -> 0.64), and wall-clock duration cannot answer whether the next
+	// readIssue fix reduced churn. rate(sweepAlloc)/rate(sweepIssues) is bytes
+	// allocated per issue walked, which is precisely the figure the remaining
+	// work turns on -- and the only alternative is another pprof fetch, the
+	// thing these metrics exist to retire.
 	sweepDuration  metric.Float64Histogram
 	sweepIssues    metric.Int64Counter
+	sweepAlloc     metric.Int64Counter
 	sweepSkipped   metric.Int64Counter
 	sseSubscribers metric.Int64Gauge
 
@@ -371,7 +379,9 @@ func NewRegistry() *Registry {
 		sweepDuration: secondsHistogram(m, "agentloop.webui.sweep.duration",
 			"Wall-clock duration of one web-UI event sweep over a loop's issues. Labelled by sweep (dashboard|issues).", tickDurationBuckets),
 		sweepIssues: int64Counter(m, "agentloop.webui.sweep.issues",
-			"Issues walked by web-UI event sweeps. rate() divided by the sweep rate gives issues-per-sweep."),
+			"Issues walked by web-UI event sweeps. Divide by the sweep.duration count for the SAME sweep label to get issues-per-sweep; against an unfiltered count it reads half, because the dashboard sweep has a duration and no issues."),
+		sweepAlloc: int64Counter(m, "agentloop.webui.sweep.allocated_bytes",
+			"Bytes allocated by the Go heap during web-UI event sweeps. Divide by sweep.issues for bytes-per-issue-walked."),
 		sweepSkipped: int64Counter(m, "agentloop.webui.sweep.skipped",
 			"Event sweeps skipped because no SSE subscriber was connected. Compare with sweep.duration count: a high ratio is the subscriber gate paying off."),
 		sseSubscribers: int64Gauge(m, "agentloop.webui.sse.subscribers",
@@ -786,12 +796,18 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 }
 
 // RecordSweep records one completed web-UI event sweep: which sweep it was
-// ("dashboard" or "issues"), how long it took and how many issues it walked.
+// ("dashboard" or "issues"), how long it took, how many issues it walked and
+// how many bytes it allocated.
 //
 // Exists because the sweep was 85% of the daemon's allocation and entirely
 // invisible: it had to be found in a pprof alloc profile and its fix verified
 // the same way. Nil-tolerant so webui can call it unconditionally.
-func (r *Registry) RecordSweep(sweep string, d time.Duration, issues int) {
+//
+// issues is 0 for the dashboard sweep, whose issue walk happens inside the
+// Data helpers; a 0 is skipped rather than added, so sweep.issues stays a
+// count of issues actually walked instead of being diluted by the dashboard
+// sweep's zeroes.
+func (r *Registry) RecordSweep(sweep string, d time.Duration, issues int, allocBytes uint64) {
 	if r == nil {
 		return
 	}
@@ -801,24 +817,32 @@ func (r *Registry) RecordSweep(sweep string, d time.Duration, issues int) {
 	if issues > 0 {
 		r.sweepIssues.Add(ctx, int64(issues), attrs)
 	}
+	// Guard the conversion: the delta is process-wide, so an int64 overflow
+	// would need an absurd value, but a counter must never go backwards.
+	if allocBytes > 0 && allocBytes <= 1<<62 {
+		r.sweepAlloc.Add(ctx, int64(allocBytes), attrs)
+	}
 }
 
-// RecordSweepSkipped records one sweep skipped for want of a subscriber, and
-// the current subscriber count. Both together make the gate auditable: the
-// premise is "nobody is watching", and before this the only way to check it in
-// production was to eyeball a goroutine count.
-func (r *Registry) RecordSweepSkipped(subscribers int) {
+// RecordSweepSkipped records one sweep skipped for want of a subscriber. With
+// RecordSubscribers it makes the gate auditable: the premise is "nobody is
+// watching", and before this the only way to check it in production was to
+// eyeball a goroutine count.
+//
+// Takes no subscriber count on purpose -- it is only ever called inside a
+// "subscribers == 0" branch, so a parameter here would be a compile-time
+// constant 0. The count comes from RecordSubscribers, which the caller invokes
+// on BOTH branches.
+func (r *Registry) RecordSweepSkipped() {
 	if r == nil {
 		return
 	}
-	ctx := context.Background()
-	r.sweepSkipped.Add(ctx, 1)
-	r.sseSubscribers.Record(ctx, int64(subscribers))
+	r.sweepSkipped.Add(context.Background(), 1)
 }
 
-// RecordSubscribers records the live SSE subscriber count on a sweep that was
-// NOT skipped, so the gauge reflects reality in both branches rather than only
-// going to zero.
+// RecordSubscribers records the live SSE subscriber count. Called on every
+// sweep, skipped or not, so the gauge reflects reality in both branches rather
+// than only ever going to zero.
 func (r *Registry) RecordSubscribers(n int) {
 	if r == nil {
 		return

@@ -343,6 +343,10 @@ func (p *Poller) pollOnce() {
 	// anywhere else, and that LatestDashboard is the only Poller snapshot
 	// served over REST.
 	subs := p.Broker.Subscribers()
+	// Recorded before the branch, so the gauge reflects reality whether or not
+	// the sweep runs. Recording it only on the skip path would make it read
+	// zero forever.
+	p.Metrics.RecordSubscribers(subs)
 	if subs == 0 {
 		// That one exception: tickDashboard's snapshot backs the REST
 		// GetDashboard short-circuit (issue #908), and WarmDashboard exists so
@@ -358,10 +362,9 @@ func (p *Poller) pollOnce() {
 		// Makes the gate auditable from VictoriaMetrics instead of by eyeballing
 		// a goroutine count, which is how its premise was checked in production
 		// the first time (issue #1452).
-		p.metrics().RecordSweepSkipped(subs)
+		p.Metrics.RecordSweepSkipped()
 		return
 	}
-	p.metrics().RecordSubscribers(subs)
 	p.idleDashboardAt = time.Time{}
 	if p.snapshotsStale {
 		// Catching up after an idle stretch. Per-issue events are coalesced to
@@ -477,27 +480,20 @@ func (p *Poller) tickRateLimits(now time.Time) {
 // (issue #755) piggy-backs on this event: any movement in the recent-issues
 // list — a new run starting, an issue's wait state flipping — makes the
 // diffed JSON differ, so the strip refreshes without a dedicated event.
-// metrics returns the registry or nil; every recorder is nil-tolerant, so
-// callers need no guard.
-func (p *Poller) metrics() *metrics.Registry {
-	if p.Metrics == nil {
-		return nil
-	}
-	return p.Metrics
-}
-
 func (p *Poller) tickDashboard(now time.Time) {
-	sweepStart := time.Now()
-	// Duration only, no issue count: this sweep's walk happens inside the Data
-	// helpers (Summaries / RecentIssues / WaitingForYou), so the count is
-	// attributed to the "issues" sweep rather than invented here. Reporting a
-	// permanent zero would read as "walked nothing".
-	defer func() { p.metrics().RecordSweep("dashboard", time.Since(sweepStart), 0) }()
 	// See Data.Summaries for the instrumentation rationale (issue #908):
 	// the per-tick cost is what steady-state dashboard latency is measured
 	// against, so it needs its own knob independent of the request path.
 	start := time.Now()
+	allocStart := metrics.HeapAllocatedBytes()
 	defer func() {
+		// Duration and allocation only, no issue count: this sweep's walk
+		// happens inside the Data helpers (Summaries / RecentIssues /
+		// WaitingForYou), so the count is attributed to the "issues" sweep
+		// rather than invented here. A permanent zero would read as "walked
+		// nothing".
+		p.Metrics.RecordSweep("dashboard", time.Since(start), 0,
+			metrics.HeapAllocatedBytes()-allocStart)
 		slog.Debug("webui: tickDashboard",
 			"component", "webui",
 			"duration_ms", time.Since(start).Milliseconds())
@@ -651,8 +647,12 @@ func issueFingerprint(view apiv1.IssueView, mirrorFetchedAt, metaDir string) []b
 // paint); older runs do not move, so polling them is wasted work.
 func (p *Poller) tickIssuesAndRuns(now time.Time) {
 	sweepStart := time.Now()
+	allocStart := metrics.HeapAllocatedBytes()
 	sweepIssues := 0
-	defer func() { p.metrics().RecordSweep("issues", time.Since(sweepStart), sweepIssues) }()
+	defer func() {
+		p.Metrics.RecordSweep("issues", time.Since(sweepStart), sweepIssues,
+			metrics.HeapAllocatedBytes()-allocStart)
+	}()
 	loops, err := p.Data.Loops()
 	if err != nil {
 		return
