@@ -1041,3 +1041,61 @@ func holdsTokenInAnyLayout(content, token string) bool {
 	}, flat)
 	return strings.Contains(content, token) || strings.Contains(flat, token)
 }
+
+// TestMintKeepsTheCaptureWhenTheTokenFormatIsUnKnown is the regression test for
+// the credential lost on 2026-10-05.
+//
+// The CLI printed a token whose prefix the daemon did not recognise. The scrape
+// found nothing — correct, it could not know what it was looking at — but the
+// capture that exists to preserve exactly that situation was gated on the same
+// prefix check and never fired, so the bytes were discarded and a year-long
+// credential went with them. The capture must not share a premise with the thing
+// it catches.
+func TestMintKeepsTheCaptureWhenTheTokenFormatIsUnknown(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	// A shape nothing in the daemon knows: not sk-ant-oat anything.
+	const futureToken = "sk-ant-zzz42-AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH_iiii"
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", futureToken))
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("a token of unknown shape was accepted: %s", w.Body.String())
+	}
+	if _, ok := agent.ReadClaudeSetupToken(home); ok {
+		t.Error("a token of unknown shape became the credential")
+	}
+
+	// The bytes survive, with the unrecognised token in them, and the operator
+	// is told where — the whole point.
+	var capture string
+	for _, n := range stagedFiles(t, home) {
+		if strings.HasSuffix(n, ".pty") {
+			capture = filepath.Join(agent.ClaudeStagedSetupTokenDir(home), n)
+		}
+	}
+	if capture == "" {
+		t.Fatalf("nothing was kept; the credential was destroyed. staged: %v", stagedFiles(t, home))
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), futureToken) {
+		t.Error("the kept capture does not contain what the CLI printed")
+	}
+	if !strings.Contains(w.Body.String(), capture) {
+		t.Errorf("the error does not say where the bytes are: %s", w.Body.String())
+	}
+	// And the readable copy shows it too, since that is what a human reads.
+	sidecar, err := os.ReadFile(strings.TrimSuffix(capture, ".pty") + ".screen.txt")
+	if err != nil {
+		t.Fatalf("no readable copy: %v", err)
+	}
+	if !strings.Contains(string(sidecar), futureToken) {
+		t.Error("the readable copy does not show the token")
+	}
+}

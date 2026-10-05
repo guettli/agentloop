@@ -31,7 +31,7 @@ import (
 // Everything up to the pasted code is claudeAuth.startFlow. What differs is the
 // success check, and it differs completely: `setup-token` writes no file. It
 // prints the token to the terminal and the flow ends, so "succeeded" means an
-// sk-ant-oat01… token appeared in the pty buffer. This is the one place in the
+// sk-ant-oat… token appeared in the pty buffer. This is the one place in the
 // daemon that reads a credential out of terminal output, which is why the buffer
 // must stay raw (see scrapeMintedSetupToken) and why nothing here logs or returns
 // the token.
@@ -174,23 +174,35 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// A token may have been printed and not accepted: the operator has just
 		// spent a one-time credential, so record what the screen looked like
 		// rather than making them mint another one to find out.
+		// The code was submitted and the flow failed, so a consent has been spent
+		// and whatever the CLI printed is in these bytes. KEEP THEM, always --
+		// with no test of whether anything in them looks like a token.
+		//
+		// This used to be gated on recognising the token's prefix, and on
+		// 2026-10-05 that cost a real credential: the prefix constant was wrong
+		// (sk-ant-oat01 for what the CLI calls sk-ant-oat), so the scrape missed
+		// the token, the diagnosis declined to describe it, and the capture that
+		// exists for exactly that situation was gated on the same wrong
+		// assumption. A safety net may not share a premise with the thing it
+		// catches. The asymmetry decides it: an unnecessary capture is a small
+		// 0600 file, a missing one is a year-long credential.
 		out := sess.snapshot()
+		capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
+			refusedScreenSidecar(out), c.now())
+		fields := []any{
+			"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
+			"capture", capture, "capture_error", errText(captureErr),
+			"reason", redact(err.Error()),
+		}
 		if diag := mintScrapeDiagnosis(out); diag != nil {
-			// A token WAS printed and the daemon would not accept it. Refusing is
-			// right -- a half-read token parks the fleet -- but the operator has
-			// just spent a one-time credential, and these bytes are the only copy
-			// of it. Keep them, and say where.
-			capture, captureErr := agent.WriteStagedClaudeSetupTokenCapture(c.home, []byte(out),
-				refusedScreenSidecar(out), c.now())
-			slog.Error("the mint flow printed a token the scrape would not accept", append(diag,
-				"component", "webui", "subsystem", "claude-auth", "flow", flowSetupToken,
-				"capture", capture, "capture_error", errText(captureErr),
-				"reason", redact(err.Error()))...)
-			if capture != "" {
-				return claudeAuthStatus{}, fmt.Errorf("%w — the token the CLI printed could not be read back, "+
-					"so the terminal output was saved at %s, with a readable copy at %s; "+
-					"the credential is not lost", err, capture, strings.TrimSuffix(capture, ".pty")+".screen.txt")
-			}
+			fields = append(diag, fields...)
+		}
+		slog.Error("the mint flow failed; the terminal output was kept", fields...)
+		if capture != "" {
+			return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s, "+
+				"with a readable copy at %s; if it shows a token, paste it into the Long-lived "+
+				"token card and the credential is not lost", err, capture,
+				strings.TrimSuffix(capture, ".pty")+".screen.txt")
 		}
 		return claudeAuthStatus{}, err
 	}
@@ -210,7 +222,7 @@ var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z
 // setupTokenPrefixFragments are overlapping pieces of the prefix, for the cheap
 // first gate in scrapeMintedSetupToken. Overlapping so that a colour change
 // inside the prefix still leaves one of them whole in the raw stream.
-var setupTokenPrefixFragments = []string{"sk-ant", "k-ant-", "ant-oat", "-oat01", "oat01"}
+var setupTokenPrefixFragments = []string{"sk-ant", "k-ant-", "ant-oat", "nt-oat", "-oat"}
 
 func containsAnyFragment(raw string, fragments []string) bool {
 	for _, f := range fragments {

@@ -17,7 +17,7 @@ import (
 // $HOME/.claude/.credentials.json that the Reconnect-Claude flow writes.
 //
 // `claude setup-token` mints a long-lived (one-year) subscription OAuth token —
-// an `sk-ant-oat01…` string the CLI reads from the CLAUDE_CODE_OAUTH_TOKEN
+// an `sk-ant-oat…` string the CLI reads from the CLAUDE_CODE_OAUTH_TOKEN
 // environment variable — so a fleet on it needs one human rotation a year
 // instead of a reconnect every time the ~24d session lapses (issue #1352).
 //
@@ -142,7 +142,7 @@ const (
 
 // ClaudeSetupToken is the agentloop-managed long-lived setup-token record.
 type ClaudeSetupToken struct {
-	// Token is the raw `sk-ant-oat01…` string handed to the CLI as
+	// Token is the raw `sk-ant-oat…` string handed to the CLI as
 	// CLAUDE_CODE_OAUTH_TOKEN. It is never logged, never returned over the API
 	// and never stored anywhere but this 0600 file.
 	Token string `json:"token"`
