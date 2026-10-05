@@ -561,3 +561,33 @@ func TestRemoveStagedFilesRefusesWithoutAPredicate(t *testing.T) {
 		t.Errorf("removed %d files without a predicate", n)
 	}
 }
+
+// TestSetupTokenShapeAcceptsAnyVersion: the prefix is "sk-ant-oat", which is
+// what the CLI's own string table carries. Hardcoding a version suffix
+// ("sk-ant-oat01") is what cost a minted credential on 2026-10-05 — it rejected
+// the token the CLI had just printed, on both the mint and the paste path.
+func TestSetupTokenShapeAcceptsAnyVersion(t *testing.T) {
+	body := "-AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH_iiii-jjjj"
+
+	for _, token := range []string{
+		"sk-ant-oat01" + body,
+		"sk-ant-oat02" + body,
+		"sk-ant-oat99" + body,
+		"sk-ant-oat" + body,
+	} {
+		if err := validateSetupTokenShape(token); err != nil {
+			t.Errorf("%.14s… was rejected: %v", token, err)
+		}
+	}
+	// Still not anything: a different credential class must not pass.
+	for _, token := range []string{
+		"sk-ant-api03" + body,
+		"sk-ant-admin01" + body,
+		"sk-ant-sid01" + body,
+		"oat01" + body,
+	} {
+		if err := validateSetupTokenShape(token); err == nil {
+			t.Errorf("%.14s… was accepted as a setup-token", token)
+		}
+	}
+}

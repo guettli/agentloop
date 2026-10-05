@@ -2,7 +2,7 @@
   // "Long-lived token" card: the EXPERIMENTAL alternative to the reconnect flow
   // above it (internal/webui/claudesetuptoken.go, issue #1352).
   //
-  // `claude setup-token` mints an sk-ant-oat01… token that is valid for a year
+  // `claude setup-token` mints an sk-ant-oat… token that is valid for a year
   // and that Claude Code reads from CLAUDE_CODE_OAUTH_TOKEN, outranking the
   // subscription session in .credentials.json. That turns "reconnect whenever
   // the session lapses" into one rotation a year.
@@ -85,7 +85,7 @@
 
   async function save() {
     if (!token.trim()) {
-      fail("Paste the token `claude setup-token` printed (sk-ant-oat01…) first.");
+      fail("Paste the token `claude setup-token` printed (sk-ant-oat…) first.");
       return;
     }
     error = "";
@@ -293,14 +293,14 @@
       <h3>Or paste one you minted elsewhere</h3>
       <p class="intro small">
         Run <code>claude setup-token</code> on a machine with a browser and a
-        Claude subscription, then paste the <code>sk-ant-oat01…</code> token it
+        Claude subscription, then paste the <code>sk-ant-oat…</code> token it
         prints. This always works, even where the daemon cannot drive the CLI.
       </p>
       <div class="codebox">
         <input
           type="password"
           bind:value={token}
-          placeholder="Paste setup-token (sk-ant-oat01…)"
+          placeholder="Paste setup-token (sk-ant-oat…)"
           autocomplete="off"
           spellcheck="false"
           onkeydown={(e) => e.key === "Enter" && save()}

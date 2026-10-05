@@ -43,7 +43,7 @@ import (
 //
 // NB: this flow must drive `auth login` (the subscription sign-in that rewrites
 // claudeAiOauth with the full scope set), NOT `setup-token` — the latter mints
-// a separate long-lived `sk-ant-oat01` token for CLAUDE_CODE_OAUTH_TOKEN and
+// a separate long-lived `sk-ant-oat` token for CLAUDE_CODE_OAUTH_TOKEN and
 // never touches .credentials.json, so THIS flow's success check (which watches
 // that file) would appear to hang forever.
 //
