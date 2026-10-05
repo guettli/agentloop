@@ -1163,3 +1163,46 @@ func TestMintErrorNamesOnlyFilesThatExist(t *testing.T) {
 		t.Errorf("the error names a readable copy that was never written: %s", body)
 	}
 }
+
+// TestMintSaysSoWhenNothingCouldBeKept: when even the raw capture fails, the
+// log must not say "the terminal output was kept" and the error must not offer
+// a file. A record asserting the safety net caught something it did not is the
+// exact failure shape that cost a credential on 2026-10-05.
+func TestMintSaysSoWhenNothingCouldBeKept(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a read-only directory would not deny the write")
+	}
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	s, home := newMintServer(t, now, "goodcode", mintSuccessScreen("1 year", testSetupToken))
+
+	// A staging directory that exists but cannot be written to: the capture
+	// fails outright, which is the only way into that branch.
+	dir := agent.ClaudeStagedSetupTokenDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	logs := captureLogs(t)
+
+	if w := mintStart(t, s); w.Code != http.StatusOK {
+		t.Fatalf("start returned %d, body=%s", w.Code, w.Body.String())
+	}
+	w := mintCode(t, s, "goodcode")
+
+	if w.Code == http.StatusOK {
+		t.Fatalf("the mint reported success with no credential stored: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "was saved at") {
+		t.Errorf("the error offers a capture that was never written: %s", w.Body.String())
+	}
+	out := logs.String()
+	if !strings.Contains(out, "could not be kept") {
+		t.Errorf("the log does not say the output was lost: %s", out)
+	}
+	if strings.Contains(out, "the terminal output was kept") {
+		t.Errorf("the log claims the output was kept when it was not: %s", out)
+	}
+}
