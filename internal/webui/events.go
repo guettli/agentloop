@@ -333,9 +333,11 @@ func (p *Poller) Run(ctx context.Context) {
 // snapshot maps.
 func (p *Poller) pollOnce() {
 	// Nothing is listening: skip the sweep. This is where almost all of the
-	// daemon's allocation went. A sweep walks every issue of every loop twice
-	// (tickDashboard and tickIssuesAndRuns) and ran unconditionally every
-	// interval whether or not a browser was connected -- 85% of total
+	// daemon's allocation went. A sweep walks every issue of every loop FOUR
+	// times -- tickDashboard's three helpers (Summaries, RecentIssues,
+	// WaitingForYou) each sweep every loop, plus tickIssuesAndRuns -- and ran
+	// unconditionally every interval whether or not a browser was
+	// connected -- 85% of total
 	// allocation, measured on v0.0.591 at 2.38 GiB/min with the goroutine
 	// count showing no subscribers (issue #1452). Safe to skip because the
 	// tick functions have no effect beyond publishing and maintaining these

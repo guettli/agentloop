@@ -138,7 +138,24 @@ func openMigrated(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := warnOnUnscopedRows(db, path); err != nil {
+		// Close first: every other error path in this function does, and
+		// leaking the handle here leaks the file lock with it.
+		_ = db.Close()
 		return nil, err
+	}
+	// The planner had NO statistics in production: sqlite_stat1 did not exist,
+	// so every index choice was a guess from row-count heuristics. Verified on
+	// the live file that it mattered -- PRNumberByBranch ignored the
+	// prs_head_branch index it already had and seeked on the loop prefix
+	// instead, and picked up the index as soon as ANALYZE had run.
+	//
+	// PRAGMA optimize rather than a bare ANALYZE: it only re-analyses tables
+	// whose stats are missing or stale, so it is cheap enough to run on every
+	// open and keeps working as the data grows. Advisory -- a failure here
+	// costs query plans, not correctness, so it is logged and not returned.
+	if _, err := db.Exec(`PRAGMA optimize`); err != nil {
+		slog.Warn("forgemirror: PRAGMA optimize failed; query plans may be chosen without statistics",
+			"component", "forgemirror", "path", path, "err", err)
 	}
 	if had < 5 {
 		// Deliberately NOT fatal. This fills a cosmetic one-line preview, but
