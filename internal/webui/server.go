@@ -556,6 +556,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/claude-auth/setup-token", s.handleClaudeSetupToken)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token/start", s.handleClaudeSetupTokenMintStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/setup-token/code", s.handleClaudeSetupTokenMintCode)
+	s.mux.HandleFunc("GET /api/v1/claude-auth/setup-token/captures", s.handleClaudeSetupTokenCaptures)
+	s.mux.HandleFunc("GET /api/v1/claude-auth/setup-token/captures/{name}", s.handleClaudeSetupTokenCapture)
 
 	// Gemini reconnect: hand-registered exact paths (not codegen'd), mirroring
 	// claude-auth. Gemini has no scriptable OAuth, so this manages the API key

@@ -1136,10 +1136,25 @@ Two mechanisms make that safe, and a third makes a failure recoverable.
   generation, so the failing case is free. Nothing becomes the fleet credential
   without that answer — which is also what catches a token the capture read
   short, since no amount of rendering can detect a stream that stopped mid-token.
+- **Nothing searches the stream before rendering it.** The renderer places the
+  token's cells with cursor motion, so the token can be complete on screen while
+  appearing nowhere in the byte stream in any flattening. A pre-render text gate
+  looking for the prefix is what discarded a minted credential on 2026-10-05 --
+  the capture written by that very failure rendered the token perfectly. The
+  poll loop throttles on the buffer having grown, never on its content, and the
+  cleanup that removes staged copies of a live credential renders too.
+- **A capture is readable without shell access.**
+  `GET /api/v1/claude-auth/setup-token/captures` lists them and
+  `.../captures/<name>` returns one as the screen the CLI drew, plain text, to
+  an authenticated operator. Recovering the 2026-10-05 capture took root SSH to
+  the node and a hand-written script; a safety net the operator cannot reach is
+  not one. The failure message names that URL.
 - **The token's prefix is `sk-ant-oat`, matched the way the CLI matches it.**
   `sk-ant-oat01` was assumed when the feature shipped and never checked against
-  a real token; on 2026-10-05 the CLI printed one that matched nothing, so the
-  mint path could not read it and the paste path would have refused it too. Two
+  a real token. (A recovered capture later showed a real token DOES start
+  `sk-ant-oat01-`, so that constant was not what broke the mint — see the
+  pre-render gate above. Matching the CLI's own way is still the right rule: it
+  does not pin the digits, and neither should this.) Two
   artifacts in the binary settle it: its own predicate is digit-agnostic
   (`(e)=>e.startsWith("sk-ant-oat")`), while its own secret-detector rule shows
   the structure, `sk-ant-(?:oat|ort)\d{2}-[\w-]{20,}` — so two digits really are

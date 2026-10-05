@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -133,8 +134,17 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 	// a request inside the 200ms poll loop would burn the code deadline.
 	var staged agent.ClaudeSetupToken
 	var stagedPath string
+	// lastRendered throttles the screen replay: awaitCode polls five times a
+	// second and a render is ~18ms, but a buffer that has not grown cannot have
+	// gained a token. Throttling on LENGTH rather than on content is the point --
+	// any content test before the render is what lost a credential (#1456).
+	lastRendered := -1
 	if err := c.awaitCode(sess, code, func() (bool, error) {
 		out := sess.snapshot()
+		if len(out) == lastRendered {
+			return false, nil
+		}
+		lastRendered = len(out)
 		token := scrapeMintedSetupToken(out)
 		if token == "" {
 			return false, nil
@@ -210,13 +220,18 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 		// a safety net becomes false hope. (Deriving it and calling os.Stat is
 		// not enough either -- a directory at that path passes a stat.)
 		if sidecar == "" {
-			return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s; "+
-				"if it shows a token, paste it into the Long-lived token card and the credential "+
-				"is not lost", err, capture)
+			return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was kept. Read it at "+
+				"/api/v1/claude-auth/setup-token/captures/%s and, if it shows a token, paste that "+
+				"into the Long-lived token card; the credential is not lost. (On the leader: %s.)",
+				err, filepath.Base(capture), capture)
 		}
-		return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was saved at %s, "+
-			"with a readable copy at %s; if it shows a token, paste it into the Long-lived "+
-			"token card and the credential is not lost", err, capture, sidecar)
+		// The URL matters more than the paths: the files are on the leader's data
+		// volume, and recovering the 2026-10-05 capture took root SSH to the node
+		// — which an operator on a phone does not have.
+		return claudeAuthStatus{}, fmt.Errorf("%w — whatever the CLI printed was kept. Read it at "+
+			"/api/v1/claude-auth/setup-token/captures/%s and, if it shows a token, paste that into "+
+			"the Long-lived token card; the credential is not lost. (On the leader: %s, with a "+
+			"readable copy at %s.)", err, filepath.Base(capture), capture, sidecar)
 	}
 
 	if err := c.promoteStagedSetupToken(staged, stagedPath); err != nil {
@@ -230,23 +245,6 @@ func (c *claudeAuth) SubmitSetupTokenMintCode(code string) (claudeAuthStatus, er
 // says it ends — which is the point of replaying the stream rather than
 // pattern-matching it.
 var mintedTokenOnScreenRE = regexp.MustCompile(`(` + setupTokenPrefix + `[A-Za-z0-9_-]*)`)
-
-// setupTokenPrefixFragments are overlapping pieces of the prefix, for the cheap
-// first gate in scrapeMintedSetupToken. Overlapping so that a colour change
-// inside the prefix still leaves one of them whole in the raw stream --
-// TestPrefixFragmentsCoverEverySplit holds them to the constant, because
-// nothing else does: change setupTokenPrefix and these literals go stale with
-// no compile error.
-var setupTokenPrefixFragments = []string{"sk-ant", "k-ant-", "ant-oat", "nt-oat", "-oat"}
-
-func containsAnyFragment(raw string, fragments []string) bool {
-	for _, f := range fragments {
-		if strings.Contains(raw, f) {
-			return true
-		}
-	}
-	return false
-}
 
 // promoteStagedSetupToken verifies a staged token and makes it the credential
 // the fleet authenticates with.
@@ -323,24 +321,21 @@ func (c *claudeAuth) promoteStagedSetupToken(rec agent.ClaudeSetupToken, stagedP
 // replay already has right. The first paint of a token row omits nothing (the
 // cells were blank), and every repaint can only leave correct cells untouched.
 func scrapeMintedSetupToken(raw string) string {
-	// Two gates before the expensive part, because awaitCode polls five times a
-	// second for up to ninety seconds over a buffer that only grows.
+	// NO TEXT SEARCH BEFORE THE RENDER. That gate cost the operator a third
+	// minted credential on 2026-10-05.
 	//
-	// normalizePtyText is a regexp rewrite plus a rune-by-rune rebuild: measured
-	// 0.9ms on 5KB and 44ms on 200KB, which is not a gate, it is the cost. So a
-	// plain substring scan comes first, over overlapping fragments of the prefix
-	// rather than the prefix itself, since the renderer can split the prefix with
-	// a colour change. Two escapes placed just so would still defeat all five
-	// fragments; what makes that unreachable is that the buffer is cumulative and
-	// the FIRST paint of the token row elides nothing. If the session buffer is
-	// ever capped or rotated, this gate -- and the diagnosis -- start missing
-	// tokens, so cap it with care.
-	if !containsAnyFragment(raw, setupTokenPrefixFragments) {
-		return ""
-	}
-	if !strings.Contains(normalizePtyText(raw), setupTokenPrefix) {
-		return ""
-	}
+	// It looked for the prefix in the stream, flattened, before rendering. But
+	// the renderer writes the token's cells OUT OF ORDER -- it positions with
+	// cursor motion -- so "sk-ant-oat" need not appear contiguously anywhere in
+	// the bytes, in any flattening, while the screen shows it perfectly. The
+	// capture written on that failure proved it: its rendered sidecar read
+	// "sk-ant-oat01-G…", 108 characters, from the same buffer the gate had just
+	// declared tokenless.
+	//
+	// Any cheap pre-filter over the stream has that flaw: the only thing that
+	// knows what the screen says is the screen. awaitCode's poll loop throttles
+	// instead on the buffer having GROWN, which cannot hide a token, and a render
+	// of ptyCols x ptyRows costs ~18ms.
 	screen := newVTScreen(ptyCols, ptyRows)
 	screen.write(raw)
 	if len(screen.unapplied) != 0 {
@@ -376,15 +371,13 @@ func scrapeMintedSetupToken(raw string) string {
 // the ordinary failure and needs no extra record.
 func mintScrapeDiagnosis(raw string) []any {
 	normalized := normalizePtyText(raw)
-	if !strings.Contains(raw, setupTokenPrefix) && !strings.Contains(normalized, setupTokenPrefix) {
-		return nil
-	}
 	screen := newVTScreen(ptyCols, ptyRows)
 	screen.write(raw)
 	lines := screen.lines()
 
 	diag := []any{
 		"prefix_in_raw", strings.Contains(raw, setupTokenPrefix),
+		"prefix_in_normalized", strings.Contains(normalized, setupTokenPrefix),
 		"raw_run_len", tokenRunLen(raw),
 		"normalized_run_len", tokenRunLen(normalized),
 		"unapplied_sequences", strings.Join(screen.unapplied, ","),

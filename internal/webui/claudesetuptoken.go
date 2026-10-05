@@ -396,5 +396,21 @@ func holdsTokenInTerminalOutput(content, token string) bool {
 	if strings.Contains(content, token) {
 		return true
 	}
-	return strings.Contains(normalizePtyText(content), token)
+	if strings.Contains(normalizePtyText(content), token) {
+		return true
+	}
+	// And the render, because a flat search over terminal output cannot see a
+	// token the renderer wrote out of order with cursor motion. That is not
+	// hypothetical: the capture of the 2026-10-05 mint held the credential in
+	// exactly that form, so this function reported "no token" and the raw .pty
+	// holding a now-live credential survived cleanup. The screen is the only
+	// thing that knows what the screen says.
+	screen := newVTScreen(ptyCols, ptyRows)
+	screen.write(content)
+	for _, line := range screen.lines() {
+		if strings.Contains(line, token) {
+			return true
+		}
+	}
+	return false
 }
