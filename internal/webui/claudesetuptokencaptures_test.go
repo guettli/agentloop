@@ -220,4 +220,43 @@ func TestCaptureReadRefusesAnOversizedFile(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "limit") {
 		t.Errorf("the error does not explain the limit: %s", w.Body.String())
 	}
+	// The reason describes the file; it must not hand out the leader's paths.
+	if strings.Contains(w.Body.String(), agent.ClaudeStagedSetupTokenDir(home)) {
+		t.Errorf("the error echoes an absolute leader path: %s", w.Body.String())
+	}
+}
+
+// TestCaptureReadDoesNotEchoFilesystemErrors: a PathError carries the leader's
+// absolute path. Only reasons that describe the FILE — too large, not a regular
+// file — are for the operator; everything else belongs in the log.
+func TestCaptureReadDoesNotEchoFilesystemErrors(t *testing.T) {
+	s, home := newSetupTokenServer(t, time.Now())
+	dir := agent.ClaudeStagedSetupTokenDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "capture-66666666T000000Z.pty"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: an unreadable file would still be readable")
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/claude-auth/setup-token/captures/"+name, "")
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", w.Code)
+	}
+	if strings.Contains(w.Body.String(), dir) || strings.Contains(w.Body.String(), "permission denied") {
+		t.Errorf("the body echoes the filesystem error: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "could not read that capture") {
+		t.Errorf("the body does not say what happened: %s", w.Body.String())
+	}
 }

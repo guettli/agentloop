@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -110,7 +111,13 @@ func (s *Server) handleClaudeSetupTokenCapture(w http.ResponseWriter, r *http.Re
 		}
 		slog.Error("could not read a staged capture", "component", "webui", "subsystem", "claude-auth",
 			"capture", name, "reason", redact(err.Error()))
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		var rejected captureRejected
+		if errors.As(err, &rejected) {
+			writeJSONError(w, http.StatusBadRequest, rejected.Error())
+			return
+		}
+		// Not echoed: a PathError carries the leader's absolute path.
+		writeJSONError(w, http.StatusInternalServerError, "could not read that capture")
 		return
 	}
 	// Logged so that handing out a credential is never silent.
@@ -148,6 +155,13 @@ func (s *Server) capturesDir(w http.ResponseWriter) (string, bool) {
 // of CPU and gigabytes of churn per request.
 const maxServedCaptureBytes = 1 << 20
 
+// captureRejected is a reason the operator should be shown: it describes the
+// file, not the filesystem. Anything else -- a PathError carrying the leader's
+// absolute path, a permission problem -- is logged and answered generically.
+type captureRejected struct{ msg string }
+
+func (e captureRejected) Error() string { return e.msg }
+
 // readCaptureFile reads a capture without following a symlink and without
 // trusting its size. The anchored name pattern is the only other boundary on
 // this directory, and a symlink planted there would otherwise be served
@@ -164,11 +178,12 @@ func readCaptureFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+		return nil, captureRejected{fmt.Sprintf("%s is not a regular file", filepath.Base(path))}
 	}
 	if info.Size() > maxServedCaptureBytes {
-		return nil, fmt.Errorf("that capture is %d bytes, over the %d-byte limit this endpoint renders",
-			info.Size(), maxServedCaptureBytes)
+		return nil, captureRejected{fmt.Sprintf(
+			"that capture is %d bytes, over the %d-byte limit this endpoint renders",
+			info.Size(), maxServedCaptureBytes)}
 	}
 	return io.ReadAll(io.LimitReader(f, maxServedCaptureBytes))
 }

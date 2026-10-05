@@ -214,8 +214,17 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 		return claudeAuthStatus{}, err
 	}
 
+	// The status is taken under the SAME lock as the store: statusLocked exists
+	// so a writer does not drop and retake the mutex, "which would let a
+	// concurrent write report a state neither call made" -- and a routed DELETE
+	// landing in that window would make a successful paste answer
+	// connected:false. The staged sweep still happens outside the lock, below.
 	c.mu.Lock()
 	storeErr := agent.WriteClaudeSetupToken(c.home, rec)
+	var st claudeAuthStatus
+	if storeErr == nil {
+		st = c.statusLocked()
+	}
 	c.mu.Unlock()
 	if storeErr != nil {
 		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", storeErr)
@@ -232,7 +241,7 @@ func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, e
 	// are what an operator needs in the log.
 	slog.Info("verified and stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
 		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
-	return c.Status(), nil
+	return st, nil
 }
 
 // verifyPastedSetupToken proves a pasted token works before it is stored. The

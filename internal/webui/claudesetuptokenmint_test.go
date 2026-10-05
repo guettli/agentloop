@@ -1192,7 +1192,9 @@ func TestMintSaysSoWhenNothingCouldBeKept(t *testing.T) {
 // the stream cannot stand in for the render -- which is what the 2026-10-05
 // capture proved when its sidecar rendered "sk-ant-oat01-G…" from a buffer the
 // gate had just declared tokenless. A capture of a real success screen would be
-// the better fixture; getting one costs a consent and a credential.
+// the better fixture; getting one costs a consent and a credential. If a future
+// rotation ever produces one, keep it: internal/webui/testdata/ is where it
+// belongs, with a .screen.txt oracle beside it like startup.bin and error.bin.
 func mintSuccessScreenOutOfOrder(token string) string {
 	// The split falls INSIDE the prefix: "sk-ant" is written last, and
 	// everything from "-oat01…" onwards first. Flattened in stream order the
