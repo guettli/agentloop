@@ -168,8 +168,16 @@ count:
 # gate effectiveness: fraction of poll cycles that skipped the sweep
 rate(agentloop_webui_sweep_skipped_total[1h])
   / (rate(agentloop_webui_sweep_skipped_total[1h])
-     + rate(agentloop_webui_sweep_duration_seconds_count{sweep="issues"}[1h]))
+     + sum without(sweep) (
+         rate(agentloop_webui_sweep_duration_seconds_count{sweep="issues"}[1h])))
 ```
+
+The `sum without(sweep)` is not decoration. `sweep_skipped_total` carries no
+`sweep` label while `sweep_duration_seconds_count` does, and a binary operator
+only pairs samples whose label sets match exactly -- so without it the
+expression matches nothing and returns **no data**, which on a dashboard is
+indistinguishable from "the gate never engages". Verified against production:
+the bare form returns nothing, this form returns 0.995.
 
 The `{sweep="issues"}` filter is load-bearing and the denominator must not be a
 `sum()` over both labels. A non-skipped cycle records *two* duration
