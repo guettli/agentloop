@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -176,6 +177,10 @@ type Poller struct {
 	Broker   *Broker
 	Now      func() time.Time
 	Interval time.Duration
+
+	// Metrics, when non-nil, receives the sweep instruments. Nil-tolerant via
+	// Poller.metrics(), so tests that build a Poller directly need not set it.
+	Metrics *metrics.Registry
 
 	// RateLimits, when non-nil, is polled alongside Data so the SPA's
 	// global rate-limit banner appears (and clears) within one poll
@@ -337,7 +342,8 @@ func (p *Poller) pollOnce() {
 	// snapshots: verified that none of them writes, deletes or mutates state
 	// anywhere else, and that LatestDashboard is the only Poller snapshot
 	// served over REST.
-	if p.Broker.Subscribers() == 0 {
+	subs := p.Broker.Subscribers()
+	if subs == 0 {
 		// That one exception: tickDashboard's snapshot backs the REST
 		// GetDashboard short-circuit (issue #908), and WarmDashboard exists so
 		// the first request after startup does not pay a live directory scan
@@ -349,8 +355,13 @@ func (p *Poller) pollOnce() {
 			p.idleDashboardAt = now
 		}
 		p.snapshotsStale = true
+		// Makes the gate auditable from VictoriaMetrics instead of by eyeballing
+		// a goroutine count, which is how its premise was checked in production
+		// the first time (issue #1452).
+		p.metrics().RecordSweepSkipped(subs)
 		return
 	}
+	p.metrics().RecordSubscribers(subs)
 	p.idleDashboardAt = time.Time{}
 	if p.snapshotsStale {
 		// Catching up after an idle stretch. Per-issue events are coalesced to
@@ -466,7 +477,22 @@ func (p *Poller) tickRateLimits(now time.Time) {
 // (issue #755) piggy-backs on this event: any movement in the recent-issues
 // list — a new run starting, an issue's wait state flipping — makes the
 // diffed JSON differ, so the strip refreshes without a dedicated event.
+// metrics returns the registry or nil; every recorder is nil-tolerant, so
+// callers need no guard.
+func (p *Poller) metrics() *metrics.Registry {
+	if p.Metrics == nil {
+		return nil
+	}
+	return p.Metrics
+}
+
 func (p *Poller) tickDashboard(now time.Time) {
+	sweepStart := time.Now()
+	// Duration only, no issue count: this sweep's walk happens inside the Data
+	// helpers (Summaries / RecentIssues / WaitingForYou), so the count is
+	// attributed to the "issues" sweep rather than invented here. Reporting a
+	// permanent zero would read as "walked nothing".
+	defer func() { p.metrics().RecordSweep("dashboard", time.Since(sweepStart), 0) }()
 	// See Data.Summaries for the instrumentation rationale (issue #908):
 	// the per-tick cost is what steady-state dashboard latency is measured
 	// against, so it needs its own knob independent of the request path.
@@ -624,6 +650,9 @@ func issueFingerprint(view apiv1.IssueView, mirrorFetchedAt, metaDir string) []b
 // latest run of each issue (which is what the SPA's accordion shows on first
 // paint); older runs do not move, so polling them is wasted work.
 func (p *Poller) tickIssuesAndRuns(now time.Time) {
+	sweepStart := time.Now()
+	sweepIssues := 0
+	defer func() { p.metrics().RecordSweep("issues", time.Since(sweepStart), sweepIssues) }()
 	loops, err := p.Data.Loops()
 	if err != nil {
 		return
@@ -633,6 +662,7 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 		if err != nil {
 			continue
 		}
+		sweepIssues += len(issues)
 		ciGates := p.Data.ciGatesFor(lv.Name)
 		agentLabels := p.Data.agentLabelsForLoop(lv.Name)
 		for _, iv := range issues {

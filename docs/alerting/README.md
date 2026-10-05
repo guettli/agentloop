@@ -87,3 +87,59 @@ The one thing a metric cannot carry is the per-issue title and URL: the
 points you at the repo's NeedSupervisor issue list rather than a specific issue.
 When that link matters, keep a shoutrrr URL configured alongside the metric
 alert.
+
+## Diagnostic series (not alerts)
+
+These exist to answer performance questions from VictoriaMetrics instead of by
+exec-ing into the pod. They are deliberately *not* alert sources — nothing here
+has a sensible threshold — but every one is a number that had to be obtained by
+hand during the work in guettli/agentloop#1452, which is why it is now exported.
+
+### Go runtime
+
+| Series | Use |
+| --- | --- |
+| `agentloop_go_allocated_total` | `rate()` is the **allocation rate** — the churn signal. Diagnosing #1452 meant computing this by dividing `TotalAlloc` from a pprof dump by the pod's uptime, twice, to tell "the fix contained the symptom" (2.38 GiB/min unchanged) from "the fix worked" (0.64 GiB/min after the subscriber gate). |
+| `agentloop_go_freed_total` | With `allocated_total`, bounds live growth. |
+| `agentloop_go_heap_live` / `agentloop_go_sys` | Live set vs mapped footprint. The *gap* is the diagnosis: 422 MiB mapped against 38 MiB live meant unreturned spans and a scavenger question, not a leak and not GC failing to keep up. |
+| `agentloop_go_gc_cpu_seconds_total` | `rate()` is the GC CPU fraction. Used to show the `GOMEMLIMIT` change cost ~0.6% CPU rather than causing a death spiral. |
+| `agentloop_go_goroutines` | Cheap leak smell test. |
+| `agentloop_go_memory_limit` | `GOMEMLIMIT` in bytes (0 = unset), so usage reads as a *fraction of the limit* on one graph rather than against a number remembered from the manifest. |
+
+A useful pair of queries:
+
+```promql
+# allocation rate, the single best "is this process churning" number
+rate(agentloop_go_allocated_total[5m])
+
+# how close to GOMEMLIMIT, which is what actually precedes an OOM kill
+agentloop_go_heap_live / agentloop_go_memory_limit
+```
+
+### Web-UI event sweep
+
+The SSE poller walks every issue of every loop and was **85% of the daemon's
+total allocation**, entirely invisible as a metric — it had to be found in a
+pprof alloc profile and its fix verified the same way.
+
+| Series | Use |
+| --- | --- |
+| `agentloop_webui_sweep_duration_seconds` | Cost of one sweep, labelled `sweep="dashboard"\|"issues"`. The `dashboard` sweep reports duration only; its issue walk happens inside the `Data` helpers, so the count is attributed to `issues` rather than invented. |
+| `agentloop_webui_sweep_issues_total` | Issues walked. Divided by the sweep count, gives issues-per-sweep. |
+| `agentloop_webui_sweep_skipped_total` | Sweeps skipped because nobody was subscribed. |
+| `agentloop_webui_sse_subscribers` | Live SSE subscribers. |
+
+The last two make the subscriber gate **auditable**. Its whole premise is
+"nobody is watching, so skip the sweep", and the only way that premise was
+checked in production the first time was by eyeballing a goroutine count:
+
+```promql
+# gate effectiveness: near 1 means the sweep is usually skipped
+rate(agentloop_webui_sweep_skipped_total[1h])
+  / (rate(agentloop_webui_sweep_skipped_total[1h])
+     + sum(rate(agentloop_webui_sweep_duration_seconds_count[1h])))
+```
+
+A ratio near zero with `sse_subscribers > 0` is not a bug — it is the
+all-or-nothing-on-tab-presence property of the gate (one logged-in tab anywhere
+restores the full cost), now measurable instead of argued.

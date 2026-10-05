@@ -358,9 +358,10 @@ func (s *Server) Broker() *Broker { return s.broker }
 // Poller.
 func (s *Server) newPoller() *Poller {
 	p := &Poller{
-		Data:   s.cfg.Data,
-		Broker: s.broker,
-		Now:    s.now,
+		Data:    s.cfg.Data,
+		Broker:  s.broker,
+		Now:     s.now,
+		Metrics: s.cfg.Metrics,
 	}
 	if s.cfg.RateLimits != nil {
 		p.RateLimits = rateLimitsAdapter{tracker: s.cfg.RateLimits, mapper: s.rateLimitsView}

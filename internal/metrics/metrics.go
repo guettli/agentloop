@@ -254,6 +254,25 @@ type Registry struct {
 	// so alert on the specific *_preflight_failed kinds, not on "other".)
 	runFailures metric.Int64Counter
 
+	// Event-sweep instruments. The web UI's SSE poller walks every issue of
+	// every loop and was 85% of the daemon's total allocation; none of that was
+	// visible as a metric, so it had to be found in a pprof alloc profile and
+	// its fix verified the same way (guettli/agentloop#1452).
+	//
+	// sweepDuration / sweepIssues answer "what does a sweep cost and over how
+	// many issues", which is the thing the remaining work on #1452 is trying to
+	// reduce. sweepSkipped and sseSubscribers together make the subscriber gate
+	// auditable: the gate's whole premise is "nobody is watching, so skip", and
+	// the only way to check that premise held in production was to eyeball a
+	// goroutine count. A skip ratio near 1 with zero subscribers is the gate
+	// working; a skip ratio near 0 means something holds a stream open and the
+	// saving is not being realised -- which is exactly the all-or-nothing-on-tab
+	// -presence caveat, now measurable instead of argued.
+	sweepDuration  metric.Float64Histogram
+	sweepIssues    metric.Int64Counter
+	sweepSkipped   metric.Int64Counter
+	sseSubscribers metric.Int64Gauge
+
 	// forgemirror + webhook instruments, incremented continuously by the
 	// Reconciler / mirror / webhook receiver rather than folded in per tick.
 	forgeReconcile      metric.Int64Counter
@@ -335,6 +354,7 @@ func NewRegistry() *Registry {
 	mp := sdkmetric.NewMeterProvider(opts...)
 	otel.SetMeterProvider(mp)
 	m := mp.Meter(scopeName)
+	registerGoRuntime(m)
 
 	r := &Registry{
 		promReg:     promReg,
@@ -347,6 +367,15 @@ func NewRegistry() *Registry {
 		tickErrors:   int64Counter(m, "agentloop.tick.errors", "Ticks that returned a non-nil error."),
 		tickDuration: secondsHistogram(m, "agentloop.tick.duration", "Wall-clock duration of a tick.", tickDurationBuckets),
 		tickFinish:   int64Gauge(m, "agentloop.tick.last_finish_timestamp", "Unix time of the most recent tick completion. Alert on time() - this.", "s"),
+
+		sweepDuration: secondsHistogram(m, "agentloop.webui.sweep.duration",
+			"Wall-clock duration of one web-UI event sweep over a loop's issues. Labelled by sweep (dashboard|issues).", tickDurationBuckets),
+		sweepIssues: int64Counter(m, "agentloop.webui.sweep.issues",
+			"Issues walked by web-UI event sweeps. rate() divided by the sweep rate gives issues-per-sweep."),
+		sweepSkipped: int64Counter(m, "agentloop.webui.sweep.skipped",
+			"Event sweeps skipped because no SSE subscriber was connected. Compare with sweep.duration count: a high ratio is the subscriber gate paying off."),
+		sseSubscribers: int64Gauge(m, "agentloop.webui.sse.subscribers",
+			"Currently connected SSE subscribers. The subscriber gate skips the sweep at zero, so this is what says whether the gate can engage at all.", ""),
 
 		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
 		reviewerHold:         int64Gauge(m, "agentloop.reviewer_hold", "1 while the loop's review lane is parked because the reviewing agent cannot start at all. A parked lane escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
@@ -754,4 +783,45 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 	// tick after the last escalation clears rather than sticking at its peak.
 	r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
 	r.reviewerHold.Record(ctx, int64(snap.ReviewerHold), loop)
+}
+
+// RecordSweep records one completed web-UI event sweep: which sweep it was
+// ("dashboard" or "issues"), how long it took and how many issues it walked.
+//
+// Exists because the sweep was 85% of the daemon's allocation and entirely
+// invisible: it had to be found in a pprof alloc profile and its fix verified
+// the same way. Nil-tolerant so webui can call it unconditionally.
+func (r *Registry) RecordSweep(sweep string, d time.Duration, issues int) {
+	if r == nil {
+		return
+	}
+	ctx := context.Background()
+	attrs := metric.WithAttributes(attribute.String("sweep", sweep))
+	r.sweepDuration.Record(ctx, d.Seconds(), attrs)
+	if issues > 0 {
+		r.sweepIssues.Add(ctx, int64(issues), attrs)
+	}
+}
+
+// RecordSweepSkipped records one sweep skipped for want of a subscriber, and
+// the current subscriber count. Both together make the gate auditable: the
+// premise is "nobody is watching", and before this the only way to check it in
+// production was to eyeball a goroutine count.
+func (r *Registry) RecordSweepSkipped(subscribers int) {
+	if r == nil {
+		return
+	}
+	ctx := context.Background()
+	r.sweepSkipped.Add(ctx, 1)
+	r.sseSubscribers.Record(ctx, int64(subscribers))
+}
+
+// RecordSubscribers records the live SSE subscriber count on a sweep that was
+// NOT skipped, so the gauge reflects reality in both branches rather than only
+// going to zero.
+func (r *Registry) RecordSubscribers(n int) {
+	if r == nil {
+		return
+	}
+	r.sseSubscribers.Record(context.Background(), int64(n))
 }
