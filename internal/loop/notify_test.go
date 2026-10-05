@@ -209,3 +209,42 @@ func TestRunNilNotifierIsNoop(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+// TestNeedSupervisorLevelCountsOnlyOpenIssues: the gauge feeds an Alertmanager
+// rule for "an escalation is outstanding", and a closed issue is not one. It
+// used to count every issue that had ever carried the label, so it never
+// returned to zero — measured in prod at 72 on a repo with no open escalations
+// (#1474).
+func TestNeedSupervisorLevelCountsOnlyOpenIssues(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	f.add(2, "guettli", "closed", SupervisorLabel)
+	f.add(3, "guettli", "closed", SupervisorLabel)
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := r.stats.needSupervisor; got != 1 {
+		t.Errorf("needSupervisor = %d, want 1 (the open one)", got)
+	}
+	// And a closed escalation must not raise a notification either.
+	for _, c := range n.calls {
+		if strings.Contains(c.title, "#2") || strings.Contains(c.title, "#3") {
+			t.Errorf("notified about a closed escalation: %q", c.title)
+		}
+	}
+
+	// Closing the last open one must take the gauge to zero, which is the whole
+	// point: an alert on it has to be able to clear.
+	f.issues[1].State = "closed"
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	if got := r.stats.needSupervisor; got != 0 {
+		t.Errorf("needSupervisor = %d after everything closed, want 0", got)
+	}
+}

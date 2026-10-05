@@ -32,7 +32,12 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	if r.Notifier == nil {
 		return nil
 	}
-	issues, err := r.Tracker.ListIssuesByLabel(ctx, SupervisorLabel, false)
+	// openOnly: a CLOSED issue is not an outstanding escalation. Passing false
+	// here counted every issue that had ever carried the label, so the gauge
+	// below could never fall back to zero -- measured 2026-10-05 at 72 on a repo
+	// with ZERO open escalations, against 74 closed ones (#1474). It also meant a
+	// closed-but-labelled issue could still raise a notification.
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, SupervisorLabel, true)
 	if err != nil {
 		return fmt.Errorf("list %q: %w", SupervisorLabel, err)
 	}
@@ -40,6 +45,10 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	// Alertmanager can page on outstanding escalations without shoutrrr (see
 	// docs/alerting). The scheduler always wires a notifier — a no-op one when no
 	// URLs are configured — so this runs for Alertmanager-only setups too.
+	//
+	// The level is OPEN escalations, which is what "outstanding" means: a gauge
+	// that counts closed ones never returns to zero, so an alert on it fires for
+	// ever and the number in the tick log reads as a backlog that is not there.
 	r.stats.needSupervisor = len(issues)
 	seen := map[int]bool{}
 	var errs []error

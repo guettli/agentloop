@@ -98,10 +98,13 @@ type tickStats struct {
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
 
-	// needSupervisor is the number of issues observed carrying SupervisorLabel
-	// this tick. Unlike supervisorNotified it is a level, not a delta: it feeds
-	// the agentloop_issues_need_supervisor gauge so Alertmanager can page while
-	// any escalation is outstanding (see docs/alerting).
+	// needSupervisor is the number of OPEN issues observed carrying
+	// SupervisorLabel this tick. Unlike supervisorNotified it is a level, not a
+	// delta: it feeds the agentloop_issues_need_supervisor gauge so Alertmanager
+	// can page while any escalation is outstanding (see docs/alerting).
+	//
+	// Open-only is load-bearing. It used to count closed issues too, so the gauge
+	// never returned to zero and an alert on it would fire permanently (#1474).
 	needSupervisor int
 
 	// supervisorRepliesPosted counts NeedSupervisor issues for which the
