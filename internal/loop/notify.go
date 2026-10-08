@@ -14,16 +14,19 @@ import (
 // supervisorNotifiedKey is the per-issue meta key set once a notification has
 // been delivered for the issue's current sojourn in SupervisorLabel. It lets
 // notifySupervisor dedupe across ticks so a long-standing escalated issue is
-// announced exactly once. The key is cleared as soon as the issue leaves
-// SupervisorLabel so a future failure notifies again.
+// announced exactly once. The key is cleared as soon as the issue stops being
+// an OPEN issue carrying SupervisorLabel -- the label is removed, or the issue
+// is closed -- so a future escalation notifies again. Reopening a closed,
+// still-labelled issue therefore re-announces it, which is the right call: it
+// is an outstanding escalation again.
 const supervisorNotifiedKey = "supervisor-notified"
 
 // notifySupervisor runs once per tick after every prompt has been processed.
-// It walks issues carrying SupervisorLabel and sends a notification for each
-// one we have not yet announced (regardless of whether agentloop applied the
-// label itself or a human did so manually). Issues that have left the label
-// since the last tick get their dedupe state cleared so the next escalation
-// triggers a fresh notification.
+// It walks OPEN issues carrying SupervisorLabel and sends a notification for
+// each one we have not yet announced (regardless of whether agentloop applied
+// the label itself or a human did so manually). Issues that have left that set
+// since the last tick -- label removed or issue closed -- get their dedupe
+// state cleared so the next escalation triggers a fresh notification.
 //
 // Notification failures are logged but never returned: an unreachable SMTP
 // server must not derail the tick. The dedupe key is only written after a
@@ -32,7 +35,12 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	if r.Notifier == nil {
 		return nil
 	}
-	issues, err := r.Tracker.ListIssuesByLabel(ctx, SupervisorLabel, false)
+	// openOnly: a CLOSED issue is not an outstanding escalation. Passing false
+	// here counted every issue that had ever carried the label, so the gauge
+	// below could never fall back to zero -- measured 2026-10-05 at 72 on a repo
+	// with ZERO open escalations, against 74 closed ones (#1474). It also meant a
+	// closed-but-labelled issue could still raise a notification.
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, SupervisorLabel, true)
 	if err != nil {
 		return fmt.Errorf("list %q: %w", SupervisorLabel, err)
 	}
@@ -40,6 +48,10 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	// Alertmanager can page on outstanding escalations without shoutrrr (see
 	// docs/alerting). The scheduler always wires a notifier — a no-op one when no
 	// URLs are configured — so this runs for Alertmanager-only setups too.
+	//
+	// The level is OPEN escalations, which is what "outstanding" means: a gauge
+	// that counts closed ones never returns to zero, so an alert on it fires for
+	// ever and the number in the tick log reads as a backlog that is not there.
 	r.stats.needSupervisor = len(issues)
 	seen := map[int]bool{}
 	var errs []error
@@ -80,9 +92,13 @@ func (r *Runner) notifySupervisorOne(ctx context.Context, issue forges.Issue) er
 }
 
 // clearStaleSupervisorMarks drops the dedupe key from every meta directory
-// whose issue is no longer in SupervisorLabel. Without this a human moving an
-// issue back to an InputLabel and then back to SupervisorLabel later would
-// silently skip the second notification.
+// whose issue is no longer an open issue carrying SupervisorLabel. Without
+// this a human moving an issue back to an InputLabel and then back to
+// SupervisorLabel later would silently skip the second notification.
+//
+// stillFlagged comes from the open-only listing, so closing a labelled issue
+// also clears the mark. That is deliberate: a closed escalation is finished,
+// and if it is reopened it is outstanding again and worth announcing.
 func (r *Runner) clearStaleSupervisorMarks(stillFlagged map[int]bool) error {
 	numbers, err := listMetaIssueNumbers(r.IssuesDir)
 	if err != nil {

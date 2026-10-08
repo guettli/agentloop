@@ -2225,8 +2225,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// not counted here. Count failures by kind so an alert can fire on a class
 		// of runs failing the same way — e.g. a worker-side preflight that dies
 		// every run yet moves no other alertable series (finished_fail lacks the
-		// kind, dispatch_failures fires only pre-Pod, need_supervisor sits at a
-		// standing level). r.Metrics may be nil (see the field doc); guard like the
+		// kind, dispatch_failures fires only pre-Pod, need_supervisor carries no
+		// error_kind). r.Metrics may be nil (see the field doc); guard like the
 		// other call sites even though IncRunFailure also tolerates a nil receiver.
 		if runErrorKind != "" && r.Metrics != nil {
 			r.Metrics.IncRunFailure(r.Repo.Name, runErrorKind)
