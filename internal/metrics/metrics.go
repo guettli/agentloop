@@ -126,11 +126,16 @@ type Snapshot struct {
 	// observed carrying it during the tick.
 	Inputs map[string]int
 
-	// IssuesNeedSupervisor is the number of issues observed carrying
+	// IssuesNeedSupervisor is the number of OPEN issues observed carrying
 	// SupervisorLabel at the end of the tick. Unlike the counters above it is a
 	// gauge (current level, not a delta): it rises when issues escalate and
-	// falls back to zero once a human clears them, so an Alertmanager rule can
-	// alert on `agentloop_issues_need_supervisor > 0`. See docs/alerting.
+	// falls back to zero once they are cleared or closed, so an Alertmanager
+	// rule can alert on `agentloop_issues_need_supervisor > 0`. See
+	// docs/alerting.
+	//
+	// Open-only is load-bearing: counting closed issues too kept the gauge at a
+	// standing level it could never leave (#1474), which makes any threshold
+	// alert on it useless.
 	IssuesNeedSupervisor int
 
 	// ReviewerHold is 1 while the loop's review lane is parked because the
@@ -247,9 +252,12 @@ type Registry struct {
 	// that starts a Pod and then dies on a preflight (the acpx chmod EPERM broke
 	// every run in agentloop#1378) escalates to NeedSupervisor but moves no
 	// alertable delta — finished_fail lacks the kind, dispatch_failures fires only
-	// pre-Pod, and issues.need_supervisor sits at a standing level nobody pages
-	// on. A sustained rate of one preflight kind here is the signal a whole class
-	// of runs is failing the same way. (The "other" bucket is broader — it also
+	// pre-Pod, and issues.need_supervisor carries no error_kind, so one preflight
+	// class failing fleet-wide is indistinguishable from any other backlog of
+	// escalations. (Before #1474 that gauge also counted closed issues, so it sat
+	// at a standing level nobody could page on at all.) A sustained rate of one
+	// preflight kind here is the signal a whole class of runs is failing the same
+	// way. (The "other" bucket is broader — it also
 	// catches read-error and pre-Pod dispatch cases already counted elsewhere —
 	// so alert on the specific *_preflight_failed kinds, not on "other".)
 	runFailures metric.Int64Counter
@@ -387,7 +395,7 @@ func NewRegistry() *Registry {
 		sseSubscribers: int64Gauge(m, "agentloop.webui.sse.subscribers",
 			"Currently connected SSE subscribers. The subscriber gate skips the sweep at zero, so this is what says whether the gate can engage at all.", ""),
 
-		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
+		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Open issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
 		reviewerHold:         int64Gauge(m, "agentloop.reviewer_hold", "1 while the loop's review lane is parked because the reviewing agent cannot start at all. A parked lane escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
 
 		dispatchFailures:       int64Counter(m, "agentloop.dispatch_failures", "Worker dispatches that failed before a Pod was created, by loop and reason (rbac_forbidden|legacy_secret|template|other). A pre-Pod failure moves no other counter, so a non-zero rate here is the only signal a loop cannot start workers at all."),

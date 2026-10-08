@@ -11,8 +11,9 @@ package loop
 //
 // The reply is once-per-escalation: later comments in the same escalation stay
 // quiet so a supervisor and reporter can discuss without agentloop chiming in
-// on every message. Leaving SupervisorLabel clears the per-issue marks so a
-// fresh escalation re-arms the reply (mirrors notifySupervisor).
+// on every message. Leaving the open-and-SupervisorLabel set -- the label is
+// removed, or the issue is closed -- clears the per-issue marks so a fresh
+// escalation re-arms the reply (mirrors notifySupervisor).
 
 import (
 	"context"

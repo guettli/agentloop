@@ -145,8 +145,8 @@ Several instruments exist specifically to be alerted on:
 `agentloop_tick_last_finish_timestamp_seconds` (loop liveness),
 `agentloop_tick_idle_alerted_total` / `agentloop_tick_stuck_alerted_total`
 (the idle and credential-outage detectors), and
-`agentloop_issues_need_supervisor` (a per-loop gauge of issues carrying the
-`NeedSupervisor` label), and `agentloop_reviewer_hold` (1 while the loop's
+`agentloop_issues_need_supervisor` (a per-loop gauge of open issues carrying
+the `NeedSupervisor` label), and `agentloop_reviewer_hold` (1 while the loop's
 review lane is parked because the reviewing agent cannot start — a condition
 that deliberately escalates nothing, so no other instrument moves for it).
 [`docs/alerting/`](alerting/) ships ready-to-load
