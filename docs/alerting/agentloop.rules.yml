@@ -58,10 +58,10 @@ groups:
             Loop {{ $labels.loop }} has labelled work but starts no agent and no
             counter explains it — most often an expired forge or agent token.
 
-      # Supervisor: one or more issues carry the NeedSupervisor label and
+      # Supervisor: one or more OPEN issues carry the NeedSupervisor label and
       # agentloop will not act on them until a human clears it. The gauge is the
-      # standing level, so the alert clears automatically once the label is
-      # removed. The metric cannot carry the per-issue title/URL a shoutrrr
+      # standing level of open escalations, so the alert clears automatically
+      # once the label is removed or the issue is closed. The metric cannot carry the per-issue title/URL a shoutrrr
       # message does — it points you at the repo's NeedSupervisor issue list.
       - alert: AgentloopNeedsSupervisor
         expr: agentloop_issues_need_supervisor > 0

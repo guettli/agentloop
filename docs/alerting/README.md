@@ -83,8 +83,9 @@ The per-tick `agentloop_tick_reviewer_held_total` /
 park has touched.
 
 The one thing a metric cannot carry is the per-issue title and URL: the
-`agentloop_issues_need_supervisor` gauge is a per-loop count, so its alert
-points you at the repo's NeedSupervisor issue list rather than a specific issue.
+`agentloop_issues_need_supervisor` gauge is a per-loop count of OPEN labelled
+issues, so its alert points you at the repo's NeedSupervisor issue list rather
+than a specific issue, and it clears when the last one is cleared or closed.
 When that link matters, keep a shoutrrr URL configured alongside the metric
 alert.
 

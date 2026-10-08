@@ -209,3 +209,70 @@ func TestRunNilNotifierIsNoop(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+// TestNeedSupervisorLevelCountsOnlyOpenIssues: the gauge feeds an Alertmanager
+// rule for "an escalation is outstanding", and a closed issue is not one. It
+// used to count every issue that had ever carried the label, so it never
+// returned to zero — measured in prod at 72 on a repo with no open escalations
+// (#1474).
+func TestNeedSupervisorLevelCountsOnlyOpenIssues(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	f.add(2, "guettli", "closed", SupervisorLabel)
+	f.add(3, "guettli", "closed", SupervisorLabel)
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := r.stats.needSupervisor; got != 1 {
+		t.Errorf("needSupervisor = %d, want 1 (the open one)", got)
+	}
+	// And a closed escalation must not raise a notification either.
+	for _, c := range n.snapshot() {
+		if strings.Contains(c.title, "#2") || strings.Contains(c.title, "#3") {
+			t.Errorf("notified about a closed escalation: %q", c.title)
+		}
+	}
+	if got := countTitles(n.snapshot(), "#1"); got != 1 {
+		t.Errorf("notifications for the open escalation = %d, want 1", got)
+	}
+
+	// Closing the last open one must take the gauge to zero, which is the whole
+	// point: an alert on it has to be able to clear.
+	f.issues[1].State = "closed"
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	if got := r.stats.needSupervisor; got != 0 {
+		t.Errorf("needSupervisor = %d after everything closed, want 0", got)
+	}
+
+	// Reopening a still-labelled issue makes it outstanding again: the gauge
+	// comes back up, and because closing cleared the dedupe mark it is announced
+	// afresh rather than staying silent for ever.
+	f.issues[1].State = "open"
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (third): %v", err)
+	}
+	if got := r.stats.needSupervisor; got != 1 {
+		t.Errorf("needSupervisor = %d after reopen, want 1", got)
+	}
+	if got := countTitles(n.snapshot(), "#1"); got != 2 {
+		t.Errorf("notifications for the reopened escalation = %d, want 2", got)
+	}
+}
+
+// countTitles reports how many recorded notifications name the given issue.
+func countTitles(calls []notifyCall, want string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.Contains(c.title, want) {
+			n++
+		}
+	}
+	return n
+}
