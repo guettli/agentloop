@@ -11,3 +11,20 @@ func SetShutdownGrace(t interface{ Cleanup(func()) }, d time.Duration) {
 	shutdownGrace = d
 	t.Cleanup(func() { shutdownGrace = prev })
 }
+
+// SetEnsureSessionTimeout overrides the session-setup bound for the calling
+// test and restores it on Cleanup. Same Cleanup-only seam as SetShutdownGrace.
+func SetEnsureSessionTimeout(t interface{ Cleanup(func()) }, d time.Duration) {
+	prev := ensureSessionTimeout
+	ensureSessionTimeout = d
+	t.Cleanup(func() { ensureSessionTimeout = prev })
+}
+
+// SetEnsureStuckDiagnosticLead overrides how long before the deadline the
+// stuck-process snapshot is taken, for the calling test, restoring it on
+// Cleanup. Setting it to 0 disables the watcher.
+func SetEnsureStuckDiagnosticLead(t interface{ Cleanup(func()) }, d time.Duration) {
+	prev := ensureStuckDiagnosticLead
+	ensureStuckDiagnosticLead = d
+	t.Cleanup(func() { ensureStuckDiagnosticLead = prev })
+}
