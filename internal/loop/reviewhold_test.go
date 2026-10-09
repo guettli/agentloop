@@ -262,10 +262,21 @@ func TestMidReviewFailureIsNotAPark(t *testing.T) {
 	}
 }
 
-// The same staged failure on a prompt that is NOT a review keeps escalating
-// exactly as before: the park is scoped to the review lane on purpose, because
+// The same staged failure on a prompt that is NOT a review must not arm the
+// review-lane park: the park is scoped to the review lane on purpose, because
 // the coding lane's failure is not something another issue can queue behind.
-func TestNonReviewPromptStillEscalatesAStartFailure(t *testing.T) {
+//
+// This test also asserted an immediate escalation. That was the behaviour of the
+// day rather than the property being protected, and it was the wrong behaviour: a
+// start failure means the agent was never prompted, so there is no session for
+// maybeRestart to resume and the restart budget's same-signature branch escalated
+// on the second occurrence — which parked seven sharedinbox issues on
+// NeedSupervisor for a `sessions ensure` that was merely slow. The class now
+// rides MaxInfraRetries like every other "the worker never reached the agent"
+// failure (#1366) and escalates once that budget is spent; see
+// TestRunSessionSetupFailureRidesInfraBudget and
+// TestRunSessionSetupFailureEscalatesWhenInfraBudgetSpent for both halves.
+func TestNonReviewPromptStartFailureDoesNotParkTheReviewLane(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, stub(t, "true"))
@@ -274,11 +285,14 @@ func TestNonReviewPromptStillEscalatesAStartFailure(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
-		t.Errorf("a non-review prompt must still escalate a start failure, got %v", got)
-	}
 	if _, active, _ := r.activeReviewerHold(); active {
 		t.Error("a non-review prompt armed the review-lane park")
+	}
+	if got := labelsOf(f, 1); contains(got, ReviewBlockedLabel) {
+		t.Errorf("a non-review prompt must not be marked as a reviewer outage: %v", got)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Errorf("the first start failure must not escalate while the infra budget is intact: %v", got)
 	}
 }
 

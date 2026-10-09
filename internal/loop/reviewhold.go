@@ -195,10 +195,12 @@ func (r *Runner) activeReviewerHold() (reviewerHoldFile, bool, error) {
 //     and affects every lane equally. Parking only the review lane would both
 //     misname the fault and regress that routing.
 func reviewerStartFailed(res agent.Result) bool {
-	switch res.ErrorKind {
-	case agent.EnsureSessionErrorKind,
-		agent.WorkspaceSetupErrorKind,
-		agent.QueueDirPreflightErrorKind:
+	// Expressed over preAgentFailureReason so the class has one definition and
+	// the exclusion documented above holds by construction: a
+	// worker_preflight_failed result maps to reasonPreflight, which is absent
+	// from the cases below.
+	switch preAgentFailureReason(res) {
+	case reasonSessionSetup, reasonWorkspaceSetup, reasonQueueDirPreflight:
 		return true
 	}
 	return false
