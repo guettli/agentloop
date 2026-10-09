@@ -149,6 +149,20 @@ or devcontainer build is not mistaken for a stuck Pod. Set
 `pendingInfraTimeout: 0` to disable the fast path and wait for the
 runtime budget as before.
 
+A run that fails **before the agent is prompted at all** rides the same
+`maxInfraRetries` budget, in every lane — not just when the Pod failed to
+start. That covers acpx's `sessions ensure` (which is where the model binds,
+so a cold container or a provider retry loop happens inside its own 5-minute
+bound), the repo's workspace-setup script, and acpx's queue-directory
+preflight. The agent-restart budget is deliberately not used for these: a
+restart *resumes a persisted acpx session*, and after one of these failures no
+session exists, so the restart path's "crashed twice the same way" branch
+escalated to `NeedSupervisor` on the second occurrence — turning a `sessions
+ensure` that was merely slow into an issue a human had to clear by hand. The
+retry note names the step that failed (`session-setup`, `workspace-setup`,
+`queue-dir-preflight`) rather than claiming the worker Pod never started, and
+the issue still escalates once the budget is spent.
+
 The two watchdogs resolve their timeout differently. The CI-pending
 watchdog escalates to `NeedSupervisor` straight away (a PR exists, so a
 human needs to look). The no-PR watchdog instead **re-queues the code

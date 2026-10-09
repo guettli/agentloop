@@ -2537,18 +2537,31 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
-		// A preflight failure (worker_preflight_failed) means the worker
-		// exited before the agent started (e.g. restoreCredential/restoreEnv
-		// failed with a transient gRPC error). This is an infrastructure
-		// failure, not an agent crash, so route it to the infra handler
-		// instead of the restart budget (issue #1366).
-		if res.ErrorKind == workerPreflightErrorKind {
+		// A run that failed before the agent was prompted is an infrastructure
+		// failure, not an agent crash, so it is routed to the infra handler
+		// instead of the restart budget (issue #1366):
+		//
+		//   - worker_preflight_failed: the worker exited before the agent
+		//     started (e.g. restoreCredential/restoreEnv failed with a
+		//     transient gRPC error).
+		//   - the pre-prompt staging failures — acpx session setup, the repo's
+		//     workspace setup script, acpx's queue-dir preflight. The Pod ran,
+		//     but nothing was ever prompted. maybeRestart resumes a *persisted
+		//     acpx session* and after one of these no session exists, so the
+		//     restart budget's same-signature branch escalates to NeedSupervisor
+		//     on the second occurrence — which is how a slow-but-healthy
+		//     `sessions ensure` parked seven sharedinbox issues that a human
+		//     then had to clear by hand. The review lane already routes exactly
+		//     this class to MaxInfraRetries (see reviewStartRetriesKey); this is
+		//     the same decision for the other lanes, which had no reason to
+		//     differ.
+		if reason := preAgentFailureReason(res); reason != "" {
 			if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
-				slog.ErrorContext(ctx, "classify preflight failure failed",
-					"component", "loop", "issue", issue.Number, "err", classifyErr)
+				slog.ErrorContext(ctx, "classify pre-agent failure failed",
+					"component", "loop", "issue", issue.Number, "reason", reason, "err", classifyErr)
 				writeStartFailure(runDir, agent.StartFailure{
-					Reason:  "preflight-classifier-error",
-					Message: fmt.Sprintf("preflight failure could not be classified: %v", classifyErr),
+					Reason:  reason + "-classifier-error",
+					Message: fmt.Sprintf("%s failure could not be classified: %v", reason, classifyErr),
 				}, "unknown", r.now())
 			} else {
 				switch kind {
@@ -2562,17 +2575,16 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					runBranch, runErrorKind = "oom", "oom"
 					return r.handleOOM(ctx, p, issue, sf, info, runDir)
 				default:
-					// The dispatcher has no signal for a preflight failure
-					// (the worker Pod did run, just failed before the agent started).
-					// Treat it as an infra failure to use the MaxInfraRetries budget.
-					writeStartFailure(runDir, agent.StartFailure{
-						Reason:  "preflight",
+					// The dispatcher has no signal for a failure of this class
+					// (the worker Pod did run, it just failed before the agent
+					// was prompted). Treat it as an infra failure to use the
+					// MaxInfraRetries budget.
+					sf := agent.StartFailure{
+						Reason:  reason,
 						Message: failNote(res) + stderrTail(runDir),
-					}, "infra", r.now())
-					return r.handleInfraFailure(ctx, p, issue, agent.StartFailure{
-						Reason:  "preflight",
-						Message: failNote(res) + stderrTail(runDir),
-					}, info, runDir)
+					}
+					writeStartFailure(runDir, sf, "infra", r.now())
+					return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 				}
 			}
 		}
@@ -3494,10 +3506,10 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 		writeStartFailure(runDir, sf, "infra", r.now())
 		r.stats.infraEscalated++
 		note := fmt.Sprintf(
-			"agentloop: worker Pod failed to start (%s): %s\n\n"+
+			"agentloop: %s (%s): %s\n\n"+
 				"This is an infrastructure failure (the agent never ran). The infra retry "+
 				"budget is exhausted (%d/%d) so the issue is being escalated.",
-			sf.Reason, sf.Message, count, p.MaxInfraRetries)
+			infraNoteSubject(sf), sf.Reason, sf.Message, count, p.MaxInfraRetries)
 		// fail() appends the per-run Web UI deep-link itself (issue #703).
 		return r.fail(ctx, issue, note)
 	}
@@ -3525,10 +3537,10 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 		return err
 	}
 	note := fmt.Sprintf(
-		"agentloop: worker Pod failed to start (%s): %s\n\n"+
+		"agentloop: %s (%s): %s\n\n"+
 			"This is an infrastructure failure (the agent never ran). "+
 			"Retrying after %s (attempt %d/%d).",
-		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
+		infraNoteSubject(sf), sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
 	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
 	if err := r.postRunStatus(n, runStatusSigInfra, note); err != nil {
 		return err

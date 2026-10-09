@@ -1323,7 +1323,17 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) ([]byte, err
 	cmd.Dir = spec.CloneDir
 	cmd.Env = spec.buildCmdEnv()
 	setGracefulCancel(cmd)
+	started := time.Now()
 	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(started)
+	// The only measurement of how long `sessions ensure` actually takes.
+	// ensureSessionTimeout had to be picked without one, and it cannot honestly
+	// be tightened (or loosened) until the SUCCESSFUL durations are on record
+	// too — a bound derived only from the failures is the same guess again. ok
+	// is a field rather than two log lines so one query covers both.
+	slog.InfoContext(ctx, "acpx sessions ensure finished",
+		"component", "agent", "session", spec.Session,
+		"dur_ms", elapsed.Milliseconds(), "ok", err == nil)
 	if err != nil {
 		// Name the timeout explicitly. Otherwise the caller sees only the kill
 		// signal ("signal: terminated"), which reads like an external kill rather
@@ -1660,9 +1670,12 @@ const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 // agentloop_run_failures_total{error_kind=…} count unlike things on one series,
 // and defeated the per-run UI's whole reason for keeping these kinds apart.
 //
-// None of the three is special-cased in internal/loop (only
-// worker_preflight_failed is, for infra routing), so these are observability
-// labels: adding them changes what an operator reads, not how a run is retried.
+// They are no longer observability labels alone: internal/loop's
+// preAgentFailureReason reads all three (plus worker_preflight_failed) and routes
+// the run to the infra-retry budget, because a failure staged here means the
+// agent was never prompted and the agent-restart budget has no session to resume.
+// So a new kind added to this group inherits that routing — which is the intent,
+// but it is now a behavioural decision rather than a cosmetic one.
 const (
 	WorkspaceSetupErrorKind = "workspace_setup_failed"
 	EnsureSessionErrorKind  = "ensure_session_failed"
@@ -1673,9 +1686,12 @@ const (
 // entire 30-minute run and was killed by the wind-down, so the retry never
 // reached the prompt at all — a wholly wasted attempt (issue #1402).
 //
-// FIVE minutes, and the number is chosen from the asymmetry of being wrong rather
-// than from a measurement, because no measurement of real `ensure` duration
-// exists anywhere in this repo:
+// FIVE minutes, and the number was chosen from the asymmetry of being wrong
+// rather than from a measurement, because when it was picked no measurement of
+// real `ensure` duration existed anywhere in this repo. There is one now —
+// ensureSession logs "acpx sessions ensure finished" with dur_ms and ok on every
+// attempt — so the next revision of this number can come from the distribution
+// of successful durations rather than from the asymmetry below:
 //
 //   - too LONG only wastes part of one run budget, which is the thing already
 //     happening today;
