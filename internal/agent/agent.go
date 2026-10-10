@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1323,9 +1324,88 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) ([]byte, err
 	cmd.Dir = spec.CloneDir
 	cmd.Env = spec.buildCmdEnv()
 	setGracefulCancel(cmd)
+
+	// Run via explicit Start/Wait rather than CombinedOutput for one reason:
+	// the stuck-diagnostic watcher below needs the child's pid WHILE it runs,
+	// and reaching into cmd.Process from another goroutine during
+	// CombinedOutput would race os/exec's own access. A single bytes.Buffer set
+	// as BOTH Stdout and Stderr reproduces CombinedOutput exactly — os/exec
+	// gives the child one pipe and one copier when the two writers are the same
+	// value, so there is no interleaving race and partial output written before
+	// a kill is still captured.
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+
+	// The claude path hangs in `sessions ensure` for the whole timeout and is
+	// then killed having written nothing, so the persisted output is empty and
+	// "blocked on what?" has no answer. Snapshot the live process tree a short
+	// lead before the deadline — the only moment the answer exists, since the
+	// /proc entries are gone once the child is reaped. Disabled (lead 0) and
+	// skipped when the timeout is too small to fit a lead, which is how the
+	// fast unit tests avoid arming a 5-minute timer.
+	cmdDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	var diagMu sync.Mutex
+	var stuckDiag string
+	lead := ensureStuckDiagnosticLead
+	if lead > 0 && ensureSessionTimeout > 2*lead {
+		pidCh := make(chan int, 1)
+		go func() {
+			defer close(watchDone)
+			var pid int
+			select {
+			case pid = <-pidCh:
+			case <-cmdDone:
+				return
+			case <-ctx.Done():
+				return
+			}
+			timer := time.NewTimer(ensureSessionTimeout - lead)
+			defer timer.Stop()
+			select {
+			case <-cmdDone:
+				return // finished before we needed a snapshot
+			case <-ctx.Done():
+				return // cancelled from above (not a session-setup hang)
+			case <-timer.C:
+				d := captureStuckDiagnostic(pid, os.Getenv("HOME"))
+				diagMu.Lock()
+				stuckDiag = d
+				diagMu.Unlock()
+			}
+		}()
+		started := time.Now()
+		err := cmd.Start()
+		if err == nil {
+			pidCh <- cmd.Process.Pid
+			err = cmd.Wait()
+		} else {
+			close(watchDone)
+		}
+		close(cmdDone)
+		<-watchDone
+		return finishEnsure(ctx, parent, spec, buf.Bytes(), err, time.Since(started), stuckDiag)
+	}
+
 	started := time.Now()
-	out, err := cmd.CombinedOutput()
-	elapsed := time.Since(started)
+	err := cmd.Run()
+	return finishEnsure(ctx, parent, spec, buf.Bytes(), err, time.Since(started), "")
+}
+
+// finishEnsure logs the ensure duration and shapes the command result into the
+// (output, error) pair ensureSession returns. Both the watched and the
+// unwatched run paths funnel through here so the measurement line, the timeout
+// naming and the error shaping live in exactly one place.
+//
+// stuckDiag is the live-process-tree snapshot the watcher captured a few
+// seconds before the deadline (empty on the unwatched path, or on any run that
+// did not hang). It is appended to the RETURNED output so it reaches the
+// stderr page the caller persists — but deliberately NOT folded into the error
+// string, which stays concise for the capped forge comment; in the hang case
+// the raw output is empty, which is exactly what made the hang undebuggable and
+// what this snapshot replaces.
+func finishEnsure(ctx, parent context.Context, spec StartSpec, out []byte, err error, elapsed time.Duration, stuckDiag string) ([]byte, error) {
 	// The only measurement of how long `sessions ensure` actually takes.
 	// ensureSessionTimeout had to be picked without one, and it cannot honestly
 	// be tightened (or loosened) until the SUCCESSFUL durations are on record
@@ -1340,8 +1420,13 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) ([]byte, err
 		// than a bound this code chose -- which is exactly how gitops#599 was
 		// misread.
 		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			rawOut := out
+			if stuckDiag != "" {
+				out = append(append([]byte(nil), out...),
+					[]byte("\n"+stuckDiagnosticHeader+"\n"+stuckDiag)...)
+			}
 			return out, fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
-				spec.Session, ensureSessionTimeout, err, out)
+				spec.Session, ensureSessionTimeout, err, rawOut)
 		}
 		// Prefer the cause acpx reported over its raw output: with --format json
 		// the output also carries the agent's verbose chatter, and before issue
