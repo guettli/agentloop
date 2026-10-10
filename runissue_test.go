@@ -423,3 +423,25 @@ func TestWorkerPreflightProbeTimeout(t *testing.T) {
 		t.Errorf("error should report a timeout, got: %v", err)
 	}
 }
+
+func TestAgentIsGemini(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *agent.Config
+		want bool
+	}{
+		{"nil config", nil, false},
+		{"single gemini", &agent.Config{Agent: "gemini"}, true},
+		{"single claude", &agent.Config{Agent: "claude"}, false},
+		{"gemini primary in fallback list", &agent.Config{Agent: "claude", Agents: []string{"gemini", "claude"}}, true},
+		{"gemini not primary", &agent.Config{Agent: "gemini", Agents: []string{"claude", "gemini"}}, false},
+		{"empty", &agent.Config{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agentIsGemini(tc.cfg); got != tc.want {
+				t.Errorf("agentIsGemini(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
