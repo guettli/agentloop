@@ -212,6 +212,32 @@ func newRunIssueCmd() *cobra.Command {
 			// changes the key and starts clean instead of replaying a stale tree.
 			keyDir := sessionSnapshotKeyDir(filepath.Dir(outputPath), session)
 			sessionsDir := acpxSessionsDir()
+			// Gemini keeps its REAL session outside the acpx session store — under
+			// $HOME/.gemini/tmp/<project>/chats — and envsnap only snapshots
+			// ~/.acpx/sessions. So a resumed PV-free worker restores an acpx record
+			// whose gemini-side session is gone; acpx's resume then issues gemini
+			// `session/load`, whose resolveSession throws "No previous sessions
+			// found for this project", which gemini's ACP layer flattens to
+			// "Internal error" — the fault that parked the review lane (#1448, and
+			// the opacity #1411 addressed). Gemini resume across workers therefore
+			// cannot work with today's snapshot, so start every gemini run from a
+			// fresh session: SessionsDir="" makes restoreEnv/saveEnv skip the acpx
+			// session tree (the code delta is still restored). Verified on a worker
+			// against acpx 0.19.2 + gemini-cli 0.60.0: a fresh gemini ensure+prompt
+			// succeeds, while restore-then-resume fails exactly as above. The only
+			// thing lost is cross-run gemini conversation continuity, which never
+			// worked anyway — the provider store was never in the snapshot.
+			//
+			// Scope: this keys on the PRIMARY agent. A gemini listed only as a
+			// FALLBACK behind another primary still restores a session and could
+			// still hit the throw if acpx falls through to it — a narrower,
+			// pre-existing case that belongs to per-agent session handling, not
+			// here. Keying on "gemini anywhere" would wrongly disable the primary
+			// agent's own working session resume whenever gemini is merely a
+			// fallback, so primary-only is deliberate.
+			if agentIsGemini(spec.Config) {
+				sessionsDir = ""
+			}
 			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, cloneDir); err != nil {
 				var conflict *envsnap.ConflictError
 				if errors.As(err, &conflict) {
@@ -631,6 +657,21 @@ func saveCredential(store runstore.RunStore, home string) error {
 // restoreEnv/saveEnv).
 func acpxSessionsDir() string {
 	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
+}
+
+// agentIsGemini reports whether the run's PRIMARY acpx agent is gemini. The
+// primary is Agents[0] when the fallback list is set (acpx tries it first),
+// else the single Agent. Gemini is the one agent whose session cannot survive
+// the envsnap round-trip (its session store lives outside ~/.acpx/sessions), so
+// the restore site uses this to start gemini runs from a fresh session.
+func agentIsGemini(cfg *agent.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if len(cfg.Agents) > 0 {
+		return cfg.Agents[0] == "gemini"
+	}
+	return cfg.Agent == "gemini"
 }
 
 // sessionSnapshotKeyDir derives the RunStore key for an environment snapshot
