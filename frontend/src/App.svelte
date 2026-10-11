@@ -10,11 +10,13 @@
   import { refreshClaudeAuth } from "./lib/claudeAuth.svelte";
   import { refreshAgentQuota } from "./lib/agentQuota.svelte";
   import { refreshForgeAuth } from "./lib/forgeAuth.svelte";
+  import { refreshReviewHolds } from "./lib/reviewHold.svelte";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import ClaudeAuthBanner from "./lib/ClaudeAuthBanner.svelte";
   import AgentQuotaBanner from "./lib/AgentQuotaBanner.svelte";
   import ForgeAuthBanner from "./lib/ForgeAuthBanner.svelte";
+  import ReviewHoldBanner from "./lib/ReviewHoldBanner.svelte";
   import SSEStatus from "./lib/SSEStatus.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
@@ -58,6 +60,8 @@
     // periodically (ForgeAuthBanner) so a 401/expiry outage appears and clears
     // without a reload.
     refreshForgeAuth();
+    // Seed the parked-review-lane banner; ReviewHoldBanner polls thereafter.
+    refreshReviewHolds();
     return startRateLimitsSubscription();
   });
 
@@ -100,6 +104,7 @@
 <ClaudeAuthBanner />
 <AgentQuotaBanner />
 <ForgeAuthBanner />
+<ReviewHoldBanner />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>

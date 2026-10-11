@@ -169,6 +169,22 @@ export type AgentQuotaStatus = {
   }[];
 };
 
+// ReviewHoldStatus mirrors the hand-written /api/v1/review-holds response
+// (see internal/webui/reviewhold.go). It reports the loops whose review lane is
+// parked because the reviewing agent cannot start, so the SPA can render a
+// global banner — a parked lane escalates nothing, so this is the UI's only
+// window onto it.
+export type ReviewHoldStatus = {
+  active: boolean;
+  loops?: {
+    name: string;
+    agent?: string;
+    prompt?: string;
+    detail?: string;
+    since?: string;
+  }[];
+};
+
 // ForgeAuthStatus mirrors the hand-written /api/v1/forge-auth response (see
 // internal/webui/forgetoken.go). It reports the shared forge token's health so
 // the SPA can render a global banner (issue #973): action-required once loops
@@ -551,6 +567,12 @@ export const api = {
   // Anthropic-quota banner (internal/webui/agentquota.go). Powers the global
   // "agent hit the limit" banner in App.svelte (issue #909).
   getAgentQuota: () => request<AgentQuotaStatus>("GET", "/api/v1/agent-quota"),
+
+  // Parked-review-lane banner (internal/webui/reviewhold.go). Powers the global
+  // "review lane parked — the reviewing agent cannot start" banner in
+  // App.svelte.
+  getReviewHolds: () =>
+    request<ReviewHoldStatus>("GET", "/api/v1/review-holds"),
 
   // Forge-token health banner (internal/webui/forgetoken.go). Powers the global
   // "forge token unauthorized / expiring soon" banner in App.svelte (issue #973).
