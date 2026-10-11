@@ -576,6 +576,12 @@ func (s *Server) routes() {
 	// mountAPIv1 so this exact path is owned here.
 	s.mux.HandleFunc("GET /api/v1/agent-quota", s.handleAgentQuotaStatus)
 
+	// Parked-review-lane banner. Hand-written for the same reason as
+	// /api/v1/agent-quota: a daemon-wide state (loops whose reviewing agent
+	// cannot start) with no CRUD shape to codegen from. A parked lane escalates
+	// nothing, so this endpoint is the UI's only window onto it.
+	s.mux.HandleFunc("GET /api/v1/review-holds", s.handleReviewHoldStatus)
+
 	// Forge-token health banner (issue #973). Hand-written for the same reason
 	// as /api/v1/claude-auth and /api/v1/agent-quota: it reports a daemon-wide
 	// state (loops 401ing on the shared forge token, or that token nearing
