@@ -184,6 +184,13 @@ type modelMeta struct {
 		Model   string `json:"model"`
 		ModelID string `json:"modelId"`
 	} `json:"claudeCode"`
+	// Quota is gemini-cli's (`gemini --acp`) usage envelope. It carries the
+	// token counts and the resolved model(s) under result._meta.quota — a
+	// different place from Claude's result.usage and the session/new
+	// model-state. Nil for every other adapter. Without reading it a gemini
+	// run records 0 tokens and model "auto", so the per-issue cost cap never
+	// triggers (issue #1384).
+	Quota *geminiQuota `json:"quota"`
 }
 
 // model returns the first non-empty model id carried by the envelope, or "".
@@ -194,6 +201,70 @@ func (m *modelMeta) model() string {
 	for _, v := range []string{m.Model, m.ModelID, m.ClaudeCode.Model, m.ClaudeCode.ModelID} {
 		if v != "" {
 			return v
+		}
+	}
+	// gemini reports the model it resolved (e.g. "gemini-3.5-flash") under
+	// _meta.quota.model_usage, never in the fields above — and its session/new
+	// model-state is the generic "auto". Preferring this concrete id means the
+	// terminal result's model overrides the earlier "auto" (messageModel takes
+	// the last non-empty id seen).
+	return m.Quota.model()
+}
+
+// geminiQuota mirrors result._meta.quota as gemini-cli reports it: the total
+// token_count for the turn and a per-model model_usage[] breakdown. Claude does
+// not emit this (its usage is result.usage); Claude's _meta.quota stays nil.
+type geminiQuota struct {
+	TokenCount struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"token_count"`
+	ModelUsage []struct {
+		Model      string `json:"model"`
+		TokenCount struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"token_count"`
+	} `json:"model_usage"`
+}
+
+// usage returns the quota's token totals as a usageBreakdown. token_count is
+// gemini's own sum across model_usage[]; when it is absent but per-model counts
+// are present they are summed as a fallback. The cache/total fields stay zero —
+// gemini reports neither, and the cost cap prices off input/output only.
+func (q *geminiQuota) usage() usageBreakdown {
+	in, out := q.TokenCount.InputTokens, q.TokenCount.OutputTokens
+	// Fall back per-field (not all-or-nothing) to the model_usage[] sum for any
+	// top-level field that is absent (zero), so a payload reporting usage only
+	// per-model still prices the run and one zero field can't suppress the
+	// other. A non-zero top-level field is gemini's authoritative cross-model
+	// sum and wins, so this never double-counts.
+	if in == 0 || out == 0 {
+		var si, so int
+		for _, m := range q.ModelUsage {
+			si += m.TokenCount.InputTokens
+			so += m.TokenCount.OutputTokens
+		}
+		if in == 0 {
+			in = si
+		}
+		if out == 0 {
+			out = so
+		}
+	}
+	return usageBreakdown{InputTokens: in, OutputTokens: out}
+}
+
+// model returns the first non-empty resolved model from model_usage[], or "".
+// A run that spans models records the primary (first) one; the cost cap prices
+// off tokens, so the model id is for observability.
+func (q *geminiQuota) model() string {
+	if q == nil {
+		return ""
+	}
+	for _, m := range q.ModelUsage {
+		if m.Model != "" {
+			return m.Model
 		}
 	}
 	return ""
@@ -461,11 +532,18 @@ func ParseResult(data []byte) Result {
 		if m.Result != nil && m.Result.StopReason != "" {
 			sawResult = true
 			res.StopReason = m.Result.StopReason
-			if m.Result.Usage != nil {
+			switch {
+			case m.Result.Usage != nil:
 				// Terminal usage is authoritative — a running usage_update
 				// may have reported a partial breakdown earlier in the same
 				// stream, but the prompt result is the one acpx bills against.
 				overwriteUsageBreakdown(&res, *m.Result.Usage)
+			case m.Result.Meta != nil && m.Result.Meta.Quota != nil:
+				// gemini reports its usage under result._meta.quota, not
+				// result.usage, so without this branch a gemini run records 0
+				// tokens and the per-issue cost cap never triggers (#1384).
+				// Terminal and authoritative, same as the result.usage path.
+				overwriteUsageBreakdown(&res, m.Result.Meta.Quota.usage())
 			}
 		}
 		if m.Error != nil {
