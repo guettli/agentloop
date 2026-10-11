@@ -1075,3 +1075,81 @@ func TestInsufficientCredits(t *testing.T) {
 		})
 	}
 }
+
+// TestParseResultGeminiQuotaUsage is the issue #1384 regression: gemini
+// (`gemini --acp`) reports usage under result._meta.quota (not result.usage)
+// and its session/new model-state is the generic "auto". Before the fix this
+// recorded 0 tokens and model "auto", disabling the per-issue cost cap. The
+// stream below is the real shape from check-conditions#54 (issue #1384) plus a
+// session/new "auto" model-state, so this asserts tokens AND that the concrete
+// model overrides "auto".
+func TestParseResultGeminiQuotaUsage(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"auto"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"quota":{"token_count":{"input_tokens":156669,"output_tokens":740},"model_usage":[{"model":"gemini-3.1-pro-preview-customtools","token_count":{"input_tokens":156669,"output_tokens":740}}]}}}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Fatalf("Success = false, want true: %+v", r)
+	}
+	if r.InputTokens != 156669 {
+		t.Errorf("InputTokens = %d, want 156669 (read from _meta.quota.token_count)", r.InputTokens)
+	}
+	if r.OutputTokens != 740 {
+		t.Errorf("OutputTokens = %d, want 740 (read from _meta.quota.token_count)", r.OutputTokens)
+	}
+	if r.Model != "gemini-3.1-pro-preview-customtools" {
+		t.Errorf("Model = %q, want gemini-3.1-pro-preview-customtools (the resolved model must override the \"auto\" session model-state)", r.Model)
+	}
+	// The cost cap must now price the run instead of seeing $0.
+	if got := EstimateCostUSD(r); got <= 0 {
+		t.Errorf("EstimateCostUSD = %v, want > 0 so the cap can trigger", got)
+	}
+}
+
+// TestParseResultGeminiQuotaSumsModelUsage: when the top-level token_count is
+// absent, the per-model model_usage[] counts are summed so a multi-model run
+// still prices correctly.
+func TestParseResultGeminiQuotaSumsModelUsage(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"quota":{"model_usage":[{"model":"gemini-3.5-flash","token_count":{"input_tokens":100,"output_tokens":10}},{"model":"gemini-3.1-pro-preview","token_count":{"input_tokens":200,"output_tokens":20}}]}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.InputTokens != 300 || r.OutputTokens != 30 {
+		t.Errorf("tokens = (%d,%d), want (300,30) summed across model_usage[]", r.InputTokens, r.OutputTokens)
+	}
+	if r.Model != "gemini-3.5-flash" {
+		t.Errorf("Model = %q, want gemini-3.5-flash (first model_usage entry)", r.Model)
+	}
+}
+
+// TestParseResultClaudeUsageUnaffectedByQuotaField: a Claude terminal result
+// (result.usage present, no _meta.quota) must keep parsing exactly as before —
+// the gemini branch must not regress the Claude path.
+func TestParseResultClaudeUsageUnaffectedByQuotaField(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"claude-opus-4-8"}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":340}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.InputTokens != 1200 || r.OutputTokens != 340 {
+		t.Errorf("tokens = (%d,%d), want (1200,340)", r.InputTokens, r.OutputTokens)
+	}
+	if r.Model != "claude-opus-4-8" {
+		t.Errorf("Model = %q, want claude-opus-4-8", r.Model)
+	}
+}
+
+// TestParseResultGeminiQuotaPerFieldFallback: a top-level token_count that
+// carries only one field must fall back to the model_usage[] sum for the
+// missing field (not suppress it), so a zero field can't silently disable the
+// cap for the other.
+func TestParseResultGeminiQuotaPerFieldFallback(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"quota":{"token_count":{"output_tokens":50},"model_usage":[{"model":"gemini-3.5-flash","token_count":{"input_tokens":400,"output_tokens":50}}]}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.InputTokens != 400 {
+		t.Errorf("InputTokens = %d, want 400 (per-field fallback to model_usage sum)", r.InputTokens)
+	}
+	if r.OutputTokens != 50 {
+		t.Errorf("OutputTokens = %d, want 50 (authoritative top-level field kept)", r.OutputTokens)
+	}
+}
