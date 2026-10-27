@@ -271,6 +271,30 @@ const codePRNumberKey = "code-pr-number"
 // saved alongside codePRNumberKey for the same reason.
 const codePRURLKey = "code-pr-url"
 
+// ciRecoveredClosedKey is the per-issue meta key recording that
+// closeRecoveredCIIssue auto-closed this ci-failure issue because its workflow
+// went green again; the value is the URL of the run that recovered.
+//
+// It is the reap-side spare for issue #1490: reconcileCodePRs treats a closed
+// owning issue as "the work is moot" and reaps the code PR, which threw away
+// three correct fixes in a row when their own green run closed the issue.
+// closeRecoveredCIIssue now refuses to close while a fix PR is open, but this
+// marker covers the races that guard cannot see — a PR opened moments after the
+// close, one not yet stamped with the issue-link block, or a transient forge
+// error that let the close through.
+//
+// Intentionally NOT cleared by cleanup: the marker must outlive the run that
+// produced it, because the reconcile that would reap the PR runs on a later tick.
+const ciRecoveredClosedKey = "ci-recovered-closed"
+
+// ciRecoveredPRNotedKey is the per-issue meta key holding the number of the
+// code PR that has already been told (once) that its owning issue was
+// auto-closed as recovered. The spare re-evaluates every tick, so without this
+// idempotency key the PR would collect one identical comment per tick.
+// Intentionally NOT cleared by cleanup, for the same reason as
+// ciRecoveredClosedKey.
+const ciRecoveredPRNotedKey = "ci-recovered-pr-noted"
+
 // codePRCIStatusKey is the per-issue meta key holding the last CI verdict
 // observed for the recorded code PR ("success", "failure" or "pending" — the
 // same tri-state tracker.GetCIStatus returns). Written by the CI-gate and

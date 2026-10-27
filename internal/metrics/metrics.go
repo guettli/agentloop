@@ -111,6 +111,11 @@ type Snapshot struct {
 	StackRetargeted           int
 	ForgeRateLimited          int
 
+	// CodePRsSparedRecovered counts code PRs the orphan reaper left open
+	// because their owning ci-failure issue was auto-closed as "CI is green
+	// again" — most likely by this very PR's fix (issue #1490).
+	CodePRsSparedRecovered int
+
 	// ReviewerHeld counts review runs whose agent could not start at all and
 	// that parked the review lane instead of escalating the issue;
 	// ReviewerHeldSkipped counts issues start() left queued at the review input
@@ -194,6 +199,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"oom_retried":                  int64(s.OOMRetried),
 		"oom_escalated":                int64(s.OOMEscalated),
 		"code_prs_reaped":              int64(s.CodePRsReaped),
+		"code_prs_spared_recovered":    int64(s.CodePRsSparedRecovered),
 		"stack_retargeted":             int64(s.StackRetargeted),
 		"forge_rate_limited":           int64(s.ForgeRateLimited),
 		"reviewer_held":                int64(s.ReviewerHeld),

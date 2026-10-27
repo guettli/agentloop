@@ -167,7 +167,16 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 			Backoff:           backoff.Config{BaseDelay: 20 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 100 * time.Millisecond},
 			MinConnectTimeout: 100 * time.Millisecond,
 		}),
-		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)),
+		// MaxRetryRPCBufferSize(0) pins the code path under test. grpc-go keeps
+		// its own replay buffer (256KB by default) and may *transparently* retry
+		// a stream the server had not processed yet — replaying these few test
+		// bytes itself, so streamWriter.reconnect never runs and the assertion
+		// below has nothing to find. Whether that happens is a race with the
+		// server reading the first chunk, which made this test flaky. A real
+		// agent stream is megabytes and blows past grpc's buffer within the
+		// first second, committing the attempt and leaving the restart entirely
+		// to streamWriter; a zero buffer reproduces that from the first chunk.
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true), grpc.MaxRetryRPCBufferSize(0)),
 	)
 	if err != nil {
 		t.Fatalf("dial: %v", err)

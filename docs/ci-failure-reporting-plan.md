@@ -39,6 +39,17 @@ pattern, daemon-side, for every watched loop:
     (`ciInputLabel`, loop.go:504) plus the `ci-failure` marker.
 - Dedups by consulting all open issues carrying the `ci-failure` marker
   (`loop.go:748-755`) and skipping titles already present.
+- Closes the tracking issue again once the workflow is green — but only on a
+  run the repository itself triggered (`push`, `schedule`, `workflow_dispatch`
+  or `merge_group`, the last one including GitHub's temporary
+  `gh-readonly-queue/<base>/…` branch) **on the default branch**, and only
+  while no loop-opened fix PR for the issue is open
+  (`closeRecoveredCIIssue`). A fix branch's own `pull_request` run never
+  counts: `ListWorkflowRuns` reduces the Actions listing to "most recent run
+  per workflow" across all branches, so the green run the loop sees is
+  routinely the fix PR's own — and closing on it made orphan cleanup throw the
+  fix away (#1490). A fix PR is likewise never reaped when its issue was
+  auto-closed this way; it is left open with a one-off comment instead.
 - Is a safe no-op when the loop has no `code` prompt or the forge reports no
   workflow runs (non-GitHub) — `loop.go:738`, `loop.go:745`.
 

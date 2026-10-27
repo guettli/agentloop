@@ -19,6 +19,13 @@ import (
 // deleted.
 const codePRClosedComment = "agentloop: owning issue closed or missing — closing this orphan code PR."
 
+// codePRRecoveredSparedComment is the note left — once — on a code PR whose
+// owning ci-failure issue was auto-closed as "green again" while the PR was
+// still open (see ciRecoveredClosedKey). The PR is left open and its branch
+// untouched: it is most likely the fix that made CI green in the first place.
+const codePRRecoveredSparedComment = "agentloop: the owning ci-failure issue was auto-closed because CI went green again while this PR was still open. " +
+	"Not closing this PR — review and merge it, or close it by hand if the failure is genuinely gone."
+
 // reconcileCodePRs closes code PRs whose owning issue is no longer actionable
 // (closed, or deleted from the tracker). Without this sweep an issue closed by
 // hand, superseded by a duplicate merge, or whose work landed under another
@@ -76,6 +83,11 @@ func (r *Runner) reconcileCodePRs(ctx context.Context) error {
 // any label state, including NeedSupervisor) is left untouched, and a PR the
 // loop did not open — a human's follow-up or hand-opened PR that merely sits on
 // an "issue-<N>-*" branch — is spared regardless of the issue's state (#1071).
+//
+// A closed issue the loop itself auto-closed as "CI is green again" is spared
+// too (#1490): that close is a guess about the default branch, and this PR is
+// quite possibly the fix that made CI green. The ErrNotFound branch keeps
+// today's behaviour — a deleted issue has no recovery story to appeal to.
 func (r *Runner) maybeReapCodePR(ctx context.Context, pr tracker.PR, issueNum int) error {
 	issue, err := r.Tracker.GetIssue(ctx, issueNum)
 	if errors.Is(err, forges.ErrNotFound) {
@@ -87,7 +99,54 @@ func (r *Runner) maybeReapCodePR(ctx context.Context, pr tracker.PR, issueNum in
 	if issue.State != "closed" {
 		return nil
 	}
-	return r.reapIfLoopOpened(ctx, pr)
+	runURL, recovered, err := r.store(issueNum).Get(ciRecoveredClosedKey)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", ciRecoveredClosedKey, err)
+	}
+	if !recovered {
+		return r.reapIfLoopOpened(ctx, pr)
+	}
+	return r.spareRecoveredCodePR(ctx, pr, issueNum, runURL)
+}
+
+// spareRecoveredCodePR leaves pr open — no close, no branch delete, no
+// supervisor ping — and explains why on the PR exactly once. The spare is
+// re-evaluated on every tick for as long as the PR stays open, so the comment
+// is keyed on the PR number in ciRecoveredPRNotedKey rather than posted each
+// time round.
+//
+// A PR the loop did not open gets no comment either: #1071's "leave another
+// author's PR entirely alone" is unconditional, and such a PR was never a reap
+// candidate in the first place, so there is nothing to explain.
+func (r *Runner) spareRecoveredCodePR(ctx context.Context, pr tracker.PR, issueNum int, runURL string) error {
+	opened, err := r.codePROpenedByLoop(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if !opened {
+		slog.InfoContext(ctx, "leaving non-loop code PR on an auto-closed ci-failure issue alone",
+			"component", "code-pr", "pr", pr.Number, "branch", pr.Head, "issue", issueNum)
+		return nil
+	}
+	st := r.store(issueNum)
+	noted, _, err := st.Get(ciRecoveredPRNotedKey)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", ciRecoveredPRNotedKey, err)
+	}
+	if noted != strconv.Itoa(pr.Number) {
+		if err := r.Tracker.CreatePRComment(ctx, pr.Number, codePRRecoveredSparedComment); err != nil {
+			slog.ErrorContext(ctx, "comment on spared code PR failed",
+				"component", "code-pr", "pr", pr.Number, "err", err)
+		}
+		if err := st.Set(ciRecoveredPRNotedKey, strconv.Itoa(pr.Number)); err != nil {
+			return fmt.Errorf("set %s: %w", ciRecoveredPRNotedKey, err)
+		}
+	}
+	slog.InfoContext(ctx, "owning ci-failure issue was auto-closed as recovered; leaving code PR open",
+		"component", "code-pr", "pr", pr.Number, "branch", pr.Head,
+		"issue", issueNum, "run_url", runURL)
+	r.stats.codePRsSparedRecovered++
+	return nil
 }
 
 // reapIfLoopOpened closes pr only if the loop opened it (codePROpenedByLoop).

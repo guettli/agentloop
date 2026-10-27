@@ -387,7 +387,7 @@ func TestClientListWorkflowRunsConditionalSendsIfNoneMatch(t *testing.T) {
 		}
 		w.Header().Set("ETag", `"wf-1"`)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"workflow_runs":[{"id":1,"name":"build","conclusion":"success","html_url":"u","workflow_id":10,"pull_requests":[{"number":42}]}]}`))
+		_, _ = w.Write([]byte(`{"workflow_runs":[{"id":1,"name":"build","conclusion":"success","html_url":"u","workflow_id":10,"head_branch":"main","event":"push","pull_requests":[{"number":42}]}]}`))
 	}))
 	defer srv.Close()
 	cli := &Client{owner: "o", repo: "r", token: "t", domain: "github.com", forgeType: forges.GitHub, apiBase: srv.URL}
@@ -406,6 +406,13 @@ func TestClientListWorkflowRunsConditionalSendsIfNoneMatch(t *testing.T) {
 	// can link back to the PR whose CI broke (issue #869).
 	if runs[0].PRNumber != 42 {
 		t.Fatalf("first result PRNumber = %d, want 42", runs[0].PRNumber)
+	}
+	// head_branch/event must round-trip on this path too: the ci-failure
+	// recovery gate reads them, and a field populated only by the go-github
+	// producer would silently drop the gate whenever the ETag path runs
+	// (issue #1490).
+	if runs[0].HeadBranch != "main" || runs[0].Event != "push" {
+		t.Fatalf("first result HeadBranch/Event = %q/%q, want \"main\"/\"push\"", runs[0].HeadBranch, runs[0].Event)
 	}
 	if etag != `"wf-1"` {
 		t.Fatalf("first ETag = %q, want %q", etag, `"wf-1"`)

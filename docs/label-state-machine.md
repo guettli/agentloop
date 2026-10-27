@@ -191,6 +191,9 @@ final message; because an explicit route bypasses the CI gate, the issue
 advances straight to `loop/code-done` with the agent's explanation instead
 of parking in `loop/code-ci-pending` with no PR, where the no-PR watchdog
 would otherwise escalate it to `NeedSupervisor` for no real reason (#995).
+This stays the path for a genuinely self-healed failure: the daemon's own
+"green again" auto-close only fires on a default-branch run and never while
+a loop-opened fix PR for the issue is still open (#1490).
 
 `questionsLabel` is optional on any prompt — leave it empty for prompts
 that never expect open questions, and every success transitions to

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1704,6 +1705,14 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 // yank the branch out from under a running agent, and the run will settle the
 // issue's fate on its own. The closed title is removed from openByTitle so the
 // same tick cannot act on it twice.
+//
+// Two further guards keep a fix from being thrown away by the very run that
+// proves it works (issue #1490). The green run must be CI on the default branch
+// (greenRunCountsAsRecovery) — a fix branch's own pull_request run says nothing
+// about the default branch — and no loop-opened fix PR for the issue may still
+// be open (openLoopFixPRFor). Not closing is cheap: the fix PR's "Closes #N"
+// closes the issue on merge, and the code prompt's no-change route (#995)
+// already covers a failure that genuinely healed itself.
 func (r *Runner) closeRecoveredCIIssue(ctx context.Context, run tracker.WorkflowRun, openByTitle map[string]forges.Issue) error {
 	title := ciFailureIssueTitle(run.WorkflowName)
 	iss, ok := openByTitle[title]
@@ -1717,6 +1726,48 @@ func (r *Runner) closeRecoveredCIIssue(ctx context.Context, run tracker.Workflow
 			"issue", iss.Number,
 			"run_id", run.RunID)
 		return nil
+	}
+	if !r.greenRunCountsAsRecovery(run) {
+		slog.Info("ci workflow green on a non-default branch; not closing tracking issue",
+			"component", "loop",
+			"workflow", run.WorkflowName,
+			"issue", iss.Number,
+			"run_id", run.RunID,
+			"head_branch", run.HeadBranch,
+			"event", run.Event)
+		return nil
+	}
+	// Cheapest-first: the branch/event gate above costs no forge call, so the
+	// common bad case never reaches this lookup.
+	pr, found, err := r.openLoopFixPRFor(ctx, iss.Number)
+	if err != nil {
+		// A transient forge error must not be the thing that reaps a correct
+		// fix: skip the close this tick and retry on the next one.
+		slog.Warn("could not check for an open fix PR; leaving recovered ci issue open",
+			"component", "loop",
+			"workflow", run.WorkflowName,
+			"issue", iss.Number,
+			"run_id", run.RunID,
+			"err", err.Error())
+		return nil
+	}
+	if found {
+		slog.Info("ci workflow recovered but a fix PR is still open; leaving tracking issue open",
+			"component", "loop",
+			"workflow", run.WorkflowName,
+			"issue", iss.Number,
+			"pr", pr.Number,
+			"run_id", run.RunID)
+		return nil
+	}
+	// Record the auto-close *before* performing it, so reconcileCodePRs sees
+	// the marker on whichever tick first observes the closed issue and spares
+	// a fix PR that raced past the guards above (see maybeReapCodePR).
+	if err := r.store(iss.Number).Set(ciRecoveredClosedKey, run.HTMLURL); err != nil {
+		slog.Error("could not record the ci-recovery auto-close marker",
+			"component", "loop",
+			"issue", iss.Number,
+			"err", err.Error())
 	}
 	comment := fmt.Sprintf(
 		"agentloop: closing — CI workflow **%s** is green again as of %s. "+
@@ -1737,6 +1788,79 @@ func (r *Runner) closeRecoveredCIIssue(ctx context.Context, run tracker.Workflow
 		"run_id", run.RunID,
 		"run_url", run.HTMLURL)
 	return nil
+}
+
+// greenRunCountsAsRecovery reports whether run is evidence that the
+// repository's own CI recovered, as opposed to a green run on a fix branch.
+//
+// Issue #1490: ListWorkflowRuns reduces the Actions listing to "most recent run
+// per workflow" across *all* branches, so the fix PR's own pull_request run is
+// what the loop sees once it goes green. Treating that as recovery closed the
+// very ci-failure issue the PR fixes — and orphan cleanup then closed the PR.
+//
+// Only a run triggered by the repository itself counts: push, schedule,
+// workflow_dispatch (a human re-running CI on the default branch is a real
+// green signal) and merge_group. pull_request / pull_request_target never do.
+// An empty Event or HeadBranch is "unknown", which is conservatively not a
+// recovery — non-GitHub forges report no runs at all, so in practice this only
+// affects test stubs and pre-upgrade cached payloads, which clear on restart.
+func (r *Runner) greenRunCountsAsRecovery(run tracker.WorkflowRun) bool {
+	switch run.Event {
+	case "push", "schedule", "workflow_dispatch", "merge_group":
+	default:
+		return false
+	}
+	return r.runOnDefaultBranch(run)
+}
+
+// runOnDefaultBranch reports whether run executed on the loop's default
+// branch. A merge-queue run executes on GitHub's temporary
+// "gh-readonly-queue/<base>/pr-<n>-<sha>" branch, which is CI on the default
+// branch's merge result and so counts as the default branch — without that
+// case the merge_group allowance in greenRunCountsAsRecovery would be dead
+// code, since such a run's head_branch is never literally "main".
+func (r *Runner) runOnDefaultBranch(run tracker.WorkflowRun) bool {
+	base := r.Repo.Config.HeadBranch
+	if base == "" {
+		base = config.DefaultHeadBranch
+	}
+	if run.HeadBranch == base {
+		return true
+	}
+	return run.Event == "merge_group" &&
+		strings.HasPrefix(run.HeadBranch, "gh-readonly-queue/"+base+"/")
+}
+
+// openLoopFixPRFor returns the open, loop-opened code PR for issueNum, if any.
+// It is the "is a fix still in flight?" guard on the ci-failure auto-close
+// (issue #1490) and deliberately reuses reconcileCodePRs' notion of ownership —
+// the "issue-<N>-*" branch shape plus the agentloop:issue-link managed block
+// (codePROpenedByLoop) — so the two sides agree on what "the loop's fix PR" is.
+//
+// ListOpenPRs is per-tick cached by tracker.CachedClient, so the extra call is
+// free on a tick that already listed PRs. An error is returned rather than
+// swallowed: the caller must not close the issue on a lookup it could not make.
+func (r *Runner) openLoopFixPRFor(ctx context.Context, issueNum int) (tracker.PR, bool, error) {
+	prs, err := r.Tracker.ListOpenPRs(ctx)
+	if err != nil {
+		return tracker.PR{}, false, fmt.Errorf("list open PRs: %w", err)
+	}
+	for _, pr := range prs {
+		if slices.Contains(pr.Labels, PlanPRLabel) {
+			continue
+		}
+		if n, ok := issueFromCodeBranch(pr.Head); !ok || n != issueNum {
+			continue
+		}
+		opened, err := r.codePROpenedByLoop(ctx, pr)
+		if err != nil {
+			return tracker.PR{}, false, err
+		}
+		if opened {
+			return pr, true, nil
+		}
+	}
+	return tracker.PR{}, false, nil
 }
 
 // ciFailureIssueTitle is the deterministic title used for an issue tracking
