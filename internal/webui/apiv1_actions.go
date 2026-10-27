@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -114,6 +115,7 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 		writeJSONError(w, http.StatusBadGateway, "could not reach the forge: "+err.Error())
 		return nil, false
 	}
+	client = &rejectionRecordingActor{ForgeActor: client, s: h.s, identity: fi}
 	return &forgeContext{client: client, repo: repo, identity: fi}, true
 }
 
@@ -547,6 +549,8 @@ func (h *apiHandler) getIssueOrError(w http.ResponseWriter, r *http.Request, fc 
 // failure here must not fail an action that already succeeded on the forge.
 func (h *apiHandler) markIdentityUsed(fi *store.ForgeIdentity) {
 	fi.LastUsedAt = h.s.now()
+	// The mutation just succeeded, so the PAT is accepted again.
+	fi.RejectedAt = time.Time{}
 	_ = h.s.cfg.Store.PutForgeIdentity(fi)
 }
 

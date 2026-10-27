@@ -92,6 +92,7 @@ func (h *apiHandler) ConnectForge(w http.ResponseWriter, r *http.Request) {
 		Scopes:         id.Scopes,
 		AddedAt:        now,
 		LastVerifiedAt: now,
+		ExpiresAt:      id.ExpiresAt,
 	}
 	if err := h.s.cfg.Store.PutForgeIdentity(fi); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

@@ -16,12 +16,12 @@ import (
 // clear line, feed the Web UI banner and notify the operator, instead of
 // re-failing the whole tick 12×/hour.
 
-// tokenExpiryHeader is the response header GitHub sets on any request
+// TokenExpiryHeader is the response header GitHub sets on any request
 // authenticated with a PAT, carrying the token's expiry. Reading it lets the
 // daemon warn "expires in N days" before the token breaks, without a dedicated
 // endpoint. Fine-grained and classic PATs both set it; a non-expiring token
 // omits it.
-const tokenExpiryHeader = "github-authentication-token-expiration"
+const TokenExpiryHeader = "github-authentication-token-expiration"
 
 // ErrForgeAuth is the sentinel a forge token-authentication failure (HTTP 401)
 // wraps, mirroring ErrNoWriteAccess. Callers detect it with errors.Is (or the
@@ -53,7 +53,7 @@ func (e *httpAuthError) Unwrap() error { return ErrForgeAuth }
 // capturing the token expiry header when present.
 func newHTTPAuthError(resp *http.Response, resource string) error {
 	e := &httpAuthError{statusCode: resp.StatusCode, resource: resource}
-	if exp, ok := parseTokenExpiry(resp.Header.Get(tokenExpiryHeader)); ok {
+	if exp, ok := ParseTokenExpiry(resp.Header.Get(TokenExpiryHeader)); ok {
 		e.expiry = exp
 	}
 	return e
@@ -92,9 +92,9 @@ var tokenExpiryLayouts = []string{
 	time.RFC3339,
 }
 
-// parseTokenExpiry parses the token-expiration header value, returning
+// ParseTokenExpiry parses the token-expiration header value, returning
 // (zero, false) for an empty or unrecognised value.
-func parseTokenExpiry(v string) (time.Time, bool) {
+func ParseTokenExpiry(v string) (time.Time, bool) {
 	if v == "" {
 		return time.Time{}, false
 	}
@@ -112,7 +112,7 @@ func parseTokenExpiry(v string) (time.Time, bool) {
 // call. A header that is absent (non-expiring token, 401 with no header,
 // non-GitHub backend) leaves the last-known value untouched.
 func (c *Client) noteTokenExpiryHeader(h http.Header) {
-	exp, ok := parseTokenExpiry(h.Get(tokenExpiryHeader))
+	exp, ok := ParseTokenExpiry(h.Get(TokenExpiryHeader))
 	if !ok {
 		return
 	}

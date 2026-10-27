@@ -78,6 +78,16 @@ type ForgeIdentity struct {
 	// LastVerifiedAt is the last time the PAT was confirmed live against the
 	// forge's current-user endpoint. Drives the 24h re-ping in the SPA.
 	LastVerifiedAt time.Time `json:"lastVerifiedAt,omitempty"`
+
+	// ExpiresAt is the PAT's expiry as the forge reported it at the last
+	// verification. Zero when the forge does not report one.
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+
+	// RejectedAt is when the forge last answered 401 for this PAT, either on a
+	// re-verification or on a mutation. Zero while the PAT is accepted; a
+	// successful re-verification or reconnect clears it. Drives the personal
+	// half of the forge-token banner.
+	RejectedAt time.Time `json:"rejectedAt,omitempty"`
 }
 
 // ParseEncryptionKey decodes a base64 (std) encoded AES-256 key and validates

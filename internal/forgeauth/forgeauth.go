@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/guettli/agentloop/internal/tracker"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -35,6 +36,10 @@ type Identity struct {
 	// Scopes is the set of token scopes the forge reported, best effort. Empty
 	// when the forge does not expose them (Gitea/GitLab PATs).
 	Scopes []string
+	// ExpiresAt is the PAT's expiry from GitHub's
+	// github-authentication-token-expiration header. Zero when the forge does
+	// not report one (a non-expiring token, Gitea/GitLab).
+	ExpiresAt time.Time
 }
 
 // Verifier resolves a PAT to its forge identity. The zero value is usable and
@@ -120,7 +125,11 @@ func (v *Verifier) verifyGitHub(ctx context.Context, domain, token string) (*Ide
 	if body.Login == "" {
 		return nil, errors.New("forge returned an empty login")
 	}
-	return &Identity{Login: body.Login, Scopes: parseScopes(resp.Header.Get("X-OAuth-Scopes"))}, nil
+	id := &Identity{Login: body.Login, Scopes: parseScopes(resp.Header.Get("X-OAuth-Scopes"))}
+	if exp, ok := tracker.ParseTokenExpiry(resp.Header.Get(tracker.TokenExpiryHeader)); ok {
+		id.ExpiresAt = exp
+	}
+	return id, nil
 }
 
 func (v *Verifier) verifyGitea(ctx context.Context, domain, token string) (*Identity, error) {
