@@ -154,6 +154,118 @@ func TestReconcileCodePRsLeavesNonLoopPRAlone(t *testing.T) {
 	}
 }
 
+// TestReconcileCodePRsSparesPRAfterRecoveryClose covers the reap-side spare
+// from #1490: when the owning ci-failure issue was auto-closed by the loop
+// itself because CI went green again, the code PR is most likely the fix that
+// made it green. The reaper must leave it (and its branch) alone and say so
+// once, rather than closing the fix three minutes after it opened.
+func TestReconcileCodePRsSparesPRAfterRecoveryClose(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "closed", "loop/code-ci-pending")
+	prNum := seedCodePR(f, 797, "galaxy-fallback")
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
+	if err := r.store(797).Set(ciRecoveredClosedKey, "https://example.test/runs/40091931699"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #1: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Fatalf("spared code PR must not be closed, closedPRs = %v", f.closedPRs)
+	}
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("spared code PR's branch must not be deleted, deletedBranches = %v", f.deletedBranches)
+	}
+	got := f.comments[prNum]
+	if len(got) != 1 || got[0] != codePRRecoveredSparedComment {
+		t.Errorf("code PR comment = %v, want exactly %q", got, codePRRecoveredSparedComment)
+	}
+	if r.stats.codePRsSparedRecovered != 1 {
+		t.Errorf("codePRsSparedRecovered = %d, want 1", r.stats.codePRsSparedRecovered)
+	}
+
+	// The spare is re-evaluated every tick for as long as the PR is open, so
+	// the note must not repeat.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #2: %v", err)
+	}
+	if got := f.comments[prNum]; len(got) != 1 {
+		t.Errorf("code PR comment count after two ticks = %d, want 1: %v", len(got), got)
+	}
+	if len(f.closedPRs) != 0 {
+		t.Fatalf("spared code PR must still be open, closedPRs = %v", f.closedPRs)
+	}
+}
+
+// TestReconcileCodePRsSpareStaysQuietOnNonLoopPR: the recovery spare must not
+// comment on a PR the loop did not open. #1071's "leave another author's PR
+// entirely alone" is unconditional, and such a PR was never a reap candidate,
+// so there is nothing to explain to its author.
+func TestReconcileCodePRsSpareStaysQuietOnNonLoopPR(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "closed", "loop/code-done")
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	f.prsByNumber[num] = &fakePR{
+		Number:  num,
+		Head:    "issue-797-galaxy-fallback",
+		Base:    "main",
+		Body:    "A human-authored follow-up PR with no managed issue-link block.",
+		HTMLURL: "http://pr/issue-797-galaxy-fallback",
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
+	if err := r.store(797).Set(ciRecoveredClosedKey, "https://example.test/runs/1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Errorf("non-loop code PR must not be closed, closedPRs = %v", f.closedPRs)
+	}
+	if len(f.comments[num]) != 0 {
+		t.Errorf("non-loop code PR must not be commented on, comments = %v", f.comments[num])
+	}
+	if r.stats.codePRsSparedRecovered != 0 {
+		t.Errorf("codePRsSparedRecovered = %d, want 0 (nothing was spared — it was never a candidate)", r.stats.codePRsSparedRecovered)
+	}
+}
+
+// TestReconcileCodePRsReapsWhenIssueDeletedDespiteMarker pins the spare's
+// scope: it applies to the "issue closed" branch only. A deleted issue has no
+// recovery story to appeal to, so a stale ciRecoveredClosedKey from an earlier
+// episode must not keep its orphan PR alive forever.
+func TestReconcileCodePRsReapsWhenIssueDeletedDespiteMarker(t *testing.T) {
+	f := newFake()
+	// No issue added — GetIssue returns forges.ErrNotFound.
+	prNum := seedCodePR(f, 42, "fix-things")
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
+	if err := r.store(42).Set(ciRecoveredClosedKey, "https://example.test/runs/1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	if got := f.comments[prNum]; len(got) != 1 || got[0] != codePRClosedComment {
+		t.Errorf("code PR comment = %v, want exactly %q", got, codePRClosedComment)
+	}
+}
+
 // TestReconcileCodePRsLeavesOpenIssueAlone: an issue still in an active loop
 // label state (loop/code-ci-pending and friends) has the loop's normal flows
 // driving it. The reaper must not touch its PR. Covers the

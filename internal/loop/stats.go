@@ -312,6 +312,13 @@ type tickStats struct {
 	// the tracker (see reconcileCodePRs).
 	codePRsReaped int
 
+	// codePRsSparedRecovered counts code PRs reconcileCodePRs declined to
+	// reap this tick because their owning ci-failure issue was auto-closed
+	// as "CI is green again" while the PR was open (see
+	// ciRecoveredClosedKey). A non-zero value means a fix PR is waiting on
+	// a human rather than having been thrown away (issue #1490).
+	codePRsSparedRecovered int
+
 	// stackRetargeted counts stacked-PR retargets performed by
 	// retargetStaleStackedPR this tick (issue #293): a child PR whose
 	// parent branch is no longer attached to an open PR was moved back
@@ -414,6 +421,7 @@ func (s *tickStats) log(loopName string) {
 		"reviewer_hold_active", s.reviewerHoldActive,
 		"automerge_unreviewed", s.autoMergeUnreviewed,
 		"code_prs_reaped", s.codePRsReaped,
+		"code_prs_spared_recovered", s.codePRsSparedRecovered,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)
 
@@ -468,6 +476,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		OOMRetried:                s.oomRetried,
 		OOMEscalated:              s.oomEscalated,
 		CodePRsReaped:             s.codePRsReaped,
+		CodePRsSparedRecovered:    s.codePRsSparedRecovered,
 		StackRetargeted:           s.stackRetargeted,
 		ForgeRateLimited:          s.forgeRateLimited,
 		ReviewerHeld:              s.reviewerHeld,

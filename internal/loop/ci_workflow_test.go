@@ -492,13 +492,14 @@ func TestParseClosesIssueNumber(t *testing.T) {
 // recovered. Without this the stale issue outlives its cause, burns an agent
 // run finding nothing to fix, and misleads the no-PR watchdog. The run is at
 // RunAttempt=2 (a failure that recovered on a re-run) — the exact shape that
-// filed the issue in the first place.
+// filed the issue in the first place. The run is a push on the default branch,
+// which is the only shape the close honours (issue #1490).
 func TestCheckCIWorkflowsClosesRecoveredIssue(t *testing.T) {
 	f := newFake()
 	f.add(7, "guettli", "open", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 9, RunAttempt: 2, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+		{WorkflowName: "build", RunID: 9, RunAttempt: 2, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -533,7 +534,7 @@ func TestCheckCIWorkflowsClosesOnRecoveryAtAttemptOne(t *testing.T) {
 	f.add(7, "guettli", "open", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -560,7 +561,7 @@ func TestCheckCIWorkflowsDoesNotCloseInProcessIssue(t *testing.T) {
 	f.add(7, "guettli", "open", "loop/code-in-process", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -606,9 +607,10 @@ func TestCheckCIWorkflowsFailureRecoveryRefailReopens(t *testing.T) {
 		t.Fatalf("tick 1: expected open issue #%d, got %v", first, issueNumbers(f))
 	}
 
-	// Tick 2: the workflow recovers; the tracking issue is closed.
+	// Tick 2: the workflow recovers on the default branch; the tracking issue
+	// is closed.
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 2, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/2"},
+		{WorkflowName: "build", RunID: 2, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/2", HeadBranch: "main", Event: "push"},
 	}
 	if err := r.checkCIWorkflows(context.Background()); err != nil {
 		t.Fatalf("tick 2: %v", err)
@@ -633,6 +635,188 @@ func TestCheckCIWorkflowsFailureRecoveryRefailReopens(t *testing.T) {
 	}
 	if f.issues[first+1] == nil || f.issues[first+1].State != "open" {
 		t.Fatalf("tick 3: expected a fresh open issue #%d, got %v", first+1, issueNumbers(f))
+	}
+}
+
+// TestCheckCIWorkflowsRecoveryRequiresDefaultBranchRun pins the branch/event
+// gate on the recovery close (issue #1490). ListWorkflowRuns reduces the
+// Actions listing to "most recent run per workflow" across *all* branches, so
+// the green run the loop sees is routinely a fix branch's own pull_request run
+// — which says nothing about whether the default branch recovered. Only a run
+// the repository itself triggered on the default branch (including a
+// merge-queue run on its temporary branch) may close the tracking issue.
+func TestCheckCIWorkflowsRecoveryRequiresDefaultBranchRun(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headBranch string
+		event      string
+		wantClosed bool
+	}{
+		{"push-on-default", "main", "push", true},
+		{"schedule-on-default", "main", "schedule", true},
+		{"manual-rerun-on-default", "main", "workflow_dispatch", true},
+		{"merge-queue", "gh-readonly-queue/main/pr-798-abc123", "merge_group", true},
+		{"pull-request-on-fix-branch", "issue-797-galaxy-fallback", "pull_request", false},
+		{"push-on-other-branch", "release", "push", false},
+		{"merge-queue-branch-wrong-event", "gh-readonly-queue/main/pr-798-abc123", "pull_request", false},
+		{"unknown", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.add(7, "guettli", "open", config.CIFailureLabel)
+			f.issues[7].Title = "CI workflow failed: build"
+			f.workflowRuns = []tracker.WorkflowRun{{
+				WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success",
+				HTMLURL:    "https://example.test/runs/9",
+				HeadBranch: tc.headBranch,
+				Event:      tc.event,
+			}}
+			r := newRunner(t, f, "")
+			r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+			r.stats = newTickStats()
+
+			if err := r.checkCIWorkflows(context.Background()); err != nil {
+				t.Fatalf("checkCIWorkflows: %v", err)
+			}
+			if gotClosed := len(f.closed) == 1 && f.closed[0] == 7; gotClosed != tc.wantClosed {
+				t.Fatalf("closed = %v, want issue 7 closed = %v", f.closed, tc.wantClosed)
+			}
+			want := 0
+			if tc.wantClosed {
+				want = 1
+			}
+			if r.stats.ciWorkflowIssuesClosed != want {
+				t.Fatalf("ciWorkflowIssuesClosed = %d, want %d", r.stats.ciWorkflowIssuesClosed, want)
+			}
+		})
+	}
+}
+
+// TestCheckCIWorkflowsLeavesIssueOpenWhileFixPROpen covers the second #1490
+// guard: even a genuine green run on the default branch must not close a
+// ci-failure issue whose loop-opened fix PR is still open. The PR's "Closes #N"
+// will close the issue when it merges; closing early makes the PR an orphan in
+// the eyes of reconcileCodePRs, which then throws the fix away.
+func TestCheckCIWorkflowsLeavesIssueOpenWhileFixPROpen(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "open", config.CIFailureLabel)
+	f.issues[797].Title = "CI workflow failed: ci"
+	seedCodePR(f, 797, "galaxy-fallback")
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "ci", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 0 {
+		t.Fatalf("closed = %v, want [] (an open fix PR must keep the issue open)", f.closed)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 0 {
+		t.Fatalf("ciWorkflowIssuesClosed = %d, want 0", r.stats.ciWorkflowIssuesClosed)
+	}
+	// The skip repeats on every tick for as long as the PR is open, so it must
+	// stay quiet.
+	if len(f.comments[797]) != 0 {
+		t.Fatalf("issue must not be commented on, got %v", f.comments[797])
+	}
+}
+
+// TestCheckCIWorkflowsClosesWhenFixPRIsNotLoopOwned verifies the fix-PR guard
+// uses the same ownership signal as the reaper (#1071): a PR sitting on an
+// "issue-<N>-*" branch without the agentloop:issue-link block is not the loop's
+// fix PR, so it does not hold the close back — and the reaper would not have
+// reaped it either.
+func TestCheckCIWorkflowsClosesWhenFixPRIsNotLoopOwned(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "open", config.CIFailureLabel)
+	f.issues[797].Title = "CI workflow failed: ci"
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	f.prsByNumber[num] = &fakePR{
+		Number: num,
+		Head:   "issue-797-galaxy-fallback",
+		Base:   "main",
+		Body:   "A hand-opened PR with no managed issue-link block.",
+	}
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "ci", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 1 || f.closed[0] != 797 {
+		t.Fatalf("closed = %v, want [797]", f.closed)
+	}
+}
+
+// TestCheckCIWorkflowsLeavesIssueOpenWhenFixPRLookupFails verifies the
+// conservative error path: when the fix-PR lookup cannot be made, the issue
+// stays open and the tick does not fail. A transient forge error must never be
+// the thing that strands a correct fix — the next tick retries.
+func TestCheckCIWorkflowsLeavesIssueOpenWhenFixPRLookupFails(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "open", config.CIFailureLabel)
+	f.issues[797].Title = "CI workflow failed: ci"
+	f.listOpenPRsErr = errors.New("forge unavailable")
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "ci", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9", HeadBranch: "main", Event: "push"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 0 {
+		t.Fatalf("closed = %v, want [] (a failed lookup must not close the issue)", f.closed)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 0 {
+		t.Fatalf("ciWorkflowIssuesClosed = %d, want 0", r.stats.ciWorkflowIssuesClosed)
+	}
+}
+
+// TestCIFailureFixPRSurvivesItsOwnGreenRun is the regression test for the exact
+// sequence from issue #1490, which played out three times in a row on
+// guettli/gitops: a ci-failure issue gets a fix PR, the fix branch's own
+// pull_request run goes green, the loop reads that as "CI recovered" and closes
+// the issue, and reconcileCodePRs then closes the fix PR as an orphan — three
+// minutes after it opened, green on every check. One tick must leave both the
+// issue and the PR open.
+func TestCIFailureFixPRSurvivesItsOwnGreenRun(t *testing.T) {
+	f := newFake()
+	f.add(797, "guettli", "open", "loop/code-ci-pending", config.CIFailureLabel)
+	f.issues[797].Title = "CI workflow failed: ci"
+	prNum := seedCodePR(f, 797, "galaxy-fallback")
+	f.workflowRuns = []tracker.WorkflowRun{{
+		WorkflowName: "ci", RunID: 40091931699, RunAttempt: 1, Conclusion: "success",
+		HTMLURL:    "https://example.test/runs/40091931699",
+		HeadBranch: "issue-797-galaxy-fallback",
+		Event:      "pull_request",
+		PRNumber:   prNum,
+	}}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if f.issues[797].State != "open" {
+		t.Fatalf("issue 797 state = %q, want open (a fix branch's own green run is not a recovery)", f.issues[797].State)
+	}
+	if len(f.closedPRs) != 0 {
+		t.Fatalf("fix PR must stay open, closedPRs = %v", f.closedPRs)
+	}
+	if len(f.deletedBranches) != 0 {
+		t.Fatalf("fix PR's branch must not be deleted, deletedBranches = %v", f.deletedBranches)
 	}
 }
 
