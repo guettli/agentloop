@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -34,6 +35,26 @@ func TestVerifyGitHubHappyPath(t *testing.T) {
 	}
 	if len(id.Scopes) != 2 || id.Scopes[0] != "repo" || id.Scopes[1] != "read:org" {
 		t.Fatalf("scopes = %v", id.Scopes)
+	}
+}
+
+// TestVerifyGitHubTokenExpiry: the PAT expiry GitHub reports on /user is
+// captured so the banner can warn before the personal token dies.
+func TestVerifyGitHubTokenExpiry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("github-authentication-token-expiration", "2026-10-31 20:13:34 UTC")
+		_, _ = w.Write([]byte(`{"login":"octocat"}`))
+	}))
+	defer srv.Close()
+
+	v := &Verifier{BaseURLOverride: srv.URL}
+	id, err := v.Verify(context.Background(), store.ForgeProviderGitHub, "github.com", "ghp_abc")
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	want := time.Date(2026, 10, 31, 20, 13, 34, 0, time.UTC)
+	if !id.ExpiresAt.Equal(want) {
+		t.Fatalf("ExpiresAt = %v, want %v", id.ExpiresAt, want)
 	}
 }
 

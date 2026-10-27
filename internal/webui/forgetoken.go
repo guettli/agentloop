@@ -2,7 +2,11 @@ package webui
 
 import (
 	"net/http"
+	"net/url"
+	"sort"
 	"time"
+
+	"github.com/guettli/agentloop/internal/auth"
 )
 
 // The daemon authenticates every loop's forge calls with one shared PAT
@@ -53,6 +57,16 @@ type forgeAuthStatus struct {
 	// rounded down. Only set when ExpiringSoon is true, so a healthy token
 	// (weeks away) does not clutter the banner with a running countdown.
 	DaysUntilExpiry int `json:"daysUntilExpiry,omitempty"`
+
+	// TokenSources names where the daemon reads the shared token for the
+	// loops' forges (e.g. ["GITHUB_TOKEN"]), sorted, so the banner says which
+	// credential to rotate instead of a vague "the forge token".
+	TokenSources []string `json:"tokenSources,omitempty"`
+
+	// Personal is the caller's own connected forge PAT, which the Web UI's
+	// actions (comments, labels, new issues) run as. Omitted when the caller
+	// has no connected identity.
+	Personal *personalForgeAuthStatus `json:"personal,omitempty"`
 }
 
 // handleForgeAuthStatus (GET /api/v1/forge-auth) reports the forge-token health
@@ -64,14 +78,20 @@ func (s *Server) handleForgeAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	out := forgeAuthStatus{}
+	out := forgeAuthStatus{Personal: s.personalForgeAuth(r)}
 	if s.cfg.ForgeAuth == nil {
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	now := s.now()
 	var soonest time.Time
+	sources := map[string]bool{}
 	for _, st := range s.cfg.ForgeAuth.Snapshot() {
+		if u, err := url.Parse(st.Repo); err == nil && u.Host != "" {
+			if src := auth.TokenSourceForDomain(u.Host); src != "" {
+				sources[src] = true
+			}
+		}
 		if st.Unauthorized {
 			out.Unauthorized = true
 			out.UnauthorizedLoops = append(out.UnauthorizedLoops, st.Loop)
@@ -82,6 +102,10 @@ func (s *Server) handleForgeAuthStatus(w http.ResponseWriter, r *http.Request) {
 			soonest = st.ExpiresAt
 		}
 	}
+	for src := range sources {
+		out.TokenSources = append(out.TokenSources, src)
+	}
+	sort.Strings(out.TokenSources)
 	if !soonest.IsZero() {
 		out.ExpiresAt = soonest.UTC().Format(time.RFC3339)
 		if soonest.After(now) {

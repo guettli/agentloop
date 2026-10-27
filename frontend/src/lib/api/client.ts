@@ -202,6 +202,25 @@ export type ForgeAuthStatus = {
   // expiry; it drives the low-severity heads-up banner.
   expiringSoon: boolean;
   daysUntilExpiry?: number;
+  // tokenSources names where the daemon reads the shared token, e.g.
+  // ["GITHUB_TOKEN"], so the banner says which credential to rotate.
+  tokenSources?: string[];
+  // personal is the caller's own connected forge PAT, which Web UI actions
+  // (comments, labels, new issues) run as. Absent when none is connected.
+  personal?: PersonalForgeAuthStatus;
+};
+
+export type PersonalForgeAuthStatus = {
+  login: string;
+  domain: string;
+  // rejected is true when the forge answered 401 for the PAT on the last
+  // verification or action.
+  rejected: boolean;
+  rejectedAt?: string;
+  expiresAt?: string;
+  expired: boolean;
+  expiringSoon: boolean;
+  daysUntilExpiry?: number;
 };
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
