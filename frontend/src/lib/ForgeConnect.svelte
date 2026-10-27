@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, ApiError, type ForgeConnectRequest } from "./api/client";
   import { refreshMe } from "./state.svelte";
+  import { refreshForgeAuth } from "./forgeAuth.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -44,6 +45,8 @@
     try {
       await api.connectForge({ provider, domain: domain.trim(), token: token.trim() });
       await refreshMe();
+      // Clear the "your token was rejected" banner right away.
+      await refreshForgeAuth();
       onclose();
     } catch (err) {
       error = err instanceof ApiError ? err.message : String(err);
