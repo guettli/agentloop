@@ -60,8 +60,9 @@
     if (!iso) return "soon";
     const at = `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
     const d = days ?? 0;
+    // d is rounded down, so 1 means 24–48h: "in 1 day", not "tomorrow".
     const rel =
-      d === 0 ? "in less than a day" : d === 1 ? "tomorrow" : `in ${d} days`;
+      d === 0 ? "in less than a day" : d === 1 ? "in 1 day" : `in ${d} days`;
     return `on ${at} (${rel})`;
   }
 
@@ -84,11 +85,13 @@
   >
     {#if personal.rejected}
       <strong>Your {personal.domain} token was rejected</strong>
-      — {personal.domain} answered 401 for the token connected as
+      — {personal.domain} rejected the token connected as
       <code>{personal.login}</code>{stamp(personal.rejectedAt)}. It was
       revoked, regenerated or has expired. Comments, label changes and new
-      issues from this dashboard fail until you reconnect it. The loops are not
-      affected; they use the {sharedName}.
+      issues from this dashboard fail until you reconnect it.
+      {#if !unauthorized}
+        The loops are not affected; they run with the {sharedName}.
+      {/if}
     {:else if personal.expired}
       <strong>Your {personal.domain} token has expired</strong>
       — the token connected as <code>{personal.login}</code> expired{stamp(

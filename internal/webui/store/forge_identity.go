@@ -189,6 +189,31 @@ func (s *Store) PutForgeIdentity(fi *ForgeIdentity) error {
 	return writeJSON(s.forgeIdentityPath(fi.Username), fi)
 }
 
+// UpdateForgeIdentity applies fn to username's stored identity and writes it
+// back, all under the store lock, so concurrent writers (the status poll's
+// re-verify, an action recording a 401, a reconnect) cannot clobber each
+// other with a stale snapshot. tokenEnc is the sealed PAT the caller observed:
+// when the stored identity was replaced (reconnect) or removed (disconnect)
+// in the meantime, the update is skipped and updated is false.
+func (s *Store) UpdateForgeIdentity(username, tokenEnc string, fn func(*ForgeIdentity)) (updated bool, err error) {
+	if err := ValidateUsername(username); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := s.forgeIdentityPath(username)
+	var fi ForgeIdentity
+	ok, err := readJSON(path, &fi)
+	if err != nil {
+		return false, err
+	}
+	if !ok || fi.TokenEnc != tokenEnc {
+		return false, nil
+	}
+	fn(&fi)
+	return true, writeJSON(path, &fi)
+}
+
 // DeleteForgeIdentity removes the forge identity for username. A missing
 // identity is not an error — disconnecting an absent identity is a no-op.
 func (s *Store) DeleteForgeIdentity(username string) error {

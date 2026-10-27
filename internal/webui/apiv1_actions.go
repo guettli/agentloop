@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -548,10 +547,10 @@ func (h *apiHandler) getIssueOrError(w http.ResponseWriter, r *http.Request, fc 
 // markIdentityUsed bumps LastUsedAt on the identity, best effort — a write
 // failure here must not fail an action that already succeeded on the forge.
 func (h *apiHandler) markIdentityUsed(fi *store.ForgeIdentity) {
-	fi.LastUsedAt = h.s.now()
-	// The mutation just succeeded, so the PAT is accepted again.
-	fi.RejectedAt = time.Time{}
-	_ = h.s.cfg.Store.PutForgeIdentity(fi)
+	now := h.s.now()
+	_, _ = h.s.cfg.Store.UpdateForgeIdentity(fi.Username, fi.TokenEnc, func(stored *store.ForgeIdentity) {
+		stored.LastUsedAt = now
+	})
 }
 
 // notifyActivity records a per-issue wake hint so the daemon prioritises this

@@ -29,6 +29,11 @@ import (
 // distinct from a transient forge outage (which surfaces as a generic error).
 var ErrInvalidToken = errors.New("forge rejected the token")
 
+// ErrUnauthorized is the HTTP 401 case of ErrInvalidToken (errors.Is matches
+// both): the PAT itself is invalid, revoked or expired. A 403 can also be a
+// transient rate limit, so background re-verification keys off this one only.
+var ErrUnauthorized = fmt.Errorf("%w: 401 unauthorized", ErrInvalidToken)
+
 // Identity is the result of a successful PAT verification.
 type Identity struct {
 	// Login is the forge username the PAT authenticates as.
@@ -204,7 +209,10 @@ func checkStatus(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ErrUnauthorized
+	}
+	if resp.StatusCode == http.StatusForbidden {
 		return ErrInvalidToken
 	}
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))

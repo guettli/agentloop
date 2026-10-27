@@ -13,6 +13,7 @@ import (
 	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/forgetoken"
 	"github.com/guettli/agentloop/internal/tracker"
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 func getForgeAuth(t *testing.T, s *Server) forgeAuthStatus {
@@ -109,7 +110,7 @@ func TestForgeAuthReverifiesStalePersonalToken(t *testing.T) {
 	connectForge(t, s, "alice", "alice")
 	later := s.now().Add(personalTokenReverifyInterval + time.Minute)
 	s.SetClock(func() time.Time { return later })
-	fv.err = forgeauth.ErrInvalidToken
+	fv.err = forgeauth.ErrUnauthorized
 
 	st := getForgeAuth(t, s)
 	if fv.gotToken != "agl_user_pat" {
@@ -181,5 +182,121 @@ func TestForgeAuthNamesTokenSource(t *testing.T) {
 	st := getForgeAuth(t, s)
 	if len(st.TokenSources) != 1 || st.TokenSources[0] != "GITHUB_TOKEN" {
 		t.Fatalf("TokenSources = %v, want [GITHUB_TOKEN]", st.TokenSources)
+	}
+}
+
+// TestChatDoesNotClearRejection: chat endpoints build the per-user client but
+// make no forge call, so they must not count as proof the PAT works.
+func TestChatDoesNotClearRejection(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.commentErr = gitHub401()
+	_ = authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/comments", `{"body":"hi"}`)
+
+	seedParkedChat(t, s, "demo", "plan", 7)
+	if w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/chat", ""); w.Code != http.StatusOK {
+		t.Fatalf("chat status %d, body=%s", w.Code, w.Body.String())
+	}
+	if st := getForgeAuth(t, s); st.Personal == nil || !st.Personal.Rejected {
+		t.Fatalf("personal = %+v, want still rejected after a chat read", st.Personal)
+	}
+}
+
+// TestSetLabels401MarksRejected: the wrapper covers every ForgeActor method,
+// not just comments.
+func TestSetLabels401MarksRejected(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/plan")
+	ff.setErr = gitHub401()
+
+	if w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/urgent", ""); w.Code != http.StatusBadGateway {
+		t.Fatalf("urgent status %d, want 502 — body=%s", w.Code, w.Body.String())
+	}
+	if st := getForgeAuth(t, s); st.Personal == nil || !st.Personal.Rejected {
+		t.Fatalf("personal = %+v, want rejected after a 401 on SetLabels", st.Personal)
+	}
+}
+
+// TestForgeAuthReverify403NotRejected: GitHub answers 403 on a rate limit,
+// which says nothing about the PAT being revoked.
+func TestForgeAuthReverify403NotRejected(t *testing.T) {
+	s, _, fv := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	later := s.now().Add(personalTokenReverifyInterval + time.Minute)
+	s.SetClock(func() time.Time { return later })
+	fv.err = forgeauth.ErrInvalidToken
+
+	if st := getForgeAuth(t, s); st.Personal == nil || st.Personal.Rejected {
+		t.Fatalf("personal = %+v, want not rejected on a 403", st.Personal)
+	}
+}
+
+// TestForgeAuthUndecryptableTokenRejected: a PAT sealed under a rotated key
+// is reported once as rejected and not retried on every poll.
+func TestForgeAuthUndecryptableTokenRejected(t *testing.T) {
+	s, _, fv := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	fi, _, err := s.cfg.Store.GetForgeIdentity("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi.TokenEnc = "bm90LXNlYWxlZA=="
+	if err := s.cfg.Store.PutForgeIdentity(fi); err != nil {
+		t.Fatal(err)
+	}
+	later := s.now().Add(personalTokenReverifyInterval + time.Minute)
+	s.SetClock(func() time.Time { return later })
+
+	if st := getForgeAuth(t, s); st.Personal == nil || !st.Personal.Rejected {
+		t.Fatalf("personal = %+v, want rejected", st.Personal)
+	}
+	if fv.gotToken != "" {
+		t.Fatalf("verifier called with an undecryptable token")
+	}
+	stored, _, err := s.cfg.Store.GetForgeIdentity("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.LastVerifiedAt.Equal(later) {
+		t.Errorf("LastVerifiedAt = %v, want %v so polls stop retrying", stored.LastVerifiedAt, later)
+	}
+}
+
+// TestUpdateForgeIdentitySkipsReplacedIdentity: a re-verify that started
+// before a reconnect or disconnect must not write the old record back.
+func TestUpdateForgeIdentitySkipsReplacedIdentity(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	old, _, err := s.cfg.Store.GetForgeIdentity("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconnect with a new PAT.
+	connectForge(t, s, "alice", "alice")
+	ok, err := s.cfg.Store.UpdateForgeIdentity("alice", old.TokenEnc, func(fi *store.ForgeIdentity) {
+		fi.RejectedAt = s.now()
+	})
+	if err != nil || ok {
+		t.Fatalf("update after reconnect: ok=%v err=%v, want skipped", ok, err)
+	}
+	cur, _, _ := s.cfg.Store.GetForgeIdentity("alice")
+	if !cur.RejectedAt.IsZero() || cur.TokenEnc == old.TokenEnc {
+		t.Fatalf("reconnected identity was clobbered: %+v", cur)
+	}
+
+	// Disconnect.
+	if err := s.cfg.Store.DeleteForgeIdentity("alice"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = s.cfg.Store.UpdateForgeIdentity("alice", cur.TokenEnc, func(fi *store.ForgeIdentity) {
+		fi.RejectedAt = s.now()
+	})
+	if err != nil || ok {
+		t.Fatalf("update after disconnect: ok=%v err=%v, want skipped", ok, err)
+	}
+	if _, found, _ := s.cfg.Store.GetForgeIdentity("alice"); found {
+		t.Fatal("disconnected identity was resurrected")
 	}
 }

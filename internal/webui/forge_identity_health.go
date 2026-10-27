@@ -33,9 +33,12 @@ const personalTokenReverifyInterval = time.Hour
 const personalTokenReverifyTimeout = 5 * time.Second
 
 // isForgeAuthRejected reports whether err is the forge answering 401 for the
-// PAT. tracker.NewWithToken surfaces that through go-github's ErrorResponse
-// ("POST …: 401 Bad credentials") or the forge library's HTTPError, depending
-// on the call, and through tracker's own auth-failure type on its probes.
+// PAT. On GitHub the per-user client surfaces that as go-github's
+// ErrorResponse ("POST …: 401 Bad credentials"); tracker's own probes wrap it
+// as an auth failure, and the forge library builds HTTPError for a few
+// endpoints. Gitea and GitLab return their SDKs' own error types, which are
+// not matched here: for those identities the hourly re-verify in
+// personalForgeAuth is what flags a revoked PAT.
 func isForgeAuthRejected(err error) bool {
 	if err == nil {
 		return false
@@ -54,18 +57,19 @@ func isForgeAuthRejected(err error) bool {
 	return false
 }
 
-// noteIdentityRejected records that the forge answered 401 for fi's PAT, so
-// the banner flags it without waiting for the next re-verification.
-func (s *Server) noteIdentityRejected(fi *store.ForgeIdentity) {
-	fi.RejectedAt = s.now()
-	if err := s.cfg.Store.PutForgeIdentity(fi); err != nil {
-		slog.Error("record rejected forge identity", "component", "webui", "user", fi.Username, "err", err)
+// updateIdentity applies fn to fi's stored record atomically, skipping it when
+// the identity was reconnected or disconnected since fi was read.
+func (s *Server) updateIdentity(fi *store.ForgeIdentity, what string, fn func(*store.ForgeIdentity)) {
+	if _, err := s.cfg.Store.UpdateForgeIdentity(fi.Username, fi.TokenEnc, fn); err != nil {
+		slog.Error(what, "component", "webui", "user", fi.Username, "err", err)
 	}
 }
 
-// rejectionRecordingActor wraps the per-user ForgeActor and records a 401 on
-// the identity, so every action handler feeds the banner without each one
-// checking the error itself.
+// rejectionRecordingActor wraps the per-user ForgeActor and records the
+// outcome on the identity, so every action handler feeds the banner without
+// each one checking the error itself: a 401 sets RejectedAt, a successful
+// forge call clears it. Only real forge calls go through here; read-only
+// endpoints that merely build the client (chat) leave the state alone.
 type rejectionRecordingActor struct {
 	ForgeActor
 	s        *Server
@@ -73,8 +77,19 @@ type rejectionRecordingActor struct {
 }
 
 func (a *rejectionRecordingActor) note(err error) error {
+	if err == nil {
+		if !a.identity.RejectedAt.IsZero() {
+			a.s.updateIdentity(a.identity, "clear forge identity rejection", func(fi *store.ForgeIdentity) {
+				fi.RejectedAt = time.Time{}
+			})
+		}
+		return nil
+	}
 	if isForgeAuthRejected(err) {
-		a.s.noteIdentityRejected(a.identity)
+		now := a.s.now()
+		a.s.updateIdentity(a.identity, "record rejected forge identity", func(fi *store.ForgeIdentity) {
+			fi.RejectedAt = now
+		})
 	}
 	return err
 }
@@ -121,8 +136,8 @@ type personalForgeAuthStatus struct {
 	Domain string `json:"domain"`
 
 	// Rejected is true when the forge answered 401 for the PAT on the last
-	// verification or mutation. Every Web UI action fails until the user
-	// reconnects.
+	// verification or mutation, or the stored PAT can no longer be decrypted.
+	// Every Web UI action fails until the user reconnects.
 	Rejected bool `json:"rejected"`
 
 	// RejectedAt is when that 401 was observed, RFC3339 UTC. Set with Rejected.
@@ -145,8 +160,9 @@ type personalForgeAuthStatus struct {
 
 // personalForgeAuth loads the caller's forge identity, re-verifies its PAT
 // when the last check is older than personalTokenReverifyInterval, and
-// summarises its health. It returns nil when the caller is not a user session,
-// identities are not enabled, or no identity is connected.
+// summarises its health. It returns nil when the request carries no
+// authenticated user (session cookie or API token), identities are not
+// enabled, or no identity is connected.
 func (s *Server) personalForgeAuth(r *http.Request) *personalForgeAuthStatus {
 	username, ok := s.authenticatedUser(r)
 	if !ok {
@@ -191,33 +207,45 @@ func (s *Server) personalForgeAuth(r *http.Request) *personalForgeAuthStatus {
 
 // reverifyIdentity re-runs the current-user check for fi's PAT and persists
 // the outcome: a success refreshes LastVerifiedAt and ExpiresAt and clears
-// RejectedAt, a 401/403 sets RejectedAt. A transient failure (forge down,
-// timeout) changes nothing, so the next poll retries.
+// RejectedAt, a 401 sets RejectedAt. A 403 (possibly a rate limit) or a
+// transient failure (forge down, timeout) changes nothing, so a later poll
+// retries. A PAT that no longer decrypts (encryption key rotated) is marked
+// rejected once, so the banner asks for a reconnect instead of every poll
+// logging the same error. fi is updated in place to match what was stored.
 func (s *Server) reverifyIdentity(ctx context.Context, fi *store.ForgeIdentity, now time.Time) {
 	token, err := store.DecryptToken(s.cfg.TokenEncKey, fi.TokenEnc)
 	if err != nil {
 		slog.Error("decrypt forge identity token", "component", "webui", "user", fi.Username, "err", err)
+		s.markReverified(fi, func(stored *store.ForgeIdentity) {
+			stored.LastVerifiedAt = now
+			stored.RejectedAt = now
+		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, personalTokenReverifyTimeout)
 	defer cancel()
 	id, err := s.cfg.ForgeVerifier.Verify(ctx, fi.Provider, fi.Domain, token)
-	if errors.Is(err, forgeauth.ErrInvalidToken) {
-		fi.LastVerifiedAt = now
-		fi.RejectedAt = now
-		if err := s.cfg.Store.PutForgeIdentity(fi); err != nil {
-			slog.Error("record rejected forge identity", "component", "webui", "user", fi.Username, "err", err)
-		}
+	if errors.Is(err, forgeauth.ErrUnauthorized) {
+		s.markReverified(fi, func(stored *store.ForgeIdentity) {
+			stored.LastVerifiedAt = now
+			stored.RejectedAt = now
+		})
 		return
 	}
 	if err != nil {
 		slog.Warn("re-verify forge identity", "component", "webui", "user", fi.Username, "err", err)
 		return
 	}
-	fi.LastVerifiedAt = now
-	fi.ExpiresAt = id.ExpiresAt
-	fi.RejectedAt = time.Time{}
-	if err := s.cfg.Store.PutForgeIdentity(fi); err != nil {
-		slog.Error("store re-verified forge identity", "component", "webui", "user", fi.Username, "err", err)
-	}
+	s.markReverified(fi, func(stored *store.ForgeIdentity) {
+		stored.LastVerifiedAt = now
+		stored.ExpiresAt = id.ExpiresAt
+		stored.RejectedAt = time.Time{}
+	})
+}
+
+// markReverified stores a re-verification outcome atomically and mirrors it
+// onto fi for the response being built.
+func (s *Server) markReverified(fi *store.ForgeIdentity, fn func(*store.ForgeIdentity)) {
+	s.updateIdentity(fi, "store re-verified forge identity", fn)
+	fn(fi)
 }
