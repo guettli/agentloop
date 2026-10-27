@@ -64,33 +64,44 @@ func adminEnvToken(domain string) string {
 	return os.Getenv("FORGE_ADMIN_TOKEN")
 }
 
-func envToken(domain string) string {
-	switch domain {
-	case "github.com":
-		if t := os.Getenv("GITHUB_TOKEN"); t != "" {
-			return t
-		}
-		if t := os.Getenv("GH_TOKEN"); t != "" {
-			return t
-		}
-	case "gitlab.com":
-		if t := os.Getenv("GITLAB_TOKEN"); t != "" {
-			return t
-		}
-		if t := os.Getenv("GLAB_TOKEN"); t != "" {
-			return t
-		}
-	case "codeberg.org":
-		if t := os.Getenv("GITEA_TOKEN"); t != "" {
-			return t
-		}
-	case "bitbucket.org":
-		if t := os.Getenv("BITBUCKET_TOKEN"); t != "" {
-			return t
+// envTokenNames lists, per domain, the environment variables TokenForDomain
+// consults in order before the FORGE_TOKEN fallback.
+var envTokenNames = map[string][]string{
+	"github.com":    {"GITHUB_TOKEN", "GH_TOKEN"},
+	"gitlab.com":    {"GITLAB_TOKEN", "GLAB_TOKEN"},
+	"codeberg.org":  {"GITEA_TOKEN"},
+	"bitbucket.org": {"BITBUCKET_TOKEN"},
+}
+
+// envTokenSource returns the name and value of the first environment variable
+// that holds domain's token, or two empty strings.
+func envTokenSource(domain string) (name, token string) {
+	// FORGE_TOKEN is the fallback for any domain.
+	for _, n := range append(envTokenNames[domain], "FORGE_TOKEN") {
+		if t := os.Getenv(n); t != "" {
+			return n, t
 		}
 	}
-	// FORGE_TOKEN is the fallback for any domain.
-	return os.Getenv("FORGE_TOKEN")
+	return "", ""
+}
+
+func envToken(domain string) string {
+	_, t := envTokenSource(domain)
+	return t
+}
+
+// TokenSourceForDomain names where TokenForDomain finds domain's token: the
+// environment variable (e.g. "GITHUB_TOKEN"), "forge config" for forge's own
+// config file, or "" when none is configured. The Web UI's forge-token banner
+// shows it so the operator knows which credential to rotate.
+func TokenSourceForDomain(domain string) string {
+	if n, _ := envTokenSource(domain); n != "" {
+		return n
+	}
+	if configToken(domain) != "" {
+		return "forge config"
+	}
+	return ""
 }
 
 // configToken reads the per-domain token from forge's user config file.

@@ -73,3 +73,24 @@ func TestAdminTokenForDomain(t *testing.T) {
 		t.Fatalf("unknown-domain admin token = %q, want forge-admin", got)
 	}
 }
+
+func TestTokenSourceForDomain(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "gh-cli")
+	t.Setenv("FORGE_TOKEN", "")
+	if got := TokenSourceForDomain("github.com"); got != "GH_TOKEN" {
+		t.Fatalf("github.com source = %q, want GH_TOKEN", got)
+	}
+	t.Setenv("GITHUB_TOKEN", "gh-tok")
+	if got := TokenSourceForDomain("github.com"); got != "GITHUB_TOKEN" {
+		t.Fatalf("github.com source = %q, want GITHUB_TOKEN", got)
+	}
+	if got := TokenSourceForDomain("example.com"); got != "" {
+		t.Fatalf("unconfigured domain source = %q, want empty", got)
+	}
+	t.Setenv("FORGE_TOKEN", "fallback")
+	if got := TokenSourceForDomain("example.com"); got != "FORGE_TOKEN" {
+		t.Fatalf("fallback source = %q, want FORGE_TOKEN", got)
+	}
+}

@@ -78,6 +78,16 @@ type ForgeIdentity struct {
 	// LastVerifiedAt is the last time the PAT was confirmed live against the
 	// forge's current-user endpoint. Drives the 24h re-ping in the SPA.
 	LastVerifiedAt time.Time `json:"lastVerifiedAt,omitempty"`
+
+	// ExpiresAt is the PAT's expiry as the forge reported it at the last
+	// verification. Zero when the forge does not report one.
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+
+	// RejectedAt is when the forge last answered 401 for this PAT, either on a
+	// re-verification or on a mutation. Zero while the PAT is accepted; a
+	// successful re-verification or reconnect clears it. Drives the personal
+	// half of the forge-token banner.
+	RejectedAt time.Time `json:"rejectedAt,omitempty"`
 }
 
 // ParseEncryptionKey decodes a base64 (std) encoded AES-256 key and validates
@@ -177,6 +187,31 @@ func (s *Store) PutForgeIdentity(fi *ForgeIdentity) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeJSON(s.forgeIdentityPath(fi.Username), fi)
+}
+
+// UpdateForgeIdentity applies fn to username's stored identity and writes it
+// back, all under the store lock, so concurrent writers (the status poll's
+// re-verify, an action recording a 401, a reconnect) cannot clobber each
+// other with a stale snapshot. tokenEnc is the sealed PAT the caller observed:
+// when the stored identity was replaced (reconnect) or removed (disconnect)
+// in the meantime, the update is skipped and updated is false.
+func (s *Store) UpdateForgeIdentity(username, tokenEnc string, fn func(*ForgeIdentity)) (updated bool, err error) {
+	if err := ValidateUsername(username); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := s.forgeIdentityPath(username)
+	var fi ForgeIdentity
+	ok, err := readJSON(path, &fi)
+	if err != nil {
+		return false, err
+	}
+	if !ok || fi.TokenEnc != tokenEnc {
+		return false, nil
+	}
+	fn(&fi)
+	return true, writeJSON(path, &fi)
 }
 
 // DeleteForgeIdentity removes the forge identity for username. A missing

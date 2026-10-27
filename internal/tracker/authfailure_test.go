@@ -17,7 +17,7 @@ import (
 func TestCheckRepoWriteAccessUnauthorized(t *testing.T) {
 	exp := "2026-08-24 09:36:12 UTC"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(tokenExpiryHeader, exp)
+		w.Header().Set(TokenExpiryHeader, exp)
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"message": "Bad credentials"}`))
 	}))
@@ -32,7 +32,7 @@ func TestCheckRepoWriteAccessUnauthorized(t *testing.T) {
 	if !authFail {
 		t.Fatalf("IsAuthFailure = false for a 401; err = %v", err)
 	}
-	want, _ := parseTokenExpiry(exp)
+	want, _ := ParseTokenExpiry(exp)
 	if !gotExp.Equal(want) {
 		t.Fatalf("auth error expiry = %v, want %v", gotExp, want)
 	}
@@ -48,7 +48,7 @@ func TestCheckRepoWriteAccessUnauthorized(t *testing.T) {
 func TestForgeTokenExpiryCapturedOnSuccess(t *testing.T) {
 	exp := "2026-08-24 09:36:12 UTC"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(tokenExpiryHeader, exp)
+		w.Header().Set(TokenExpiryHeader, exp)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"permissions": {"push": true}}`))
 	}))
@@ -65,7 +65,7 @@ func TestForgeTokenExpiryCapturedOnSuccess(t *testing.T) {
 	if !ok {
 		t.Fatal("ForgeTokenExpiry should be known after a call that returned the header")
 	}
-	want, _ := parseTokenExpiry(exp)
+	want, _ := ParseTokenExpiry(exp)
 	if !got.Equal(want) {
 		t.Fatalf("ForgeTokenExpiry = %v, want %v", got, want)
 	}
@@ -84,13 +84,13 @@ func TestParseTokenExpiry(t *testing.T) {
 		{"not a date", false, time.Time{}},
 	}
 	for _, tc := range cases {
-		got, ok := parseTokenExpiry(tc.in)
+		got, ok := ParseTokenExpiry(tc.in)
 		if ok != tc.ok {
-			t.Errorf("parseTokenExpiry(%q) ok = %v, want %v", tc.in, ok, tc.ok)
+			t.Errorf("ParseTokenExpiry(%q) ok = %v, want %v", tc.in, ok, tc.ok)
 			continue
 		}
 		if ok && !got.Equal(tc.want) {
-			t.Errorf("parseTokenExpiry(%q) = %v, want %v", tc.in, got, tc.want)
+			t.Errorf("ParseTokenExpiry(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 }

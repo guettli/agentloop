@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/guettli/agentloop/internal/tracker"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -28,6 +29,11 @@ import (
 // distinct from a transient forge outage (which surfaces as a generic error).
 var ErrInvalidToken = errors.New("forge rejected the token")
 
+// ErrUnauthorized is the HTTP 401 case of ErrInvalidToken (errors.Is matches
+// both): the PAT itself is invalid, revoked or expired. A 403 can also be a
+// transient rate limit, so background re-verification keys off this one only.
+var ErrUnauthorized = fmt.Errorf("%w: 401 unauthorized", ErrInvalidToken)
+
 // Identity is the result of a successful PAT verification.
 type Identity struct {
 	// Login is the forge username the PAT authenticates as.
@@ -35,6 +41,10 @@ type Identity struct {
 	// Scopes is the set of token scopes the forge reported, best effort. Empty
 	// when the forge does not expose them (Gitea/GitLab PATs).
 	Scopes []string
+	// ExpiresAt is the PAT's expiry from GitHub's
+	// github-authentication-token-expiration header. Zero when the forge does
+	// not report one (a non-expiring token, Gitea/GitLab).
+	ExpiresAt time.Time
 }
 
 // Verifier resolves a PAT to its forge identity. The zero value is usable and
@@ -120,7 +130,11 @@ func (v *Verifier) verifyGitHub(ctx context.Context, domain, token string) (*Ide
 	if body.Login == "" {
 		return nil, errors.New("forge returned an empty login")
 	}
-	return &Identity{Login: body.Login, Scopes: parseScopes(resp.Header.Get("X-OAuth-Scopes"))}, nil
+	id := &Identity{Login: body.Login, Scopes: parseScopes(resp.Header.Get("X-OAuth-Scopes"))}
+	if exp, ok := tracker.ParseTokenExpiry(resp.Header.Get(tracker.TokenExpiryHeader)); ok {
+		id.ExpiresAt = exp
+	}
+	return id, nil
 }
 
 func (v *Verifier) verifyGitea(ctx context.Context, domain, token string) (*Identity, error) {
@@ -195,7 +209,10 @@ func checkStatus(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ErrUnauthorized
+	}
+	if resp.StatusCode == http.StatusForbidden {
 		return ErrInvalidToken
 	}
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
