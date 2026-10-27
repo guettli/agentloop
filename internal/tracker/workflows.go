@@ -52,6 +52,17 @@ type WorkflowRun struct {
 	// so a run on a fork's branch also reports 0. checkCIWorkflows uses it
 	// to link the tracking issue to the PR whose CI broke (issue #869).
 	PRNumber int
+
+	// HeadBranch is the branch the run executed on ("main", a fix branch,
+	// or GitHub's temporary "gh-readonly-queue/..." merge-queue branch).
+	HeadBranch string
+
+	// Event is the triggering event ("push", "pull_request", "schedule",
+	// "workflow_dispatch", "merge_group", ...). Together with HeadBranch it
+	// tells "CI on the default branch recovered" apart from "a fix branch's
+	// own PR run is green", which must not close the tracking issue the fix
+	// is for (issue #1490).
+	Event string
 }
 
 // listGitHubWorkflowRuns fetches recent workflow runs from the GitHub Actions
@@ -94,6 +105,8 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 			HTMLURL:      r.GetHTMLURL(),
 			RunAttempt:   r.GetRunAttempt(),
 			PRNumber:     firstPRNumber(r.PullRequests),
+			HeadBranch:   r.GetHeadBranch(),
+			Event:        r.GetEvent(),
 		})
 	}
 	return out, nil

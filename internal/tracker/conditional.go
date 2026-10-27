@@ -160,6 +160,8 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 			HTMLURL      string `json:"html_url"`
 			WorkflowID   int64  `json:"workflow_id"`
 			RunAttempt   int    `json:"run_attempt"`
+			HeadBranch   string `json:"head_branch"`
+			Event        string `json:"event"`
 			PullRequests []struct {
 				Number int `json:"number"`
 			} `json:"pull_requests"`
@@ -182,6 +184,10 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 				break
 			}
 		}
+		// HeadBranch/Event must stay in sync with the go-github producer in
+		// ListWorkflowRuns: the recovery gate in checkCIWorkflows reads them,
+		// and a field populated on only one of the two paths would silently
+		// drop the gate whenever the ETag path is taken (issue #1490).
 		out = append(out, WorkflowRun{
 			WorkflowName: r.Name,
 			RunID:        r.ID,
@@ -189,6 +195,8 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 			HTMLURL:      r.HTMLURL,
 			RunAttempt:   r.RunAttempt,
 			PRNumber:     prNumber,
+			HeadBranch:   r.HeadBranch,
+			Event:        r.Event,
 		})
 	}
 	return out, false, resp.Header.Get("ETag"), nil
