@@ -43,6 +43,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -60,6 +61,43 @@ const (
 	sessionsTarName = "sessions.tar.gz"
 	codePatchName   = "code/delta.patch"
 )
+
+// isProcessLocal reports whether a session-store entry is process-local state of
+// the acpx that wrote it, never valid in another Pod:
+//
+//   - `<id>.stream.lock` (the session turn lock, also used for the
+//     `ensure:<hash>` ensure lock) and the `<lock>.guard` beside each one; both
+//     record their owner as pid + process birth identity, including the owner's
+//     pid namespace;
+//   - `<lock>.reclaim`, the directory fs-safe's sidecar lock mkdirs while it
+//     reclaims a stale guard — left behind by a kill mid-reclaim, it makes every
+//     later acquirer wait on it, the same hang;
+//   - the `acpx-write-*` and `session-turn-*` temp directories acpx stages an
+//     atomic write or a lock publish in, garbage once their writer is gone.
+//
+// Such a lock is meaningless outside the Pod that wrote it, and on the SAME node
+// it is poison (issue #1494): acpx 0.19.2 cannot tell whether an owner in a
+// foreign pid namespace has exited (the boot id matches, the pid namespace does
+// not — compareLinuxScope answers "unknown"), so it never reclaims the lock and
+// acquireSessionTurn retries forever. A snapshot taken while acpx still held a
+// turn — the wind-down save races the detached queue owner, and a
+// session-setup timeout kills ensure while it holds its own ensure lock — made
+// every later `sessions ensure --model` on that session hang until the
+// session-setup timeout, and each failed attempt re-saved the lock.
+//
+// Nothing in a restored worker can be the owner, so none of this is carried
+// across a snapshot: dropped on Pack, and dropped again on Unpack so snapshots
+// already written with it heal on their next restore. The acpx session store is
+// flat, so only basenames are matched.
+func isProcessLocal(name string) bool {
+	base := path.Base(name)
+	for _, suffix := range []string{".lock", ".lock.guard", ".lock.reclaim", ".lock.guard.reclaim"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(base, "acpx-write-") || strings.HasPrefix(base, "session-turn-")
+}
 
 // DefaultMaxCodeBytes caps the code delta patch so a stray build directory the
 // agent forgot to gitignore cannot blow up the gRPC transfer. On exceed the
@@ -109,6 +147,10 @@ type PackResult struct {
 	CodeSkipReason string
 	// Base is the forge base the delta was taken against.
 	Base string
+	// DroppedLocks lists the acpx process locks (and other process-local
+	// entries, see isProcessLocal) left out of the session tree, relative to
+	// SessionsDir, for the caller to log.
+	DroppedLocks []string
 }
 
 // ConflictError is returned by Unpack when the code patch does not apply cleanly
@@ -183,9 +225,11 @@ func Pack(ctx context.Context, w io.Writer, opt PackOptions) (PackResult, error)
 		// A session store is conversation JSON, small enough to buffer — the same
 		// in-memory tar.gz pattern the credential path already uses.
 		var sessBuf bytes.Buffer
-		if err := sessionsnap.Pack(opt.SessionsDir, &sessBuf); err != nil {
+		dropped, err := sessionsnap.PackFiltered(opt.SessionsDir, &sessBuf, isProcessLocal)
+		if err != nil {
 			return res, fmt.Errorf("envsnap: pack sessions: %w", err)
 		}
+		res.DroppedLocks = dropped
 		if err := writeTarFile(tw, sessionsTarName, sessBuf.Bytes()); err != nil {
 			return res, err
 		}
@@ -209,13 +253,23 @@ type UnpackOptions struct {
 	CloneDir string
 }
 
+// UnpackResult reports what Unpack restored, for the caller to log.
+type UnpackResult struct {
+	// DroppedLocks lists the acpx process locks found in the snapshot's session
+	// tree and not restored (see isProcessLocal), relative to SessionsDir. Non-empty
+	// only for a snapshot written before Pack started dropping them.
+	DroppedLocks []string
+}
+
 // Unpack restores an envsnap stream: the session tree into SessionsDir and, when
 // present, the code delta onto CloneDir via `git apply --3way`. A replay
-// conflict is returned as *ConflictError.
-func Unpack(ctx context.Context, r io.Reader, opt UnpackOptions) error {
+// conflict is returned as *ConflictError; the result is valid alongside it,
+// since the session tree is restored before the code delta is replayed.
+func Unpack(ctx context.Context, r io.Reader, opt UnpackOptions) (UnpackResult, error) {
+	var res UnpackResult
 	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return fmt.Errorf("envsnap: open gzip: %w", err)
+		return res, fmt.Errorf("envsnap: open gzip: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
@@ -230,46 +284,48 @@ func Unpack(ctx context.Context, r io.Reader, opt UnpackOptions) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("envsnap: read tar: %w", err)
+			return res, fmt.Errorf("envsnap: read tar: %w", err)
 		}
 		name := filepath.ToSlash(filepath.Clean(hdr.Name))
 		switch name {
 		case ManifestFile:
 			b, err := io.ReadAll(tr)
 			if err != nil {
-				return fmt.Errorf("envsnap: read manifest: %w", err)
+				return res, fmt.Errorf("envsnap: read manifest: %w", err)
 			}
 			if err := json.Unmarshal(b, &man); err != nil {
-				return fmt.Errorf("envsnap: parse manifest: %w", err)
+				return res, fmt.Errorf("envsnap: parse manifest: %w", err)
 			}
 			haveManifest = true
 		case codePatchName:
 			b, err := io.ReadAll(tr)
 			if err != nil {
-				return fmt.Errorf("envsnap: read code patch: %w", err)
+				return res, fmt.Errorf("envsnap: read code patch: %w", err)
 			}
 			patch = b
 		case sessionsTarName:
 			if opt.SessionsDir == "" {
 				continue
 			}
-			if err := sessionsnap.Unpack(tr, opt.SessionsDir); err != nil {
-				return fmt.Errorf("envsnap: unpack sessions: %w", err)
+			dropped, err := sessionsnap.UnpackFiltered(tr, opt.SessionsDir, isProcessLocal)
+			if err != nil {
+				return res, fmt.Errorf("envsnap: unpack sessions: %w", err)
 			}
+			res.DroppedLocks = dropped
 		default:
 			// Unknown entry from a newer format: ignore for forward compat.
 		}
 	}
 	if !haveManifest {
-		return fmt.Errorf("envsnap: archive has no %s", ManifestFile)
+		return res, fmt.Errorf("envsnap: archive has no %s", ManifestFile)
 	}
 
 	if len(patch) > 0 && opt.CloneDir != "" {
 		if err := applyCodeDelta(ctx, opt.CloneDir, patch); err != nil {
-			return err
+			return res, err
 		}
 	}
-	return nil
+	return res, nil
 }
 
 // captureCodeDelta stages the whole worktree (`git add -A`) and returns a binary
