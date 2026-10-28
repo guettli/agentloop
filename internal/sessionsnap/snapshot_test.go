@@ -23,7 +23,7 @@ func TestPackUnpackRoundTrip(t *testing.T) {
 	writeFile(t, filepath.Join(src, "history", "0002.json"), `{"role":"assistant"}`)
 
 	var buf bytes.Buffer
-	if err := Pack(src, &buf); err != nil {
+	if _, err := PackFiltered(src, &buf, nil); err != nil {
 		t.Fatalf("Pack: %v", err)
 	}
 
@@ -50,7 +50,7 @@ func TestPackUnpackRoundTrip(t *testing.T) {
 // archive, and unpacking it just creates the (empty) destination.
 func TestPackMissingDir(t *testing.T) {
 	var buf bytes.Buffer
-	if err := Pack(filepath.Join(t.TempDir(), "does-not-exist"), &buf); err != nil {
+	if _, err := PackFiltered(filepath.Join(t.TempDir(), "does-not-exist"), &buf, nil); err != nil {
 		t.Fatalf("Pack missing dir: %v", err)
 	}
 	dest := filepath.Join(t.TempDir(), "restored")

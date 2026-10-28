@@ -18,24 +18,19 @@ import (
 	"strings"
 )
 
-// Pack writes dir as a gzip-compressed tar to w. Paths in the archive are
-// relative to dir (dir itself is not an entry), so Unpack restores the tree
+// PackFiltered writes dir as a gzip-compressed tar to w. Paths in the archive
+// are relative to dir (dir itself is not an entry), so Unpack restores the tree
 // directly under its destination. A missing dir is treated as empty (an agent
 // with no session state yet packs to an empty archive rather than failing).
 // Only regular files and directories are archived; symlinks and other special
 // files are skipped, since the acpx session store contains neither and copying
 // them across a trust boundary would be a needless hazard.
-func Pack(dir string, w io.Writer) error {
-	_, err := PackFiltered(dir, w, nil)
-	return err
-}
-
-// PackFiltered is Pack with a filter: a regular file or directory whose archive
-// name (slash-separated, relative to dir) makes skip return true is left out of
-// the archive — a directory together with everything beneath it. The skipped
-// names are returned (a directory with a trailing "/") so the caller can report
-// them; a filter that drops files without saying so would be a silent fallback.
-// A nil skip packs everything.
+//
+// A regular file or directory whose archive name (slash-separated, relative to
+// dir) makes skip return true is left out of the archive — a directory together
+// with everything beneath it. The skipped names are returned (a directory with a
+// trailing "/") so the caller can report them; a filter that drops files without
+// saying so would be a silent fallback. A nil skip packs everything.
 func PackFiltered(dir string, w io.Writer, skip func(name string) bool) ([]string, error) {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
@@ -143,7 +138,7 @@ func tarTree(tw *tar.Writer, base, root string, skip func(name string) bool) ([]
 	return skipped, err
 }
 
-// Unpack restores a Pack'd tar.gz stream into dest, creating dest and any
+// Unpack restores a PackFiltered tar.gz stream into dest, creating dest and any
 // parent dirs. It rejects entries whose path escapes dest (absolute paths or
 // ".." traversal), so a malformed or hostile archive cannot write outside the
 // session directory.

@@ -409,7 +409,7 @@ func TestUnpackDropsAcpxLocksFromOlderSnapshot(t *testing.T) {
 
 	// Build the archive the way the pre-fix Pack did: unfiltered session tree.
 	var sessBuf bytes.Buffer
-	if err := sessionsnap.Pack(sessions, &sessBuf); err != nil {
+	if _, err := sessionsnap.PackFiltered(sessions, &sessBuf, nil); err != nil {
 		t.Fatal(err)
 	}
 	man, err := json.Marshal(Manifest{Version: manifestVersion})
