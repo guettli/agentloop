@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -79,6 +83,120 @@ func TestUnpackRejectsTraversal(t *testing.T) {
 
 	if err := Unpack(&buf, t.TempDir()); err == nil {
 		t.Fatal("want error for traversal entry, got nil")
+	}
+}
+
+// skipDrop filters every entry whose basename starts with "drop".
+func skipDrop(name string) bool { return strings.HasPrefix(path.Base(name), "drop") }
+
+// TestPackFilteredSkipsFilesAndSubtrees: a matching file is left out, a matching
+// directory is left out with its whole subtree, and both are reported — the
+// directory once, with a trailing "/".
+func TestPackFilteredSkipsFilesAndSubtrees(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, filepath.Join(src, "keep.json"), "{}")
+	writeFile(t, filepath.Join(src, "drop.lock"), "x")
+	writeFile(t, filepath.Join(src, "nested", "keep.json"), "{}")
+	writeFile(t, filepath.Join(src, "nested", "drop.lock"), "x")
+	writeFile(t, filepath.Join(src, "dropdir", "inner.json"), "x")
+
+	var buf bytes.Buffer
+	skipped, err := PackFiltered(src, &buf, skipDrop)
+	if err != nil {
+		t.Fatalf("PackFiltered: %v", err)
+	}
+	slices.Sort(skipped)
+	if want := []string{"drop.lock", "dropdir/", "nested/drop.lock"}; !slices.Equal(skipped, want) {
+		t.Errorf("skipped = %v, want %v", skipped, want)
+	}
+
+	dest := t.TempDir()
+	if err := Unpack(&buf, dest); err != nil {
+		t.Fatalf("Unpack: %v", err)
+	}
+	assertTree(t, dest, []string{"keep.json", "nested/keep.json"})
+}
+
+// TestUnpackFilteredSkipsFilesAndSubtrees: the restore side of the filter,
+// including a file inside a skipped directory that has no header of its own in
+// the archive (the parent check, not the directory entry, must keep it out).
+func TestUnpackFilteredSkipsFilesAndSubtrees(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range []struct{ name, body string }{
+		{"keep.json", "{}"},
+		{"drop.lock", "x"},
+		{"nested/keep.json", "{}"},
+		{"nested/drop.lock", "x"},
+		{"dropdir/", ""},
+		{"dropdir/inner.json", "x"},
+		{"dropnohdr/inner.json", "x"},
+	} {
+		hdr := &tar.Header{Name: e.name, Mode: 0o600, Size: int64(len(e.body)), Typeflag: tar.TypeReg}
+		if strings.HasSuffix(e.name, "/") {
+			hdr = &tar.Header{Name: e.name, Mode: 0o700, Typeflag: tar.TypeDir}
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, e.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+
+	dest := t.TempDir()
+	skipped, err := UnpackFiltered(&buf, dest, skipDrop)
+	if err != nil {
+		t.Fatalf("UnpackFiltered: %v", err)
+	}
+	slices.Sort(skipped)
+	if want := []string{"drop.lock", "dropdir/", "dropnohdr/", "nested/drop.lock"}; !slices.Equal(skipped, want) {
+		t.Errorf("skipped = %v, want %v", skipped, want)
+	}
+	assertTree(t, dest, []string{"keep.json", "nested/keep.json"})
+}
+
+// TestPackFilteredNilSkipPacksEverything: a nil filter is plain Pack.
+func TestPackFilteredNilSkipPacksEverything(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, filepath.Join(src, "drop.lock"), "x")
+	var buf bytes.Buffer
+	skipped, err := PackFiltered(src, &buf, nil)
+	if err != nil {
+		t.Fatalf("PackFiltered: %v", err)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("skipped = %v, want none", skipped)
+	}
+	dest := t.TempDir()
+	if err := Unpack(&buf, dest); err != nil {
+		t.Fatalf("Unpack: %v", err)
+	}
+	assertTree(t, dest, []string{"drop.lock"})
+}
+
+// assertTree checks that dir holds exactly the given regular files (slash-
+// separated, relative to dir).
+func assertTree(t *testing.T, dir string, want []string) {
+	t.Helper()
+	var got []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		got = append(got, filepath.ToSlash(rel))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("restored files = %v, want %v", got, want)
 	}
 }
 

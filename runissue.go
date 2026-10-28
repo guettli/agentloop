@@ -731,7 +731,13 @@ func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDi
 		return err
 	}
 	defer func() { _ = rc.Close() }()
-	return envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+	res, err := envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+	// Logged even alongside a ConflictError: the session tree was restored
+	// (minus these) before the code replay failed.
+	if len(res.DroppedLocks) > 0 {
+		fmt.Fprintf(os.Stderr, "run-issue: env snapshot restore dropped %d stale acpx lock file(s) a previous worker left in the session store (issue #1494): %s\n", len(res.DroppedLocks), strings.Join(res.DroppedLocks, ", "))
+	}
+	return err
 }
 
 // saveEnv packs the environment (acpx session tree + working-tree delta) and
@@ -743,6 +749,9 @@ func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, 
 	go func() {
 		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
 		if err == nil {
+			if len(res.DroppedLocks) > 0 {
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot left out %d acpx lock file(s) still held at save time (issue #1494): %s\n", len(res.DroppedLocks), strings.Join(res.DroppedLocks, ", "))
+			}
 			switch {
 			case res.CodeSkipped:
 				fmt.Fprintf(os.Stderr, "run-issue: env snapshot dropped code delta: %s (session still captured)\n", res.CodeSkipReason)

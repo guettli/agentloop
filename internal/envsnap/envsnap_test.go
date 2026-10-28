@@ -1,13 +1,21 @@
 package envsnap
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/sessionsnap"
 )
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -63,7 +71,8 @@ func packUnpack(t *testing.T, packOpt PackOptions, unpackOpt UnpackOptions) (Pac
 	if err != nil {
 		return res, err
 	}
-	return res, Unpack(context.Background(), &buf, unpackOpt)
+	_, err = Unpack(context.Background(), &buf, unpackOpt)
+	return res, err
 }
 
 // TestRoundTripUncommitted: the agent left staged, unstaged and untracked edits;
@@ -96,7 +105,7 @@ func TestRoundTripUncommitted(t *testing.T) {
 	git(t, filepath.Dir(fresh), "clone", "--branch", "main", trim(origin), "fresh")
 	restoredSessions := t.TempDir()
 
-	if err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh}); err != nil {
+	if _, err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh}); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -164,7 +173,7 @@ func TestReplayOntoAdvancedBase(t *testing.T) {
 	fresh := filepath.Join(t.TempDir(), "fresh")
 	git(t, filepath.Dir(fresh), "clone", "--branch", "main", origin, "fresh")
 
-	if err := Unpack(context.Background(), &buf, UnpackOptions{CloneDir: fresh}); err != nil {
+	if _, err := Unpack(context.Background(), &buf, UnpackOptions{CloneDir: fresh}); err != nil {
 		t.Fatalf("Unpack onto advanced base: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(fresh, "feature.go")); err != nil || string(got) != "package x\n" {
@@ -210,7 +219,7 @@ func TestReplayConflictResumesOnCleanBase(t *testing.T) {
 	git(t, filepath.Dir(fresh), "clone", "--branch", "main", origin, "fresh")
 	restoredSessions := t.TempDir()
 
-	err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh})
+	_, err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh})
 	var conflict *ConflictError
 	if !errors.As(err, &conflict) {
 		t.Fatalf("expected *ConflictError, got %v", err)
@@ -257,7 +266,7 @@ func TestSizeCapSkipsCodeKeepsSession(t *testing.T) {
 	origin := trim(git(t, clone, "remote", "get-url", "origin"))
 	git(t, filepath.Dir(fresh), "clone", "--branch", "main", origin, "fresh")
 	restoredSessions := t.TempDir()
-	if err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh}); err != nil {
+	if _, err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh}); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(fresh, "big.bin")); !os.IsNotExist(err) {
@@ -290,3 +299,152 @@ func TestPackNoCloneSessionOnly(t *testing.T) {
 }
 
 func trim(s string) string { return string(bytes.TrimSpace([]byte(s))) }
+
+// acpxProcessLocal is the process-local state acpx 0.19.2 can leave in its
+// session store when killed mid-turn — the session turn lock and the ensure lock
+// with their guards, a guard-reclaim directory and an atomic-write temp dir — as
+// Pack/Unpack report it (sorted; directories with a trailing "/").
+var acpxProcessLocal = []string{
+	"acpx-write-Ab12Cd/",
+	"c59e.stream.lock",
+	"c59e.stream.lock.guard",
+	"c59e.stream.lock.guard.reclaim/",
+	"ensure%3A8d6e.stream.lock",
+	"ensure%3A8d6e.stream.lock.guard",
+}
+
+// writeAcpxSessionStore lays out an acpx session store holding a session record,
+// its event log and the process-local leftovers of a worker killed mid-turn.
+func writeAcpxSessionStore(t *testing.T, dir string) {
+	t.Helper()
+	files := map[string]string{
+		"c59e.json":                            `{"schema":"acpx.session.v1"}`,
+		"c59e.stream.ndjson":                   `{"seq":1}` + "\n",
+		"acpx-write-Ab12Cd/record.json":        `{"schema":"acpx.session.v1"}`,
+		"c59e.stream.lock.guard.reclaim/owner": `{"pid":293}`,
+	}
+	for _, name := range acpxProcessLocal {
+		if !strings.HasSuffix(name, "/") {
+			files[name] = `{"pid":293,"processIdentity":{"kind":"linux-proc","pidNamespace":"pid:[4026536839]"}}`
+		}
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// assertSessionStoreWithoutLocks checks that dir holds the session record and
+// event log but none of the process-local entries.
+func assertSessionStoreWithoutLocks(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range []string{"c59e.json", "c59e.stream.ndjson"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("session file %s not restored: %v", name, err)
+		}
+	}
+	for _, name := range acpxProcessLocal {
+		if _, err := os.Stat(filepath.Join(dir, strings.TrimSuffix(name, "/"))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("process-local %s was restored (stat err %v); a lock from another Pod hangs `sessions ensure` (issue #1494)", name, err)
+		}
+	}
+}
+
+// TestPackDropsAcpxLocks: a snapshot taken while acpx still holds a turn must
+// not carry the locks, and Pack reports what it left out (issue #1494). The
+// archive is opened with the UNFILTERED codec so this proves Pack itself drops
+// them, not just Unpack.
+func TestPackDropsAcpxLocks(t *testing.T) {
+	sessions := t.TempDir()
+	writeAcpxSessionStore(t, sessions)
+	var buf bytes.Buffer
+	res, err := Pack(context.Background(), &buf, PackOptions{SessionsDir: sessions})
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	if got := sortedCopy(res.DroppedLocks); !slices.Equal(got, acpxProcessLocal) {
+		t.Errorf("DroppedLocks = %v, want %v", got, acpxProcessLocal)
+	}
+
+	gz, err := gzip.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	restored := t.TempDir()
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("archive has no %s", sessionsTarName)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Name == sessionsTarName {
+			if err := sessionsnap.Unpack(tr, restored); err != nil {
+				t.Fatalf("unfiltered unpack: %v", err)
+			}
+			break
+		}
+	}
+	assertSessionStoreWithoutLocks(t, restored)
+
+	// Pack only filters the archive: the live store keeps its locks.
+	if _, err := os.Stat(filepath.Join(sessions, "c59e.stream.lock")); err != nil {
+		t.Errorf("Pack touched the live session store: %v", err)
+	}
+}
+
+// TestUnpackDropsAcpxLocksFromOlderSnapshot: snapshots written before Pack
+// filtered locks still carry them; restoring one must heal it rather than hang
+// the next `sessions ensure` (issue #1494).
+func TestUnpackDropsAcpxLocksFromOlderSnapshot(t *testing.T) {
+	sessions := t.TempDir()
+	writeAcpxSessionStore(t, sessions)
+
+	// Build the archive the way the pre-fix Pack did: unfiltered session tree.
+	var sessBuf bytes.Buffer
+	if err := sessionsnap.Pack(sessions, &sessBuf); err != nil {
+		t.Fatal(err)
+	}
+	man, err := json.Marshal(Manifest{Version: manifestVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := writeTarFile(tw, ManifestFile, man); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTarFile(tw, sessionsTarName, sessBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := t.TempDir()
+	res, err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restored})
+	if err != nil {
+		t.Fatalf("Unpack: %v", err)
+	}
+	if got := sortedCopy(res.DroppedLocks); !slices.Equal(got, acpxProcessLocal) {
+		t.Errorf("DroppedLocks = %v, want %v", got, acpxProcessLocal)
+	}
+	assertSessionStoreWithoutLocks(t, restored)
+}
+
+func sortedCopy(s []string) []string {
+	c := slices.Clone(s)
+	slices.Sort(c)
+	return c
+}
