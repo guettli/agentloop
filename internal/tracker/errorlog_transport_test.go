@@ -116,6 +116,36 @@ func TestErrorLogTransportLogsByStatus(t *testing.T) {
 	}
 }
 
+// TestErrorLogTransportNamesCredential: a 401 line says which token was
+// rejected, and a Client that doesn't know leaves the attribute out.
+func TestErrorLogTransportNamesCredential(t *testing.T) {
+	for _, credential := range []string{"personal github.com token of alice", ""} {
+		buf := captureLogs(t)
+		rt := errorLogTransport{next: stubRT{status: http.StatusUnauthorized}, credential: credential}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
+			"https://api.github.com/repos/o/r/issues/7/comments", nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		var rec map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+			t.Fatalf("log is not one JSON record (%v): %s", err, buf.String())
+		}
+		got, ok := rec["credential"]
+		if credential == "" {
+			if ok {
+				t.Errorf("credential = %v, want absent", got)
+			}
+			continue
+		}
+		if got != credential {
+			t.Errorf("credential = %v, want %q", got, credential)
+		}
+	}
+}
+
 // TestErrorLogTransportNilNext falls back to http.DefaultTransport rather than
 // panicking on a zero-value transport.
 func TestErrorLogTransportNilNext(t *testing.T) {

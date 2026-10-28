@@ -45,13 +45,14 @@ type ForgeActor interface {
 }
 
 // ForgeClientFactory builds a ForgeActor bound to repoURL, authenticating with
-// the caller's decrypted PAT.
-type ForgeClientFactory func(ctx context.Context, repoURL, token string) (ForgeActor, error)
+// the caller's decrypted PAT. credential names that PAT for the forge-request
+// logs (tracker.WithCredential).
+type ForgeClientFactory func(ctx context.Context, repoURL, token, credential string) (ForgeActor, error)
 
 // defaultForgeClientFactory wraps tracker.NewWithToken so production code talks
 // to a real forge. Installed by New when Config.NewForgeClient is nil.
-func defaultForgeClientFactory(ctx context.Context, repoURL, token string) (ForgeActor, error) {
-	return tracker.NewWithToken(ctx, repoURL, token)
+func defaultForgeClientFactory(ctx context.Context, repoURL, token, credential string) (ForgeActor, error) {
+	return tracker.NewWithToken(ctx, repoURL, token, tracker.WithCredential(credential))
 }
 
 // forgeContext bundles everything an action handler needs after authentication,
@@ -109,13 +110,32 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 		writeJSONError(w, http.StatusInternalServerError, "stored forge token could not be decrypted; reconnect your forge account")
 		return nil, false
 	}
-	client, err := h.s.cfg.NewForgeClient(r.Context(), repo.Config.RepoURL, token)
+	client, err := h.s.cfg.NewForgeClient(r.Context(), repo.Config.RepoURL, token, personalCredential(fi))
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "could not reach the forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, "could not reach the forge as "+personalCredential(fi)+": "+err.Error())
 		return nil, false
 	}
 	client = &rejectionRecordingActor{ForgeActor: client, s: h.s, identity: fi}
 	return &forgeContext{client: client, repo: repo, identity: fi}, true
+}
+
+// personalCredential names fi's PAT in forge-request logs and in action
+// errors, so neither reads like the daemon's shared token failed.
+func personalCredential(fi *store.ForgeIdentity) string {
+	return fmt.Sprintf("personal %s token of %s", fi.Domain, fi.Login)
+}
+
+// forgeError is the message for a failed forge call made with the caller's
+// PAT. A bare "post comment on forge: 401 Bad credentials" sat under a banner
+// about the shared token's expiry and sent the debugging the wrong way
+// (a dashboard comment on guettli/sharedinbox#1201 failed because the user's
+// own PAT was revoked), so it names the token and, on a 401, what to do.
+func (fc *forgeContext) forgeError(action string, err error) string {
+	msg := fmt.Sprintf("%s on forge as %s: %v", action, personalCredential(fc.identity), err)
+	if isForgeAuthRejected(err) {
+		msg += " (your token was rejected; reconnect it)"
+	}
+	return msg
 }
 
 // authorizedLogin reports whether login is allowed to drive actions on the
@@ -162,7 +182,7 @@ func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loo
 	}
 	newLabels := withLoopLabel(issue, target)
 	if err := fc.client.SetLabels(r.Context(), int(number), newLabels); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("set labels", err))
 		return
 	}
 	h.applyMirrorLabels(loopName, int(number), newLabels)
@@ -196,7 +216,7 @@ func (h *apiHandler) ClearIssueSupervisor(w http.ResponseWriter, r *http.Request
 	}
 	labels := removeLabel(labelNames(issue), loop.SupervisorLabel)
 	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("set labels", err))
 		return
 	}
 	h.applyMirrorLabels(loopName, int(number), labels)
@@ -224,7 +244,7 @@ func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopNa
 		labels = removeLabel(labels, loop.UrgentLabel)
 	}
 	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("set labels", err))
 		return
 	}
 	h.applyMirrorLabels(loopName, int(number), labels)
@@ -273,7 +293,7 @@ func (h *apiHandler) toggleAutomerge(w http.ResponseWriter, r *http.Request, loo
 		labels = removeLabel(labels, label)
 	}
 	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("set labels", err))
 		return
 	}
 	h.applyMirrorLabels(loopName, int(number), labels)
@@ -312,7 +332,7 @@ func (h *apiHandler) CreateLoopIssue(w http.ResponseWriter, r *http.Request, loo
 	}
 	issue, err := fc.client.CreateIssue(r.Context(), title, issueBody, []string{planInputLabel})
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "create issue on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("create issue", err))
 		return
 	}
 	h.markIdentityUsed(fc.identity)
@@ -340,7 +360,7 @@ func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loop
 		return
 	}
 	if err := fc.client.CreateComment(r.Context(), int(number), body.Body); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "post comment on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("post comment", err))
 		return
 	}
 	h.markIdentityUsed(fc.identity)
@@ -381,7 +401,7 @@ func (h *apiHandler) MergeIssuePR(w http.ResponseWriter, r *http.Request, loopNa
 	}
 	method := mergeMethodFor(fc.repo, view.Labels)
 	if err := fc.client.MergePR(r.Context(), view.CodePRNumber, method); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "merge PR on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("merge PR", err))
 		return
 	}
 	// The PR has merged, so the issue is done. Close it ourselves and write the
@@ -428,7 +448,7 @@ func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopNa
 	}
 	newLabels := withLoopLabel(issue, "")
 	if err := fc.client.SetLabels(r.Context(), int(number), newLabels); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("set labels", err))
 		return
 	}
 	h.applyMirrorLabels(loopName, int(number), newLabels)
@@ -447,7 +467,7 @@ func (h *apiHandler) ReopenIssue(w http.ResponseWriter, r *http.Request, loopNam
 		return
 	}
 	if err := fc.client.ReopenIssue(r.Context(), int(number)); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "reopen issue on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("reopen issue", err))
 		return
 	}
 	h.applyMirrorIssueState(loopName, int(number), "open")
@@ -485,7 +505,7 @@ func (h *apiHandler) CloseIssue(w http.ResponseWriter, r *http.Request, loopName
 		}
 	}
 	if err := fc.client.CloseIssue(r.Context(), int(number)); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "close issue on forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("close issue", err))
 		return
 	}
 	h.applyMirrorIssueState(loopName, int(number), "closed")
@@ -538,7 +558,7 @@ func (h *apiHandler) getIssueOrError(w http.ResponseWriter, r *http.Request, fc 
 		return forges.Issue{}, false
 	}
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "read issue from forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, fc.forgeError("read issue", err))
 		return forges.Issue{}, false
 	}
 	return issue, true

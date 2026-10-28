@@ -9,7 +9,7 @@
 #     `set -e`: one tool's failure must not abort the rest, nor the agent that
 #     invokes it from the worker preflight.
 #   * Environment-aware — installs what the current box can support:
-#       - mise present            -> task, golangci-lint, prek (prebuilt, no Go)
+#       - mise present            -> task, golangci-lint, prek, node, pnpm (prebuilt, no Go)
 #       - Go toolchain present     -> deadcode (go install; it has no release)
 #       - the .pre-commit hook is activated via prek (fallback: pre-commit)
 #     In the Go-less worker image the Go tools are simply skipped.
@@ -27,7 +27,7 @@ cd "$repo_root" || exit 0
 if have mise; then
   mise trust --quiet "$repo_root/mise.toml" >/dev/null 2>&1 || true
   if mise install >/dev/null 2>&1; then
-    log "mise tools ready (go, gh, task, golangci-lint, prek, shellcheck)"
+    log "mise tools ready (go, gh, task, golangci-lint, prek, shellcheck, node, pnpm)"
   else
     log "WARN: 'mise install' reported problems; some tools may be missing"
   fi

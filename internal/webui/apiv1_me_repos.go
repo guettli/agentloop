@@ -12,15 +12,16 @@ import (
 )
 
 // ForgeRepoLister lists the repositories owned by login on the forge at domain,
-// authenticating with the caller's decrypted PAT. nil installs a
+// authenticating with the caller's decrypted PAT, which credential names for
+// the forge-request logs (tracker.WithCredential). nil installs a
 // tracker-backed default (defaultForgeRepoLister); tests inject a fake so no
 // network is touched. Powers "Browse my repos" in the Add-repo modal (#1095).
-type ForgeRepoLister func(ctx context.Context, domain, token, login string) ([]forges.Repository, error)
+type ForgeRepoLister func(ctx context.Context, domain, token, login, credential string) ([]forges.Repository, error)
 
 // defaultForgeRepoLister wraps tracker.ListReposForOwner so production code
 // talks to a real forge. Installed by New when Config.ListForgeRepos is nil.
-func defaultForgeRepoLister(ctx context.Context, domain, token, login string) ([]forges.Repository, error) {
-	return tracker.ListReposForOwner(ctx, domain, token, login)
+func defaultForgeRepoLister(ctx context.Context, domain, token, login, credential string) ([]forges.Repository, error) {
+	return tracker.ListReposForOwner(ctx, domain, token, login, tracker.WithCredential(credential))
 }
 
 // ListMyForgeRepos lists the repositories owned by the caller's connected forge
@@ -55,10 +56,10 @@ func (h *apiHandler) ListMyForgeRepos(w http.ResponseWriter, r *http.Request) {
 			"stored forge token could not be decrypted; reconnect your forge account")
 		return
 	}
-	repos, err := h.s.cfg.ListForgeRepos(r.Context(), fi.Domain, token, fi.Login)
+	repos, err := h.s.cfg.ListForgeRepos(r.Context(), fi.Domain, token, fi.Login, personalCredential(fi))
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway,
-			"could not list repositories from the forge: "+err.Error())
+			"could not list repositories from the forge as "+personalCredential(fi)+": "+err.Error())
 		return
 	}
 	out := apiv1.ForgeReposView{
