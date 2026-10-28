@@ -61,24 +61,21 @@ type tickStats struct {
 	// quarantining.
 	queuedTransition int
 
-	// labelRescued counts loop/* labels that would have been erased by a
-	// transition's full SetLabels replace and were instead preserved — parked
-	// as a queued handoff, honoured as the finishing run's target, or applied
-	// by the parked-queue sweep (issue #1492). Any non-zero value means a
-	// human labelled an issue while a tick was in flight, so the recurrence
-	// #1490 hit is visible without re-reading issue timelines.
+	// labelRescued counts loop/* moves that honoured a label added while the
+	// tick was already in flight instead of erasing it (issue #1492): the
+	// finish-boundary rescue in finishOne and the deadlock sweep that applies a
+	// parked queue when no run is left to apply it.
 	labelRescued int
 
-	// labelDropNoted counts loop/* labels a transition dropped that could not
-	// be queued (a foreign in-process / terminal / CI-gate label), each one
-	// named in a comment on the issue rather than silently erased.
+	// labelDropNoted counts loop/* labels a move dropped that could not be
+	// queued (nobody's InputLabel) and that were therefore named in a comment,
+	// so a silent drop never leaves an issue looking finished (issue #1492).
 	labelDropNoted int
 
-	// staleLabelMove counts transitions whose pre-write live issue read failed,
-	// so the label set was computed from the tick's (possibly stale) snapshot.
-	// The move still happens — a forge hiccup must not block a transition the
-	// agent already earned — but the race protection was not in force.
-	staleLabelMove int
+	// labelReadFallback counts loop/* moves that had to be computed from the
+	// tick's snapshot because the pre-move live read of the issue failed. A
+	// non-zero value means label clobbering was possible on those moves.
+	labelReadFallback int
 
 	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
 	// instead of straight to OutputLabel this tick.
@@ -399,7 +396,7 @@ func (s *tickStats) log(loopName string) {
 		"queued_transition", s.queuedTransition,
 		"label_rescued", s.labelRescued,
 		"label_drop_noted", s.labelDropNoted,
-		"stale_label_move", s.staleLabelMove,
+		"label_read_fallback", s.labelReadFallback,
 		"ci_held", s.ciHeld,
 		"ci_passed", s.ciPassed,
 		"ci_failed", s.ciFailed,
