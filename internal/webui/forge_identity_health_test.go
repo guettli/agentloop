@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,13 @@ func TestCommentWith401MarksPersonalTokenRejected(t *testing.T) {
 	}
 	if st.Personal.Login != "alice" || st.Personal.Domain != "example.com" {
 		t.Errorf("personal identity = %s@%s", st.Personal.Login, st.Personal.Domain)
+	}
+
+	// The error names the personal token, so it can't be mistaken for the
+	// shared one the banner was counting down.
+	want := "post comment on forge as personal example.com token of alice: "
+	if body := w.Body.String(); !strings.Contains(body, want) || !strings.Contains(body, "reconnect it") {
+		t.Errorf("body = %s, want it to contain %q and a reconnect hint", body, want)
 	}
 
 	// A later successful action proves the PAT is accepted again.

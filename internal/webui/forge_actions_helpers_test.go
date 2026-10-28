@@ -250,7 +250,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,
 		ForgeVerifier: fv,
-		NewForgeClient: func(_ context.Context, _, token string) (ForgeActor, error) {
+		NewForgeClient: func(_ context.Context, _, token, _ string) (ForgeActor, error) {
 			ff.gotToken = token
 			return ff, nil
 		},
