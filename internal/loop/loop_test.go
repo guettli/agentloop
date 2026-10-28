@@ -290,6 +290,16 @@ type fakeTracker struct {
 	// getCIStatusCalls counts GetCIStatus invocations for the same reason.
 	getCIStatusCalls int
 
+	// getIssueLiveCalls counts GetIssueLive invocations so the label-move
+	// tests can assert every loop/* transition re-reads the issue first
+	// (issue #1492).
+	getIssueLiveCalls int
+
+	// getIssueLiveErr, when non-nil, is the error GetIssueLive returns. Tests
+	// set it to model a forge hiccup on the pre-move read: the move must still
+	// happen, from the caller's snapshot.
+	getIssueLiveErr error
+
 	// transferCalls records TransferIssue invocations (issue #1047) so the
 	// repo-routing tests can assert an issue was moved to the right target.
 	transferCalls []transferCall
@@ -424,6 +434,18 @@ func (f *fakeTracker) GetIssue(_ context.Context, number int) (forges.Issue, err
 		return forges.Issue{}, forges.ErrNotFound
 	}
 	return *is, nil
+}
+
+// GetIssueLive is GetIssue in the fake: there is no mirror/live split, so the
+// issues map already is the live state. That makes the production race easy to
+// model — a test mutates f.issues[n] after capturing a snapshot and then calls
+// the loop with the stale copy.
+func (f *fakeTracker) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	f.getIssueLiveCalls++
+	if f.getIssueLiveErr != nil {
+		return forges.Issue{}, f.getIssueLiveErr
+	}
+	return f.GetIssue(ctx, number)
 }
 
 func (f *fakeTracker) EnsureLabel(_ context.Context, name, description string) error {

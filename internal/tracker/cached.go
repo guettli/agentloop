@@ -212,6 +212,20 @@ func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, 
 	return issue, nil
 }
 
+// GetIssueLive bypasses the mirror and reads the issue from the forge, then
+// upserts the result so the fresh read also repairs a stale mirror row. The
+// label state machine uses it before every loop/* move: a mirror row that has
+// not yet learned about a just-added label would make the move erase it
+// (issue #1492).
+func (c *CachedClient) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	issue, err := c.under.GetIssue(ctx, number)
+	if err != nil {
+		return forges.Issue{}, err
+	}
+	_, _ = c.mirror.UpsertIssue(issueRowFromForge(issue))
+	return issue, nil
+}
+
 // GetPR serves the mirror row; on a miss it populates from one underlying GET.
 // On a hit whose mergeability is still unknown it marks the PR dirty so the
 // Reconciler re-fetches (loop-driven reconcile for the pending transition).

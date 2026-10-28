@@ -170,6 +170,14 @@ type Tracker interface {
 	// when the issue does not exist (e.g. it was deleted).
 	GetIssue(ctx context.Context, number int) (forges.Issue, error)
 
+	// GetIssueLive is GetIssue that always reads from the live forge rather
+	// than the mirror. The label state machine uses it immediately before every
+	// loop/* move so the written label set is computed from the issue's current
+	// labels: a label a human added while the tick was already in flight would
+	// otherwise be erased by the full SetLabels replace (issue #1492). It
+	// returns forges.ErrNotFound when the issue does not exist.
+	GetIssueLive(ctx context.Context, number int) (forges.Issue, error)
+
 	// EnsureLabel creates label if it does not already exist, and updates its
 	// description when an existing label's description has drifted.
 	EnsureLabel(ctx context.Context, name, description string) error
@@ -832,6 +840,14 @@ func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error)
 		return forges.Issue{}, err
 	}
 	return *issue, nil
+}
+
+// GetIssueLive is the live implementation of GetIssue. On the direct Client the
+// plain method already reads live, so this just forwards; the distinct name
+// matters for CachedClient, which serves GetIssue from the mirror but must hit
+// the forge for this one.
+func (c *Client) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	return c.GetIssue(ctx, number)
 }
 
 func (c *Client) EnsureLabel(ctx context.Context, name, description string) error {

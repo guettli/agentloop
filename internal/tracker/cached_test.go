@@ -74,6 +74,9 @@ func (c *countingTracker) GetIssue(_ context.Context, n int) (forges.Issue, erro
 	}
 	return i, nil
 }
+func (c *countingTracker) GetIssueLive(ctx context.Context, n int) (forges.Issue, error) {
+	return c.GetIssue(ctx, n)
+}
 func (c *countingTracker) GetPR(_ context.Context, n int) (*PRDetail, error) {
 	atomic.AddInt32(&c.getPRCalls, 1)
 	d, ok := c.prs[n]
