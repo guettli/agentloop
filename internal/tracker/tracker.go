@@ -487,8 +487,21 @@ type Client struct {
 type Option func(*clientOptions)
 
 type clientOptions struct {
-	loop     string
-	observer forgeapi.Observer
+	loop       string
+	observer   forgeapi.Observer
+	credential string
+}
+
+// WithCredential names the token this Client authenticates with ("GITHUB_TOKEN",
+// "personal github.com token of guettli"). It is stamped on every forge-request
+// log line as `credential`, so a 401 says which token was rejected instead of
+// reading like the daemon's shared token failed. (A dashboard comment on
+// guettli/sharedinbox#1201 failed because the user's own PAT was revoked, and
+// the log line under component=tracker couldn't tell the two apart.) New
+// defaults it to the env var or config the token came from; a caller's own
+// WithCredential overrides that.
+func WithCredential(name string) Option {
+	return func(o *clientOptions) { o.credential = name }
 }
 
 // WithLoopName labels every forge call this Client issues with loop, so the
@@ -531,6 +544,7 @@ func New(ctx context.Context, repoURL string, opts ...Option) (*Client, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no forge token for %s: set GITHUB_TOKEN/GITLAB_TOKEN/... or FORGE_TOKEN, or add it to forge's config", domain)
 	}
+	opts = append([]Option{WithCredential(auth.TokenSourceForDomain(domain))}, opts...)
 	return newWithToken(ctx, repoURL, token, opts)
 }
 
@@ -559,7 +573,7 @@ func ListReposForOwner(ctx context.Context, domain, token, owner string, opts ..
 	for _, opt := range opts {
 		opt(&co)
 	}
-	hc := instrumentedHTTPClient(co.observer, co.loop, "")
+	hc := instrumentedHTTPClient(co.observer, co.loop, "", co.credential)
 	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
@@ -584,7 +598,7 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 	for _, opt := range opts {
 		opt(&co)
 	}
-	hc := instrumentedHTTPClient(co.observer, co.loop, owner+"/"+repo)
+	hc := instrumentedHTTPClient(co.observer, co.loop, owner+"/"+repo, co.credential)
 	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
@@ -620,7 +634,7 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 // call funnels through one observation point. When obs is nil the returned
 // client uses an unwrapped transport — production callers always pass a
 // registry; tests that don't care leave it nil.
-func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Client {
+func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string) *http.Client {
 	inner := http.DefaultTransport
 	if obs != nil {
 		inner = &forgeapi.Transport{
@@ -642,7 +656,7 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Clie
 	// cardinality the same way it would for a metric label. forgeapi already
 	// solved this for /metrics; reusing it keeps the two views comparable.
 	return &http.Client{
-		Transport: otelhttp.NewTransport(errorLogTransport{next: inner},
+		Transport: otelhttp.NewTransport(errorLogTransport{next: inner, credential: credential},
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 				return r.Method + " " + forgeapi.NormalizeRoute(r.URL.Path)
 			}),
@@ -667,7 +681,13 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Clie
 // polls, cache-miss label ensures, access probes). otelhttp still marks those
 // spans Error, so the trace is complete; this only governs which failures also
 // get a correlated log line.
-type errorLogTransport struct{ next http.RoundTripper }
+//
+// Each line carries `credential` (see WithCredential) when the Client knows
+// which token it holds.
+type errorLogTransport struct {
+	next       http.RoundTripper
+	credential string
+}
 
 func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	next := t.next
@@ -687,7 +707,7 @@ func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			return resp, err
 		}
 		slog.ErrorContext(req.Context(), "forge request failed",
-			"component", "tracker", "method", req.Method, "route", route, "err", err)
+			append(t.logAttrs(req, route), "err", err)...)
 		return resp, err
 	}
 	if resp == nil || resp.StatusCode < 400 {
@@ -704,13 +724,21 @@ func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return resp, err
 	}
 
-	attrs := []any{"component", "tracker", "method", req.Method, "route", route, "status", resp.StatusCode}
+	attrs := append(t.logAttrs(req, route), "status", resp.StatusCode)
 	if resp.StatusCode >= 500 {
 		slog.ErrorContext(req.Context(), "forge request server error", attrs...)
 		return resp, err
 	}
 	slog.WarnContext(req.Context(), "forge request client error", attrs...)
 	return resp, err
+}
+
+func (t errorLogTransport) logAttrs(req *http.Request, route string) []any {
+	attrs := []any{"component", "tracker", "method", req.Method, "route", route}
+	if t.credential != "" {
+		attrs = append(attrs, "credential", t.credential)
+	}
+	return attrs
 }
 
 // newGitHubClient returns a go-github client authenticated with token. It is

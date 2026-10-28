@@ -63,6 +63,17 @@ worker image and enforced by `agentloop doctor --profile worker`.
 These are the same systems the weekly `monitoring-report` reviews, but reachable
 live rather than only through a pre-generated report.
 
+## Debugging production (read this before theorising)
+
+- **Agent memory doesn't persist; put lessons in the repo.** If an error didn't tell you the cause, fix the error message first, then note the rest here or in `docs/`.
+- **Start from the error string, not from guesses.** Grep the exact text in the source, follow it to the call that failed, and find which credential and component it uses. Then read the prod logs. Never explain a prod error from tokens or config on your own box (a dashboard comment on guettli/sharedinbox#1201 failed with 401; a laptop's hourly `ghs_` token was blamed, but it was the user's revoked PAT).
+- **Prod is the VPS:** `ssh root@vps` (k3s). Namespace `agentloop`, deployment `agentloop`, daemon data under `/data/agentloop` inside the pod. It is managed by Flux from `guettli/gitops`, branch `released`, and secrets are SOPS-encrypted in `k8s/secrets/vps/`. Read with `kubectl`, but change things only through a gitops PR, because Flux reverts direct edits.
+- **Two kinds of forge credentials, which fail independently:**
+  - The loops run with the shared bot token `GITHUB_TOKEN` (rotate it with `scripts/rotate-bot-token.sh` in gitops). Its expiry drives the shared banner.
+  - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in `/data/agentloop/webui/forge/<user>.json`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
+  - Forge-request log lines carry `credential` (`tracker.WithCredential`), and action errors name the PAT ("post comment on forge as personal github.com token of guettli: …"). Keep both when adding a new forge client or action.
+- **To check a user-facing banner or flow end to end, you need that user's session.** An API token (`AGENTLOOP_TOKEN` / `--token`) acts as its own user, so it never sees another user's personal-token state.
+
 ## RunStore & run directories (don't regress #1228)
 
 - **The `run-` prefix in `NNNN.meta/` is load-bearing.** Per-run artifacts live in `NNNN.meta/run-<timestamp>/`, and the grpc RunStore parses that name back into a `runstore.RunRef` for the wire (`ParseRunDir` *requires* the `run-` prefix and a parseable timestamp), so you cannot rename a run dir out of that shape. The environment-snapshot sibling `run-sess-<session>` (`runissue.go` `sessionSnapshotKeyDir`) shares the prefix on purpose — it must stay `RunRef`-addressable too.
@@ -72,10 +83,10 @@ live rather than only through a pre-generated report.
 
 ## Local environment & reproducing CI before pushing
 
-- **Bootstrap once per box/clone: `./scripts/ensure-env.sh`** (idempotent, non-fatal). It installs the CI toolchain via `mise` (`go` pinned to go.mod, `gh`, `task`, `golangci-lint` pinned to `.dagger/main.go`, `prek`, `shellcheck`) plus `deadcode` (`go install`) and activates the `prek` commit hook. `gh` reads `GH_TOKEN` from the env — prefer it over hand-rolled curl for PR/issue/CI ops. The worker Pod runs it automatically from `run-issue`'s preflight; the Go-less worker image skips the Go tools (they run in CI). See issue #1216.
+- **Bootstrap once per box/clone, before your first commit or lint: `./scripts/ensure-env.sh`** (idempotent, non-fatal). It installs the CI toolchain via `mise` (`go` pinned to go.mod, `gh`, `task`, `golangci-lint` pinned to `.dagger/main.go`, `prek`, `shellcheck`, `node`, `pnpm`) plus `deadcode` (`go install`) and activates the `prek` commit hook. `gh` reads `GH_TOKEN` from the env — prefer it over hand-rolled curl for PR/issue/CI ops. The worker Pod runs it automatically from `run-issue`'s preflight; the Go-less worker image skips the Go tools (they run in CI). See issue #1216.
 - **Reproduce the CI gate before every push** — CI (`task check`, via Dagger) fails on things `go vet`/`gofmt`/`go test` do NOT catch, so run locally first:
   - `gofmt -l .` (must be empty), `go vet ./...`
-  - `task lint` (golangci-lint — catches `unconvert`, `errcheck`, `errorlint`, …)
+  - `task lint` (golangci-lint — catches `unconvert`, `errcheck`, `errorlint`, …). If it (or the prek hook) fails with "no such file or directory" for files under a *different* clone's path, its cache is stale from a deleted clone: `golangci-lint cache clean`, or point `GOLANGCI_LINT_CACHE` at a fresh dir.
   - `task deadcode` (`scripts/deadcode.sh`) — **fails on any exported func unreachable from `main()`**; test-only helpers must live in `_test.go`, and anything `main()` can't reach must be deleted or wired up.
   - `task generate-check` if you touched API/openapi or other generated sources.
   - or just `task check` for the lot.

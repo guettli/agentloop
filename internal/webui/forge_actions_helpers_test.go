@@ -56,6 +56,8 @@ type fakeForge struct {
 	reopens   []int
 	creates   []createIssueCall
 	gotToken  string
+	// gotCredential is the log label forgeClientFor passed to the factory.
+	gotCredential string
 }
 
 type createIssueCall struct {
@@ -250,8 +252,8 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,
 		ForgeVerifier: fv,
-		NewForgeClient: func(_ context.Context, _, token string) (ForgeActor, error) {
-			ff.gotToken = token
+		NewForgeClient: func(_ context.Context, _, token, credential string) (ForgeActor, error) {
+			ff.gotToken, ff.gotCredential = token, credential
 			return ff, nil
 		},
 		OnIssueActivity:   al.record,
