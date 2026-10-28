@@ -714,7 +714,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err := st.Set(mergeFixActiveKey, "1"); err != nil {
 		return err
 	}
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InProcessLabel); err != nil {
 		return err
 	}
 	if spec.statBumpRelaunched != nil {

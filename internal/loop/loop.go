@@ -706,6 +706,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			}
 		}
 	}
+	// Apply any "answer & advance" handoff that is parked with nothing left to
+	// consume it (issue #1492). Runs after every prompt's finish/start/poll so
+	// a handoff parked earlier in this same tick still gets its answer-folding
+	// re-run first — that run holds a live lock by the time the sweep looks.
+	if err := r.sweepQueuedTransitions(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("sweep queued transitions: %w", err))
+	}
 	// Notify supervisors after every prompt has been processed so this tick's
 	// own escalations (fail, watchdog, multi-loop quarantine) are caught in the
 	// same query as manually-applied labels.
@@ -1308,8 +1315,28 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		// next stage's label while the current run was still going. Treat it as
 		// a queued handoff instead of a conflict: let the run finish, then move
 		// straight to the queued label (see finishOne / applyQueuedTransition).
-		r.stats.queuedTransition++
 		return r.queueNextTransition(ctx, issue, up, queued)
+	}
+	// Same intent, one state earlier (issue #1492): the pair is a prompt's
+	// terminal label — OutputLabel or QuestionsLabel — plus another prompt's
+	// InputLabel, and the terminal prompt still has unforwarded answers to fold
+	// in. That is the documented "post your answers and add loop/code" flow
+	// before the answer comment has flipped the issue back to in-process. The
+	// answers must reach the plan before the handoff, so queue rather than let
+	// one of the two lanes win: without this the QuestionsLabel was classified
+	// as a stale terminal marker and the answer lane was simply discarded.
+	//
+	// With nothing pending there is nothing to fold, so the plain "advance to
+	// the newer label" resolution below still applies and the normal
+	// plan-done → code handoff stays a single, silent auto-clean (issue #245).
+	if up, queued, ok := r.matchTerminalQueueShape(loopLabels(issue)); ok {
+		pending, err := r.hasPendingIssueFeedback(ctx, up, issue)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return r.queueNextTransition(ctx, issue, up, queued)
+		}
 	}
 	if len(keep) > 1 {
 		r.stats.quarantined++
@@ -1454,6 +1481,54 @@ func (r *Runner) matchQueueShape(keep []string) (*config.Prompt, string, bool) {
 	return nil, "", false
 }
 
+// matchTerminalQueueShape recognises the same "answer & advance" intent one
+// state earlier (issue #1492): one loop/* label is a prompt's terminal label
+// (OutputLabel or QuestionsLabel) and the other is the InputLabel of a
+// DIFFERENT prompt. The user added the next stage's label while the issue was
+// still parked waiting on them, not while a run was going. Returns the terminal
+// (upstream) prompt and the queued InputLabel. The caller decides whether to
+// queue: only an upstream that still has answers to fold in needs to run first.
+func (r *Runner) matchTerminalQueueShape(labels []string) (*config.Prompt, string, bool) {
+	if len(labels) != 2 {
+		return nil, "", false
+	}
+	for i := range 2 {
+		up := r.promptByTerminalLabel(labels[i])
+		if up == nil {
+			continue
+		}
+		other := labels[1-i]
+		next := r.promptByInputLabel(other)
+		if next == nil || next.Name == up.Name {
+			continue
+		}
+		return up, other, true
+	}
+	return nil, "", false
+}
+
+// hasPendingIssueFeedback reports whether the issue carries comments from an
+// allowlisted author that p's pollPRFeedback has not forwarded yet — i.e.
+// whether a resume of p is still owed on this issue. Mirrors the issue-comment
+// half of pollPRFeedbackOne's check; the PR surface is deliberately left out,
+// because the flow this gates (answers posted on the issue) only ever uses the
+// issue's own comments.
+func (r *Runner) hasPendingIssueFeedback(ctx context.Context, p *config.Prompt, issue forges.Issue) (bool, error) {
+	if p.MaxPRFeedback <= 0 {
+		return false, nil
+	}
+	comments, err := r.Tracker.ListIssueComments(ctx, issue.Number)
+	if err != nil {
+		return false, err
+	}
+	lastID, err := readIssueFeedbackLastID(r.store(issue.Number))
+	if err != nil {
+		return false, err
+	}
+	pending, _ := filterNewFeedbackComments(comments, lastID, r.loginAllowed)
+	return len(pending) > 0, nil
+}
+
 // promptByInProcessLabel returns the prompt whose InProcessLabel is label, or
 // nil when none matches.
 func (r *Runner) promptByInProcessLabel(label string) *config.Prompt {
@@ -1478,12 +1553,12 @@ func (r *Runner) promptByInputLabel(label string) *config.Prompt {
 
 // queueNextTransition parks an "answer & advance" handoff (issue #775): it
 // persists the queued InputLabel in per-issue meta, rewrites the issue's labels
-// to drop the queued label (leaving only the upstream InProcessLabel so the run
-// is the unambiguous active state), and posts a short note explaining the
-// deferred transition. finishOne applies the queued label when the upstream run
-// finishes cleanly.
+// to drop the queued label (leaving only the upstream label so the current
+// state is unambiguous), and posts a short note explaining the deferred
+// transition. finishOne applies the queued label when the upstream run finishes
+// cleanly; sweepQueuedTransitions applies it when no run is owed at all.
 func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, upstream *config.Prompt, queued string) error {
-	if err := r.store(issue.Number).Set(queuedNextLabelKey, queued); err != nil {
+	if _, err := r.parkQueuedLabel(ctx, issue, upstream, queued); err != nil {
 		return err
 	}
 	var next []string
@@ -1493,14 +1568,7 @@ func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, up
 		}
 		next = append(next, l)
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
-		return err
-	}
-	note := fmt.Sprintf(
-		"agentloop: queued transition to %s — the current %q run will finish first, then the issue "+
-			"moves straight to %s (no need to remove %s by hand).",
-		queued, upstream.Name, queued, upstream.OutputLabel)
-	return r.Tracker.CreateComment(ctx, issue.Number, note)
+	return r.Tracker.SetLabels(ctx, issue.Number, next)
 }
 
 // applyQueuedTransition consumes a queued "answer & advance" label (issue #775)
@@ -1530,14 +1598,7 @@ func (r *Runner) applyQueuedTransition(ctx context.Context, upstream *config.Pro
 	if label == "" || r.promptByInputLabel(label) == nil {
 		return ""
 	}
-	note := fmt.Sprintf(
-		"agentloop: applying the queued transition to %s now that the %q run has finished.",
-		label, upstream.Name)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
-		// The label move below is what matters; a dropped note is not worth
-		// aborting the finished run for.
-		slog.ErrorContext(ctx, "post queued transition note failed", "component", "loop", "issue", n, "err", err)
-	}
+	r.noteAppliedTransition(ctx, n, appliedTransitionNote(upstream, label))
 	return label
 }
 
@@ -2897,13 +2958,17 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// NeedSupervisor, chat-park) set a different target above and is left
 	// untouched. applyQueuedTransition revalidates the queued label against the
 	// live config and clears the meta key either way.
+	//
+	// The label set is computed from a FRESH read of the issue (issue #1492):
+	// SetLabels is a full replace, so a label added while this run was in
+	// flight would otherwise be erased by it. The read also settles the final
+	// target before the baseline / handoff bookkeeping below, which keys off it.
+	fresh := r.freshIssue(ctx, issue)
 	if target == p.OutputLabel || (p.QuestionsLabel != "" && target == p.QuestionsLabel) {
-		if queued := r.applyQueuedTransition(ctx, p, issue); queued != "" {
-			target = queued
-		}
+		target = r.terminalTarget(ctx, p, fresh, target)
 	}
 
-	next := withLoopLabel(issue, target)
+	next := withLoopLabel(fresh, target)
 	if target == SupervisorLabel {
 		// Routing to NeedSupervisor uses the same shape as a failure:
 		// revert any *-in-process label to its matching InputLabel so a
@@ -2911,7 +2976,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// the next tick (issue #662). Non-in-process loop/* labels
 		// (InputLabel, CIGateLabel, OutputLabel) are preserved
 		// verbatim by escalationLabels.
-		next = r.escalationLabels(issue)
+		next = r.escalationLabels(fresh)
 		// The agent's result text was just posted by postResult above;
 		// follow it with the standard "how to restart" footer and bump
 		// the session generation so a human clearing NeedSupervisor
@@ -2923,6 +2988,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if err := r.bumpSessionGen(issue.Number); err != nil {
 			slog.ErrorContext(ctx, "bump session generation failed", "component", "loop", "issue", issue.Number, "err", err)
 		}
+	} else if err := r.noteDroppedLoopLabels(ctx, p, fresh, target); err != nil {
+		// Name every other loop/* label the move drops. Escalation needs no
+		// note: escalationLabels preserves every loop/* label verbatim.
+		return err
 	}
 	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
 	// pollPRFeedback's very next tick does not re-feed pre-existing comments
@@ -3083,7 +3152,7 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIGateLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.CIGateLabel); err != nil {
 		return err
 	}
 	// Partial cleanup: drop the per-attempt prompt + process-crash counter
@@ -4880,12 +4949,22 @@ func (r *Runner) ciPassTo(ctx context.Context, p *config.Prompt, issue forges.Is
 	if next != "" {
 		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, next))
 	}
+	// This is a terminal transition for the CI-gated run, so it is also the
+	// last point at which an "answer & advance" handoff parked anywhere along
+	// the way can still be honoured — cleanup below clears the queue key
+	// (issue #1492). Same settling as finishOne, from a fresh read of the
+	// labels so one added while the gate was waiting is not erased.
+	fresh := r.freshIssue(ctx, issue)
+	target := r.terminalTarget(ctx, p, fresh, p.OutputLabel)
 	// Baseline issue-comment feedback before the OutputLabel transition;
 	// matches the same step in finishOne so pollPRFeedback's next tick on this
 	// issue only forwards comments posted *after* CI passed, not the
 	// pre-existing thread the agent already worked from.
 	r.baselineIssueFeedback(ctx, p, issue.Number)
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+	if err := r.noteDroppedLoopLabels(ctx, p, fresh, target); err != nil {
+		return err
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(fresh, target)); err != nil {
 		return err
 	}
 	r.cleanup(issue.Number)
@@ -5031,7 +5110,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	}
 	// Move the issue back to InProcessLabel so the normal finish path picks
 	// up the resumed run on the next tick.
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InProcessLabel); err != nil {
 		return err
 	}
 	note := fmt.Sprintf(
@@ -5100,16 +5179,23 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return nil
 	}
 
-	// A queued "answer & advance" handoff (issue #775) means the user has
-	// already committed to advancing to the next stage: the current run will
-	// hand off to the queued label when it finishes (see applyQueuedTransition).
-	// Resuming the session for a further comment now would spawn another
-	// upstream re-run behind the queued transition, so leave the queue to
-	// settle instead.
+	// A queued "answer & advance" handoff (issue #775) only suppresses the
+	// resume while a run is actually in flight: resuming on top of a live acpx
+	// session would spawn a second upstream run behind the queued transition.
+	//
+	// A parked queue on its own must NOT suppress it (issue #1492). Queueing is
+	// what the handoff means — "fold these answers in, then advance" — so the
+	// one answer-folding re-plan the queue is waiting for has to be allowed to
+	// run, after which finishOne hands off to the queued label. Skipping it left
+	// the issue parked with the answers never folded in.
 	if queued, ok, err := r.store(n).Get(queuedNextLabelKey); err != nil {
 		return err
 	} else if ok && strings.TrimSpace(queued) != "" {
-		return nil
+		if _, live, err := r.isHeldLive(r.lockPath(n)); err != nil {
+			return err
+		} else if live {
+			return nil
+		}
 	}
 
 	// Locate the PR this prompt opened for the issue. The plan prompt no
@@ -5226,7 +5312,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	// Move to InProcessLabel before starting the agent (README order).
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InProcessLabel); err != nil {
 		return err
 	}
 
@@ -6305,7 +6391,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 	// Move input -> in-process before starting the agent (README order).
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InProcessLabel); err != nil {
 		return err
 	}
 

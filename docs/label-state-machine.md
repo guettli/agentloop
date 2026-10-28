@@ -115,6 +115,16 @@ completes, the issue moves **straight to your queued label**
 (`loop/code`) instead of `loop/plan-done` — no need to remove
 `loop/plan-done` by hand.
 
+The same handoff is recognised one state earlier, from
+`loop/plan-questions` as well as `loop/plan-in-process` (#1492), so the
+flow behaves the same whether or not your answer comment has already
+flipped the issue back to in-process. Your answers are always folded
+into the plan by one re-plan **before** the handoff fires: the queued
+label waits for that run, and if no run is owed at all (the answers were
+already folded in, or the feedback budget / cost cap means none will
+start) the queued label is applied on the next tick instead of sitting
+there.
+
 So the recommended flow is simply:
 
 1. Post your answers as a comment.
@@ -125,6 +135,22 @@ re-plan is running — agentloop queues the handoff either way. (Two
 `InputLabel`s with no run in progress, or an in-process label paired with
 its **own** `InputLabel`, are still treated as genuine conflicts and
 escalated.)
+
+Three guarantees back that up (#775, #1492):
+
+- **Every `loop/*` move is computed from a fresh read of the issue's
+  labels.** A transition is a full label replace, so a label added while
+  a tick was already in flight used to be erased by the very next move —
+  silently, one second after it was set. The fresh read means such a
+  label is queued instead. Non-`loop/*` labels added in the same window
+  (`automerge`, for instance) are preserved too.
+- **Any label agentloop does drop is named in a comment.** A `loop/*`
+  label that cannot be queued (it is nobody's `InputLabel`) does not
+  block the transition, but the drop is on the record rather than
+  leaving the issue looking finished.
+- **Only one handoff can be queued per issue: first wins.** A second,
+  competing `InputLabel` is reported as ignored, so the outcome never
+  depends on which label write happened to land last.
 
 `ciPendingTimeout` (default 30m) bounds two waits inside the CI gate:
 the ordinary "CI has been reporting pending on the PR for too long" case
