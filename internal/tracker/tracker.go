@@ -493,11 +493,13 @@ type clientOptions struct {
 }
 
 // WithCredential names the token this Client authenticates with ("GITHUB_TOKEN",
-// "personal token of guettli"). It is stamped on every forge-request log line
-// as `credential`, so a 401 says which token was rejected instead of reading
-// like the daemon's shared token failed (sharedinbox #1201 was a user's revoked
-// personal token, logged under component=tracker with nothing to tell them
-// apart). New defaults it to the env var or config the token came from.
+// "personal github.com token of guettli"). It is stamped on every forge-request
+// log line as `credential`, so a 401 says which token was rejected instead of
+// reading like the daemon's shared token failed. (A dashboard comment on
+// guettli/sharedinbox#1201 failed because the user's own PAT was revoked, and
+// the log line under component=tracker couldn't tell the two apart.) New
+// defaults it to the env var or config the token came from; a caller's own
+// WithCredential overrides that.
 func WithCredential(name string) Option {
 	return func(o *clientOptions) { o.credential = name }
 }

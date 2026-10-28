@@ -18,7 +18,7 @@ func TestListMyForgeReposHappyPath(t *testing.T) {
 	connectForge(t, s, "alice", "alice")
 
 	var gotDomain, gotToken, gotLogin string
-	s.cfg.ListForgeRepos = func(_ context.Context, domain, token, login string) ([]forges.Repository, error) {
+	s.cfg.ListForgeRepos = func(_ context.Context, domain, token, login, _ string) ([]forges.Repository, error) {
 		gotDomain, gotToken, gotLogin = domain, token, login
 		return []forges.Repository{
 			{
@@ -92,7 +92,7 @@ func TestListMyForgeReposNoIdentity(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	// No connectForge: the caller has no forge identity.
 	called := false
-	s.cfg.ListForgeRepos = func(context.Context, string, string, string) ([]forges.Repository, error) {
+	s.cfg.ListForgeRepos = func(context.Context, string, string, string, string) ([]forges.Repository, error) {
 		called = true
 		return nil, nil
 	}
@@ -113,7 +113,7 @@ func TestListMyForgeReposNoIdentity(t *testing.T) {
 func TestListMyForgeReposForgeError(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
-	s.cfg.ListForgeRepos = func(context.Context, string, string, string) ([]forges.Repository, error) {
+	s.cfg.ListForgeRepos = func(context.Context, string, string, string, string) ([]forges.Repository, error) {
 		return nil, errors.New("the forge rejected the token")
 	}
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/me/forge-repos", "")

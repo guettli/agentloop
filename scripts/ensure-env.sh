@@ -9,7 +9,7 @@
 #     `set -e`: one tool's failure must not abort the rest, nor the agent that
 #     invokes it from the worker preflight.
 #   * Environment-aware — installs what the current box can support:
-#       - mise present            -> task, golangci-lint, prek (prebuilt, no Go)
+#       - mise present            -> task, golangci-lint, prek, node, pnpm (prebuilt, no Go)
 #       - Go toolchain present     -> deadcode (go install; it has no release)
 #       - the .pre-commit hook is activated via prek (fallback: pre-commit)
 #     In the Go-less worker image the Go tools are simply skipped.

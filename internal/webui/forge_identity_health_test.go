@@ -82,6 +82,9 @@ func TestCommentWith401MarksPersonalTokenRejected(t *testing.T) {
 
 	// The error names the personal token, so it can't be mistaken for the
 	// shared one the banner was counting down.
+	if ff.gotCredential != "personal example.com token of alice" {
+		t.Errorf("client credential = %q, want the personal token's label", ff.gotCredential)
+	}
 	want := "post comment on forge as personal example.com token of alice: "
 	if body := w.Body.String(); !strings.Contains(body, want) || !strings.Contains(body, "reconnect it") {
 		t.Errorf("body = %s, want it to contain %q and a reconnect hint", body, want)

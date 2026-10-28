@@ -112,7 +112,7 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 	}
 	client, err := h.s.cfg.NewForgeClient(r.Context(), repo.Config.RepoURL, token, personalCredential(fi))
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "could not reach the forge: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, "could not reach the forge as "+personalCredential(fi)+": "+err.Error())
 		return nil, false
 	}
 	client = &rejectionRecordingActor{ForgeActor: client, s: h.s, identity: fi}
@@ -128,7 +128,8 @@ func personalCredential(fi *store.ForgeIdentity) string {
 // forgeError is the message for a failed forge call made with the caller's
 // PAT. A bare "post comment on forge: 401 Bad credentials" sat under a banner
 // about the shared token's expiry and sent the debugging the wrong way
-// (sharedinbox #1201), so it names the token and, on a 401, what to do.
+// (a dashboard comment on guettli/sharedinbox#1201 failed because the user's
+// own PAT was revoked), so it names the token and, on a 401, what to do.
 func (fc *forgeContext) forgeError(action string, err error) string {
 	msg := fmt.Sprintf("%s on forge as %s: %v", action, personalCredential(fc.identity), err)
 	if isForgeAuthRejected(err) {

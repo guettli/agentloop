@@ -5,6 +5,7 @@
 #   - golangci-lint: .dagger/main.go golangciVersion
 #   - task/prek:     latest is fine (not a CI-gated version)
 #   - node/pnpm:     .devcontainer/Dockerfile NODE_VERSION / PNPM_VERSION
+#                    (pnpm also: package.json packageManager)
 # Prebuilt-binary backends (aqua/ubi) are used so this works without a Go
 # toolchain (e.g. inside the node-based worker image, where the Go tools are
 # skipped anyway).
@@ -21,7 +22,7 @@ gh = "latest"
 "aqua:golangci/golangci-lint" = "2.12.2"
 "aqua:j178/prek" = "latest"
 "aqua:koalaman/shellcheck" = "latest"
-# The SPA build and svelte-check (frontend/) need these; without them a fresh
-# box has no pnpm on PATH.
+# The SPA build and svelte-check (package.json at the repo root) need these;
+# without them a fresh box has no pnpm on PATH.
 node = "22"
 "aqua:pnpm/pnpm" = "10.33.2"
