@@ -714,6 +714,9 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err := st.Set(mergeFixActiveKey, "1"); err != nil {
 		return err
 	}
+	// moveLoopLabel, not a raw SetLabels: this write happens from an issue
+	// snapshot the tick listed earlier, so a label a human added in between
+	// must be queued rather than erased (issue #1492).
 	if err := r.moveLoopLabel(ctx, p, issue, p.InProcessLabel); err != nil {
 		return err
 	}

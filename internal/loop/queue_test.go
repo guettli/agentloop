@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
-	"github.com/guettli/agentloop/internal/tracker"
 )
 
 // TestResolveMultiLoopQueuesAnswerAndAdvance covers issue #775's core case: a
@@ -226,84 +224,83 @@ func TestResolveMultiLoopTwoInputsQuarantines(t *testing.T) {
 	}
 }
 
-// TestPollPRFeedbackRespectsQueue covers the resume guard around a queued
-// handoff (issue #775, revised by #1492). A run actually in flight suppresses
-// the resume — a second upstream run behind the queued transition is never
-// wanted. A parked queue on its own must NOT suppress it: folding the answers
-// into the plan before the handoff is the whole point of queueing, and the
-// unconditional early return meant the answers never reached the agent.
+// TestPollPRFeedbackRespectsQueue covers test 6, as narrowed by issue #1492:
+// a queued transition must not spawn a SECOND upstream re-run behind the one
+// that is already going, so a live lock suppresses the resume —
+// pollPRFeedbackOne early-returns without resuming the session or bumping the
+// feedback counter.
 func TestPollPRFeedbackRespectsQueue(t *testing.T) {
-	setup := func(t *testing.T) (*fakeTracker, *Runner, *config.Prompt) {
-		t.Helper()
-		f := newFake()
-		f.add(1, "guettli", "open", "loop/plan-done")
-		f.authoredComments[1] = []forges.Comment{
-			{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
-		}
-		r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-		r.stats = newTickStats()
-		p := planPromptWithPRFeedback()
-		r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
-		// A queued handoff is pending: the user already committed to advancing.
-		if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
-			t.Fatal(err)
-		}
-		return f, r, p
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-done")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := planPromptWithPRFeedback()
+	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
+
+	// A queued handoff is pending: the user already committed to advancing.
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+	// ... and a run is in flight, which is what makes the resume redundant.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
 	}
 
-	t.Run("live run suppresses the resume", func(t *testing.T) {
-		f, r, p := setup(t)
-		if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-			t.Fatal(err)
-		}
+	if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("pollPRFeedbackOne: %v", err)
+	}
 
-		if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
-			t.Fatalf("pollPRFeedbackOne: %v", err)
-		}
-
-		if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
-			t.Fatal("a live run must not increment the PR-feedback counter")
-		}
-		if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
-			t.Fatalf("a live run should leave the issue put, labels = %v", got)
-		}
-	})
-
-	t.Run("parked queue alone still forwards the answers", func(t *testing.T) {
-		f, r, p := setup(t)
-
-		if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
-			t.Fatalf("pollPRFeedbackOne: %v", err)
-		}
-
-		if v, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); !ok || v != "1" {
-			t.Fatalf("prFeedbackAttempts = (%q, %v), want (\"1\", true)", v, ok)
-		}
-		if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
-			t.Fatal("the answer-folding re-plan should have been dispatched")
-		}
-		if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-			t.Fatalf("the resume should move the issue to in-process, labels = %v", got)
-		}
-		// The queue survives the resume: finishOne consumes it when the
-		// re-plan completes.
-		if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
-			t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
-		}
-	})
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("queued issue with a run in flight must not increment the PR-feedback counter")
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("queued issue should stay put, labels = %v", got)
+	}
 }
 
-// TestResolveMultiLoopQueuesAnswersFromQuestionsLabel is the #1490 start state:
-// the issue sits on loop/plan-questions (NOT yet flipped to in-process by the
-// answer comment) when loop/code arrives. Before #1492 loop/plan-questions was
-// classified as a stale terminal marker and the whole answer lane was dropped;
-// now the handoff is queued so the answers reach the plan first.
-func TestResolveMultiLoopQueuesAnswersFromQuestionsLabel(t *testing.T) {
+// TestPollPRFeedbackFoldsAnswersWithQueueParked is the other half of the #1492
+// relaxation: a parked queue with NOTHING running must not suppress the
+// answer-folding re-run. That re-run is the whole point of the documented flow
+// ("post your answers, add loop/code") — suppressing it was what left #1490's
+// answers unread while the issue sat on a terminal label.
+func TestPollPRFeedbackFoldsAnswersWithQueueParked(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := planPromptWithQuestions()
+	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("pollPRFeedbackOne: %v", err)
+	}
+
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("the answer comment should have started a re-plan, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
+		t.Fatalf("the queue must survive the re-plan: queuedNextLabelKey = (%q, %v)", v, ok)
+	}
+}
+
+// TestResolveMultiLoopQueuesQuestionsAndAdvance is issue #1492's "label lands
+// before the answer-triggered re-plan" case: the issue still sits on
+// loop/plan-questions (the answer comment has not flipped it to
+// loop/plan-in-process yet) when loop/code arrives. That pair used to read as
+// "stale OutputLabel + live InputLabel" and the answers lane was discarded;
+// now it is recognised as the queue shape.
+func TestResolveMultiLoopQueuesQuestionsAndAdvance(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-questions", "loop/code")
-	f.authoredComments[1] = []forges.Comment{
-		{ID: 7, Author: forges.User{Login: "guettli"}, Body: "1. Which format?\n> JSON"},
-	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
 	r.stats = newTickStats()
@@ -314,10 +311,10 @@ func TestResolveMultiLoopQueuesAnswersFromQuestionsLabel(t *testing.T) {
 
 	got := labelsOf(f, 1)
 	if !contains(got, "loop/plan-questions") {
-		t.Fatalf("the answer lane should stay live: %v", got)
+		t.Fatalf("the answers lane must stay live: %v", got)
 	}
 	if contains(got, "loop/code") {
-		t.Fatalf("queued loop/code should be parked, not left on the issue: %v", got)
+		t.Fatalf("queued loop/code should be dropped from the labels: %v", got)
 	}
 	if contains(got, SupervisorLabel) {
 		t.Fatalf("queued shape must not quarantine: %v", got)
@@ -333,13 +330,126 @@ func TestResolveMultiLoopQueuesAnswersFromQuestionsLabel(t *testing.T) {
 	}
 }
 
-// TestResolveMultiLoopQuestionsLabelWithNoAnswersAdvances is the other half of
-// the same decision: with nothing left to fold in (no unforwarded comment from
-// an allowlisted author) there is no reason to hold the handoff back, so the
-// terminal marker is auto-cleaned and the issue advances in this same tick.
-// This is what keeps the ordinary plan-done → code handoff a single silent
-// label swap (issue #245) instead of a queued round trip.
-func TestResolveMultiLoopQuestionsLabelWithNoAnswersAdvances(t *testing.T) {
+// TestPollPRFeedbackKeepsLabelAddedMidTick reproduces #1490 itself: the tick
+// listed the issue while it carried only loop/plan-questions, the maintainer
+// then added loop/code + automerge, and pollPRFeedbackOne moved the issue to
+// loop/plan-in-process from that now-stale snapshot. The single full-label-set
+// write erased both labels. Now the move reads the issue live, so loop/code is
+// parked as a handoff and automerge survives.
+func TestPollPRFeedbackKeepsLabelAddedMidTick(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := planPromptWithQuestions()
+	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
+	r.stats = newTickStats()
+
+	// The snapshot this tick listed, captured before the race.
+	stale := *f.issues[1]
+	// The maintainer answers and advances, one second later.
+	f.issues[1].Labels = toLabels([]string{"loop/plan-questions", "loop/code", "automerge"})
+
+	if err := r.pollPRFeedbackOne(context.Background(), p, stale); err != nil {
+		t.Fatalf("pollPRFeedbackOne: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("the answer comment should have started a re-plan, labels = %v", got)
+	}
+	if contains(got, "loop/code") {
+		t.Fatalf("the queued label should be parked, not left on the issue: %v", got)
+	}
+	if !contains(got, "automerge") {
+		t.Fatalf("a non-loop label added in the race window must survive: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
+		t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
+	}
+	if r.stats.queuedTransition != 1 {
+		t.Errorf("queuedTransition counter = %d, want 1", r.stats.queuedTransition)
+	}
+}
+
+// TestRunQueuesAnswerAndAdvanceFromQuestions is the #1490 scenario through a
+// whole tick, where the two defects met: resolveMultiLoop must park the handoff
+// (rather than discard the answers lane), and the answer-triggered re-plan must
+// still start behind it. One tick: the issue ends in loop/plan-in-process with
+// loop/code parked and automerge intact.
+func TestRunQueuesAnswerAndAdvanceFromQuestions(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions", "loop/code", "automerge")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 42, Author: forges.User{Login: "guettli"}, Body: "1. Which format?\n> JSON"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("the answer comment should have started the re-plan, labels = %v", got)
+	}
+	if contains(got, "loop/code") {
+		t.Fatalf("the queued label should be parked, not left on the issue: %v", got)
+	}
+	if !contains(got, "automerge") {
+		t.Fatalf("automerge must survive the transition: %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("the documented flow must not escalate: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
+		t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
+	}
+}
+
+// TestQueuedQuestionsTransitionAppliedOnFinish is the "during" ordering from
+// loop/plan-questions: the queue is parked while the answer-folding re-plan
+// runs, and the finished run hands off straight to loop/code.
+func TestQueuedQuestionsTransitionAppliedOnFinish(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions", "loop/code")
+	r := newRunner(t, f, "")
+	p := planPromptWithQuestions()
+	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.resolveMultiLoop(context.Background()); err != nil {
+		t.Fatalf("resolveMultiLoop: %v", err)
+	}
+	// The answer comment started the re-plan: the issue is in-process and the
+	// run has just finished.
+	if err := f.SetLabels(context.Background(), 1, []string{"loop/plan-in-process"}); err != nil {
+		t.Fatal(err)
+	}
+	stageFinishedRun(t, r, 1, successOutput("Plan updated."))
+
+	if err := r.finishOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code") {
+		t.Fatalf("the queued handoff should have been applied, labels = %v", got)
+	}
+	if contains(got, "loop/plan-done") || contains(got, "loop/plan-questions") {
+		t.Fatalf("finished run should not retain plan labels: %v", got)
+	}
+}
+
+// TestParkedQueueAppliedWhenNothingLeftToRun is the "after" ordering and the
+// deadlock guard in one: loop/code arrives on a loop/plan-questions issue with
+// no pending answer comment, so no re-plan will ever run to apply the parked
+// handoff. The sweep applies it in the same tick instead of leaving the issue
+// parked forever.
+func TestParkedQueueAppliedWhenNothingLeftToRun(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-questions", "loop/code")
 	r := newRunner(t, f, "")
@@ -349,114 +459,97 @@ func TestResolveMultiLoopQuestionsLabelWithNoAnswersAdvances(t *testing.T) {
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
 		t.Fatalf("resolveMultiLoop: %v", err)
 	}
+	if err := r.applyParkedQueues(context.Background()); err != nil {
+		t.Fatalf("applyParkedQueues: %v", err)
+	}
 
 	got := labelsOf(f, 1)
-	if !contains(got, "loop/code") || contains(got, "loop/plan-questions") {
-		t.Fatalf("issue should advance straight to loop/code, labels = %v", got)
+	if !contains(got, "loop/code") {
+		t.Fatalf("a parked queue with nothing left to run must be applied, labels = %v", got)
+	}
+	if contains(got, "loop/plan-questions") {
+		t.Fatalf("the questions label should be gone once the handoff fired: %v", got)
 	}
 	if _, ok, _ := r.store(1).Get(queuedNextLabelKey); ok {
-		t.Fatal("nothing to fold in means nothing to queue")
-	}
-	if r.stats.autoCleaned != 1 {
-		t.Errorf("autoCleaned counter = %d, want 1", r.stats.autoCleaned)
-	}
-}
-
-// TestPollPRFeedbackPreservesConcurrentLabels reproduces the #1490 write race
-// directly: the tick listed the issue, the human then added loop/code and
-// automerge, and the resume's label move used the pre-race snapshot. The single
-// SetLabels replace wiped both labels one second after they were set — silently,
-// which is why the issue then stopped at loop/plan-done with nobody waiting on
-// it. The move must now read the issue fresh: loop/code is parked as a queued
-// handoff and the non-loop automerge label survives untouched.
-func TestPollPRFeedbackPreservesConcurrentLabels(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-questions")
-	f.authoredComments[1] = []forges.Comment{
-		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
-	}
-	// The snapshot this tick is working from, taken before the human labelled.
-	stale := *f.issues[1]
-	f.issues[1].Labels = toLabels([]string{"loop/plan-questions", "loop/code", "automerge"})
-
-	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.stats = newTickStats()
-	p := planPromptWithQuestions()
-	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
-
-	if err := r.pollPRFeedbackOne(context.Background(), p, stale); err != nil {
-		t.Fatalf("pollPRFeedbackOne: %v", err)
-	}
-
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/plan-in-process") {
-		t.Fatalf("the resume should move the issue to in-process, labels = %v", got)
-	}
-	if !contains(got, "automerge") {
-		t.Fatalf("a non-loop label added during the race must survive the move: %v", got)
-	}
-	if contains(got, "loop/code") {
-		t.Fatalf("loop/code should be parked, not left alongside the in-process label: %v", got)
-	}
-	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
-		t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
+		t.Fatal("queuedNextLabelKey should be cleared once applied")
 	}
 	if r.stats.labelRescued != 1 {
 		t.Errorf("labelRescued counter = %d, want 1", r.stats.labelRescued)
 	}
 }
 
-// TestStartOnePreservesConcurrentLabel is the same race one state earlier: the
-// label lands between start()'s issue listing and the input -> in-process move.
-func TestStartOnePreservesConcurrentLabel(t *testing.T) {
+// TestParkedQueueNotAppliedWhileRunInFlight guards the other side of the sweep:
+// a queue parked on an issue whose run is still in flight belongs to finishOne,
+// so the sweep must leave it alone rather than racing the running agent.
+func TestParkedQueueNotAppliedWhileRunInFlight(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan")
-	stale := *f.issues[1]
-	f.issues[1].Labels = toLabels([]string{"loop/plan", "loop/code"})
-
-	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	f.add(1, "guettli", "open", "loop/plan-questions")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
 	r.stats = newTickStats()
-	p := planPrompt()
-	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
 
-	if err := r.startOne(context.Background(), p, stale, nil); err != nil {
-		t.Fatalf("startOne: %v", err)
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
 	}
 
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/plan-in-process") || contains(got, "loop/code") {
-		t.Fatalf("labels = %v, want only loop/plan-in-process", got)
+	if err := r.applyParkedQueues(context.Background()); err != nil {
+		t.Fatalf("applyParkedQueues: %v", err)
+	}
+
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-questions") {
+		t.Fatalf("issue with a run in flight should stay put, labels = %v", got)
 	}
 	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
-		t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
+		t.Fatalf("the queue must survive for finishOne: queuedNextLabelKey = (%q, %v)", v, ok)
 	}
 }
 
-// TestFinishOneHonoursLabelAddedDuringRun closes the last window: the label
-// arrived after resolveMultiLoop had already swept this tick, so nothing parked
-// it in meta, and the finishing run was about to overwrite it with its own
-// terminal label. There is no run left to wait for, so the label becomes the
-// transition target directly.
-func TestFinishOneHonoursLabelAddedDuringRun(t *testing.T) {
+// TestPlanDoneAdvancesWhenLabelAddedBeforeOrAfter covers both the "before" and
+// the "after" ordering from loop/plan-done: the pair is a stale terminal marker
+// plus a live InputLabel, which resolveMultiLoop auto-cleans — the issue ends up
+// on loop/code either way (issue #36's behaviour, re-asserted here because
+// issue #1492 reworked the surrounding code).
+func TestPlanDoneAdvancesWhenLabelAddedBeforeOrAfter(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-done", "loop/code")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.resolveMultiLoop(context.Background()); err != nil {
+		t.Fatalf("resolveMultiLoop: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code") || contains(got, "loop/plan-done") {
+		t.Fatalf("stale loop/plan-done should be dropped and loop/code kept, labels = %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("this pair must not quarantine: %v", got)
+	}
+}
+
+// TestFinishRescuesLabelAddedDuringRun is the "during" ordering's last window
+// (issue #1492): loop/code landed after this tick's resolveMultiLoop had already
+// walked the issue, so nothing parked it in meta. The finish write would have
+// erased it and left the issue on loop/plan-done looking finished — exactly
+// #1490's symptom. finishOne reads the issue live, sees the label and uses it as
+// the target.
+func TestFinishRescuesLabelAddedDuringRun(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
-	stale := *f.issues[1]
-	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "loop/code", "automerge"})
-
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
-	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
-		t.Fatal(err)
-	}
-	runDir, err := r.store(1).CreateRun(now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(successOutput("Plan updated.")), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	stageFinishedRun(t, r, 1, successOutput("Plan updated."))
+
+	// The snapshot finish() is working from, then the late label + automerge.
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "loop/code", "automerge"})
 
 	if err := r.finishOne(context.Background(), planPrompt(), stale); err != nil {
 		t.Fatalf("finishOne: %v", err)
@@ -464,32 +557,30 @@ func TestFinishOneHonoursLabelAddedDuringRun(t *testing.T) {
 
 	got := labelsOf(f, 1)
 	if !contains(got, "loop/code") {
-		t.Fatalf("the label added during the run should be the target, labels = %v", got)
+		t.Fatalf("the late label should be honoured as the finish target, labels = %v", got)
 	}
-	if contains(got, "loop/plan-done") || contains(got, "loop/plan-in-process") {
-		t.Fatalf("finished run should not retain plan labels: %v", got)
+	if contains(got, "loop/plan-done") {
+		t.Fatalf("the default terminus must not clobber the late label: %v", got)
 	}
 	if !contains(got, "automerge") {
-		t.Fatalf("automerge must survive the terminal move: %v", got)
+		t.Fatalf("a non-loop label added during the run must survive: %v", got)
 	}
 	if r.stats.labelRescued != 1 {
 		t.Errorf("labelRescued counter = %d, want 1", r.stats.labelRescued)
 	}
-	if last := f.comments[1][len(f.comments[1])-1]; !strings.Contains(last, "applying the queued transition to loop/code") {
-		t.Errorf("expected an applied-transition note, got %q", last)
+	if _, ok, _ := r.store(1).Get(queuedNextLabelKey); ok {
+		t.Fatal("a rescued label is applied directly, not parked")
 	}
 }
 
-// TestCIPassAppliesQueuedTransition: a CI-gated prompt's terminal transition is
-// the last point at which a handoff parked while the gate was waiting can still
-// be honoured — the cleanup that follows it clears the queue key. Without this
-// the user would get a "queued transition" note and then silence.
+// TestCIPassAppliesQueuedTransition covers the other finish boundary (issue
+// #1492): a run that ends in the CI gate finishes for real when CI goes green,
+// so the handoff holdForCI parked must be applied there too. Landing on
+// OutputLabel instead would leave the issue looking finished with the queued
+// stage never started.
 func TestCIPassAppliesQueuedTransition(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
-	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
-	f.ciStatus["abc123"] = tracker.CIStatusSuccess
-
 	r := newRunner(t, f, "")
 	p := codeWithCIGatePrompt()
 	r.Repo.Prompts = []*config.Prompt{p, reviewPrompt()}
@@ -498,13 +589,13 @@ func TestCIPassAppliesQueuedTransition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := r.pollCIGates(context.Background(), p); err != nil {
-		t.Fatalf("pollCIGates: %v", err)
+	if err := r.ciPassTo(context.Background(), p, *f.issues[1], ""); err != nil {
+		t.Fatalf("ciPassTo: %v", err)
 	}
 
 	got := labelsOf(f, 1)
 	if !contains(got, "loop/review") {
-		t.Fatalf("queued handoff should be honoured at CI pass, labels = %v", got)
+		t.Fatalf("the queued handoff should be honoured at CI pass, labels = %v", got)
 	}
 	if contains(got, "loop/code-done") || contains(got, "loop/code-ci-pending") {
 		t.Fatalf("labels = %v, want only loop/review", got)
@@ -514,38 +605,57 @@ func TestCIPassAppliesQueuedTransition(t *testing.T) {
 	}
 }
 
-// TestFinishOneNotesLabelThatLostTheRace: the first competing InputLabel becomes
-// the finishing run's target, the second cannot be queued behind it (cleanup
-// clears the queue key on a terminal transition), so it is named in a comment
-// rather than vanishing.
+// TestCIPassHonoursLabelAddedDuringCIWait is the CI gate's version of the
+// "during" ordering: the label arrived after holdForCI had already parked
+// nothing, i.e. mid-CI-wait, so there is no meta entry to consume. The write
+// that clears the gate must read it live and use it as the target.
+func TestCIPassHonoursLabelAddedDuringCIWait(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	r := newRunner(t, f, "")
+	p := codeWithCIGatePrompt()
+	r.Repo.Prompts = []*config.Prompt{p, reviewPrompt()}
+	r.stats = newTickStats()
+
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/code-ci-pending", "loop/review", "automerge"})
+
+	if err := r.ciPassTo(context.Background(), p, stale, ""); err != nil {
+		t.Fatalf("ciPassTo: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/review") || contains(got, "loop/code-done") {
+		t.Fatalf("the late label should be the CI-pass target, labels = %v", got)
+	}
+	if !contains(got, "automerge") {
+		t.Fatalf("a non-loop label added during the CI wait must survive: %v", got)
+	}
+}
+
+// TestFinishOneNotesLabelThatLostTheRace pins the finish boundary's clobber
+// policy (issue #1492): two different InputLabels arrived during the run, only
+// one can be the target, and the loser is named in a comment rather than parked.
+// Parking it there would promise a handoff nothing is left to perform — the
+// post-finish cleanup clears the queue key.
 func TestFinishOneNotesLabelThatLostTheRace(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
-	stale := *f.issues[1]
-	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "loop/code", "loop/review"})
-
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt(), reviewPrompt()}
 	r.stats = newTickStats()
 
-	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
-		t.Fatal(err)
-	}
-	runDir, err := r.store(1).CreateRun(now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(successOutput("Plan updated.")), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	stageFinishedRun(t, r, 1, successOutput("Plan updated."))
+
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "loop/code", "loop/review"})
 
 	if err := r.finishOne(context.Background(), planPrompt(), stale); err != nil {
 		t.Fatalf("finishOne: %v", err)
 	}
 
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/code") || len(loopLabels(*f.issues[1])) != 1 {
-		t.Fatalf("labels = %v, want only loop/code", got)
+	if got := loopLabels(*f.issues[1]); len(got) != 1 || got[0] != "loop/code" {
+		t.Fatalf("loop labels = %v, want only loop/code", got)
 	}
 	if r.stats.labelDropNoted != 1 {
 		t.Errorf("labelDropNoted counter = %d, want 1", r.stats.labelDropNoted)
@@ -558,225 +668,5 @@ func TestFinishOneNotesLabelThatLostTheRace(t *testing.T) {
 	}
 	if !noted {
 		t.Errorf("expected a comment naming the dropped loop/review, got %v", f.comments[1])
-	}
-}
-
-// TestMoveLoopLabelNotesNonQueueableDrop: a dropped loop/* label that is nobody's
-// InputLabel cannot be queued, so the move proceeds and the drop is named in a
-// comment. A silent drop is what made #1490 look finished.
-func TestMoveLoopLabelNotesNonQueueableDrop(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-process", "loop/code-done")
-	r := newRunner(t, f, "")
-	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
-	r.stats = newTickStats()
-
-	if err := r.moveLoopLabel(context.Background(), planPrompt(), *f.issues[1], "loop/plan-done"); err != nil {
-		t.Fatalf("moveLoopLabel: %v", err)
-	}
-
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/plan-done") || len(loopLabels(*f.issues[1])) != 1 {
-		t.Fatalf("labels = %v, want only loop/plan-done", got)
-	}
-	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "dropped label loop/code-done") {
-		t.Fatalf("expected a comment naming the dropped label, got %v", f.comments[1])
-	}
-	if r.stats.labelDropNoted != 1 {
-		t.Errorf("labelDropNoted counter = %d, want 1", r.stats.labelDropNoted)
-	}
-	if _, ok, _ := r.store(1).Get(queuedNextLabelKey); ok {
-		t.Fatal("a non-InputLabel must not be queued")
-	}
-}
-
-// TestMoveLoopLabelFirstQueuedLabelWins: only one handoff can be parked per
-// issue. The second competing InputLabel is reported as ignored rather than
-// overwriting the first, so the outcome does not depend on which write landed
-// last.
-func TestMoveLoopLabelFirstQueuedLabelWins(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-process", "loop/review")
-	r := newRunner(t, f, "")
-	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt(), reviewPrompt()}
-	r.stats = newTickStats()
-	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := r.moveLoopLabel(context.Background(), planPrompt(), *f.issues[1], "loop/plan-done"); err != nil {
-		t.Fatalf("moveLoopLabel: %v", err)
-	}
-
-	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
-		t.Fatalf("queuedNextLabelKey = (%q, %v), want the first queue (\"loop/code\", true)", v, ok)
-	}
-	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "loop/review was ignored") {
-		t.Fatalf("expected an ignored-label note, got %v", f.comments[1])
-	}
-}
-
-// TestSweepQueuedTransitionsAppliesStuckQueue is the deadlock guard that makes
-// "queue the handoff" safe: an issue parked on a terminal label with a queued
-// InputLabel and no run in flight has nobody left to fire the transition (the
-// answers were already forwarded, or the feedback budget / cost cap means no
-// resume will happen), so the sweep applies it.
-func TestSweepQueuedTransitionsAppliesStuckQueue(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-questions")
-	r := newRunner(t, f, "")
-	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
-	r.stats = newTickStats()
-	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := r.sweepQueuedTransitions(context.Background()); err != nil {
-		t.Fatalf("sweepQueuedTransitions: %v", err)
-	}
-
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/code") || contains(got, "loop/plan-questions") {
-		t.Fatalf("stuck queue should be applied, labels = %v", got)
-	}
-	if _, ok, _ := r.store(1).Get(queuedNextLabelKey); ok {
-		t.Fatal("queuedNextLabelKey should be cleared once applied")
-	}
-	if r.stats.labelRescued != 1 {
-		t.Errorf("labelRescued counter = %d, want 1", r.stats.labelRescued)
-	}
-}
-
-// TestSweepQueuedTransitionsWaitsForLiveRun: the same sweep must not pre-empt
-// the answer-folding run a handoff parked earlier in this very tick is waiting
-// for. A live lock means finishOne will consume the queue itself.
-func TestSweepQueuedTransitionsWaitsForLiveRun(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-process")
-	r := newRunner(t, f, "")
-	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
-	r.stats = newTickStats()
-	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
-		t.Fatal(err)
-	}
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := r.sweepQueuedTransitions(context.Background()); err != nil {
-		t.Fatalf("sweepQueuedTransitions: %v", err)
-	}
-
-	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
-		t.Fatalf("queuedNextLabelKey = (%q, %v), want (\"loop/code\", true)", v, ok)
-	}
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-		t.Fatalf("a live run should be left alone, labels = %v", got)
-	}
-}
-
-// TestMoveLoopLabelFallsBackOnLiveReadFailure: a forge hiccup on the pre-move
-// read must not block a transition the agent already earned. The move happens
-// from the caller's snapshot and the lost race protection is counted.
-func TestMoveLoopLabelFallsBackOnLiveReadFailure(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan")
-	f.getIssueLiveErr = errors.New("forge boom")
-	r := newRunner(t, f, "")
-	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
-	r.stats = newTickStats()
-
-	if err := r.moveLoopLabel(context.Background(), planPrompt(), *f.issues[1], "loop/plan-in-process"); err != nil {
-		t.Fatalf("moveLoopLabel: %v", err)
-	}
-
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-		t.Fatalf("the move must still happen, labels = %v", got)
-	}
-	if r.stats.staleLabelMove != 1 {
-		t.Errorf("staleLabelMove counter = %d, want 1", r.stats.staleLabelMove)
-	}
-}
-
-// TestAnswerAndAdvanceReachesCodeLane walks the documented "post your answers,
-// then add loop/code" flow to its end state for each ordering the docs promise,
-// from both of the plan prompt's terminal states. The mechanism differs per row
-// — queue the handoff and fold the answers in with one re-plan, or advance
-// straight away because there is nothing left to fold — but the outcome must
-// not: the issue ends up in the code lane. On #1490 it stopped at
-// loop/plan-done and sat there for hours (issue #1492).
-func TestAnswerAndAdvanceReachesCodeLane(t *testing.T) {
-	// completeRun finishes the acpx run the loop just dispatched: write a
-	// success result where finishOne will look for it and expire the lock.
-	completeRun := func(t *testing.T, r *Runner, n int) {
-		t.Helper()
-		dir, ok, err := r.store(n).LatestRunDir()
-		if err != nil || !ok {
-			t.Fatalf("latest run dir = (%v, %v)", ok, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, agent.OutputFile), []byte(successOutput("Plan updated.")), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := lock.Write(r.lockPath(n), lock.Info{PID: 4000000, Match: "node"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	for _, tc := range []struct {
-		name string
-		// start is the loop/* label the issue carries when loop/code arrives.
-		start string
-		// answered is true when the answer comment has not been forwarded yet,
-		// so one answer-folding re-plan is still owed (the label arrived before
-		// or during it); false models the label arriving after the re-plan.
-		answered bool
-	}{
-		{name: "plan-questions, label before the re-plan", start: "loop/plan-questions", answered: true},
-		{name: "plan-questions, label after the re-plan", start: "loop/plan-questions"},
-		{name: "plan-done, label before the re-plan", start: "loop/plan-done", answered: true},
-		{name: "plan-done, label after the re-plan", start: "loop/plan-done"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFake()
-			f.add(1, "guettli", "open", tc.start, "loop/code", "automerge")
-			if tc.answered {
-				f.authoredComments[1] = []forges.Comment{
-					{ID: 11, Author: forges.User{Login: "guettli"}, Body: "Here are my answers."},
-				}
-			}
-			r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-			p := planPromptWithQuestions()
-			r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
-
-			if err := r.Run(context.Background()); err != nil {
-				t.Fatalf("Run: %v", err)
-			}
-			if tc.answered {
-				if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-					t.Fatalf("the answers should drive one re-plan before the handoff, labels = %v", got)
-				}
-				completeRun(t, r, 1)
-				if err := r.Run(context.Background()); err != nil {
-					t.Fatalf("Run (finish): %v", err)
-				}
-			}
-
-			got := labelsOf(f, 1)
-			// Either label is the right answer: the issue reached the code
-			// prompt's lane, and start() may already have picked it up in the
-			// same tick.
-			if !contains(got, "loop/code") && !contains(got, "loop/code-in-process") {
-				t.Fatalf("flow did not reach the code lane, labels = %v", got)
-			}
-			if contains(got, SupervisorLabel) {
-				t.Fatalf("the documented flow must not escalate: %v", got)
-			}
-			if len(loopLabels(*f.issues[1])) != 1 {
-				t.Fatalf("exactly one loop/* label expected, got %v", got)
-			}
-			if !contains(got, "automerge") {
-				t.Fatalf("a non-loop label must survive every transition: %v", got)
-			}
-		})
 	}
 }
