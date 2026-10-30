@@ -4042,13 +4042,37 @@ func TestCIGateMisnamedPREscalatesImmediately(t *testing.T) {
 	}
 }
 
+// TestCIGateMisnamedPRIgnoredWhenPrefixedPRExists: a stray "fix/<N>-..." PR
+// does not escalate an issue whose real code PR is on an issue-<N>- branch —
+// the check only runs once the prefix lookup came back empty (issue #1499).
+func TestCIGateMisnamedPRIgnoredWhenPrefixedPRExists(t *testing.T) {
+	f := newFake()
+	f.add(1492, "guettli", "open", "loop/code-ci-pending")
+	f.prsByNumber[1497] = &fakePR{Number: 1497, Head: "fix/1492-answer-and-advance-label-race"}
+	f.prsByPrefix["issue-1492-"] = &tracker.PR{Number: 1498, Head: "issue-1492-answer-and-advance-label-race", HeadSHA: "abc"}
+	f.ciStatus["abc"] = tracker.CIStatusPending
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1492); contains(got, SupervisorLabel) {
+		t.Fatalf("a prefixed code PR exists, so the stray PR must not escalate: %v", got)
+	}
+}
+
 // TestCIGateUnrelatedPRBranchesIgnored: branches that merely contain the issue
 // number inside another token, or belong to another issue, are not mistaken
 // for a misnamed code PR — the no-PR watchdog keeps waiting (issue #1499).
 func TestCIGateUnrelatedPRBranchesIgnored(t *testing.T) {
 	f := newFake()
 	f.add(2, "guettli", "open", "loop/code-ci-pending")
-	for i, head := range []string{"renovate/go-1.2", "release/v2", "issue-12-slug", "issue-3-fix-2-things", "fix/22-x"} {
+	for i, head := range []string{
+		"renovate/go-1.2", "renovate/node-2", "dependabot/npm_and_yarn/foo-2", "revert-2-fix/x",
+		"release/v2", "issue-12-slug", "issue-3-fix-2-things", "fix/22-x",
+	} {
 		f.prsByNumber[100+i] = &fakePR{Number: 100 + i, Head: head}
 	}
 

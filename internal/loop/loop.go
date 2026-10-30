@@ -4617,9 +4617,9 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 // misnamedCodePR returns the first open PR whose head branch names issue n as
 // a "/", "-" or "_" delimited segment (e.g. "fix/1492-slug") but lacks the
 // "issue-<n>-" prefix FindPRByBranchPrefix keys on, or nil when there is none.
-// The delimiters keep version-like names ("renovate/go-1.2", "v2") from
-// matching small issue numbers, and an "issue-" branch belongs to another
-// issue. Only called once the prefix lookup has come back empty (issue #1499).
+// The delimiters keep version-like names ("go-1.2", "v2") from matching small
+// issue numbers; heads in notCodePRBranchPrefixes are never an agent's code PR.
+// Only called once the prefix lookup has come back empty (issue #1499).
 func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error) {
 	prs, err := r.Tracker.ListOpenPRs(ctx)
 	if err != nil {
@@ -4627,12 +4627,21 @@ func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error)
 	}
 	names := regexp.MustCompile(`(^|[/_-])` + strconv.Itoa(n) + `([/_-]|$)`)
 	for i := range prs {
-		if !strings.HasPrefix(prs[i].Head, "issue-") && names.MatchString(prs[i].Head) {
+		if slices.ContainsFunc(notCodePRBranchPrefixes, func(p string) bool { return strings.HasPrefix(prs[i].Head, p) }) {
+			continue
+		}
+		if names.MatchString(prs[i].Head) {
 			return &prs[i], nil
 		}
 	}
 	return nil, nil
 }
+
+// notCodePRBranchPrefixes are head-branch prefixes misnamedCodePR ignores: an
+// "issue-" branch belongs to another issue, dependency bots put version
+// numbers in theirs ("renovate/node-20"), and GitHub's revert button names
+// the reverted PR's branch ("revert-1497-fix/1492-...").
+var notCodePRBranchPrefixes = []string{"issue-", "renovate/", "dependabot/", "revert-"}
 
 // requeueNoCodePR moves a CI-gate issue whose code run finished without opening
 // a PR back to p.InputLabel for a fresh code run, incrementing the no-PR retry
