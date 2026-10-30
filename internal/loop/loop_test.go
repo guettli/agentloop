@@ -4006,6 +4006,66 @@ func TestCIGateNoPRWatchdogEscalatesAfterBudget(t *testing.T) {
 	}
 }
 
+// TestCIGateMisnamedPREscalatesImmediately: the agent opened its PR on a
+// branch without the issue-<N>- prefix (#1492: "fix/1492-..."). No lookup can
+// see it, so instead of waiting out the no-PR watchdog and re-running the code
+// phase, the gate escalates on the first tick, naming the PR and its branch
+// (issue #1499).
+func TestCIGateMisnamedPREscalatesImmediately(t *testing.T) {
+	f := newFake()
+	f.add(1492, "guettli", "open", "loop/code-ci-pending")
+	f.prsByNumber[1497] = &fakePR{Number: 1497, Head: "fix/1492-answer-and-advance-label-race"}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1492)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("misnamed PR must escalate at once: %v", got)
+	}
+	if contains(got, "loop/code") {
+		t.Fatalf("misnamed PR must not re-queue the code phase: %v", got)
+	}
+	if retries, _ := readCounter(r.store(1492), noCodePRRetriesKey); retries != 0 {
+		t.Fatalf("no-PR retry counter = %d, want 0", retries)
+	}
+	if len(f.comments[1492]) == 0 {
+		t.Fatal("expected an escalation comment")
+	}
+	for _, want := range []string{"PR #1497", `"fix/1492-answer-and-advance-label-race"`, `"issue-1492-"`} {
+		if !strings.Contains(f.comments[1492][0], want) {
+			t.Fatalf("comment should mention %s, got %q", want, f.comments[1492][0])
+		}
+	}
+}
+
+// TestCIGateUnrelatedPRBranchesIgnored: branches that merely contain the issue
+// number inside another token, or belong to another issue, are not mistaken
+// for a misnamed code PR — the no-PR watchdog keeps waiting (issue #1499).
+func TestCIGateUnrelatedPRBranchesIgnored(t *testing.T) {
+	f := newFake()
+	f.add(2, "guettli", "open", "loop/code-ci-pending")
+	for i, head := range []string{"renovate/go-1.2", "release/v2", "issue-12-slug", "issue-3-fix-2-things", "fix/22-x"} {
+		f.prsByNumber[100+i] = &fakePR{Number: 100 + i, Head: head}
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("unrelated PR branches must leave the issue waiting in the gate: %v", got)
+	}
+	if len(f.comments[2]) != 0 {
+		t.Fatalf("no comment expected, got %v", f.comments[2])
+	}
+}
+
 // TestCIGateNoPRSupervisorParkMarkerSet: a gate issue skipped for carrying
 // SupervisorLabel gets the supervisor-parked marker recorded, so that a later
 // clear of the label can be treated as an explicit retry request. The issue is

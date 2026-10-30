@@ -4543,6 +4543,23 @@ func (r *Runner) markSupervisorParkedIfNoPR(p *config.Prompt, issue forges.Issue
 }
 
 func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A PR the agent opened on a branch without the issue-<N>- prefix is
+	// invisible to every lookup, and neither waiting nor re-running the code
+	// phase fixes that: escalate at once, naming the PR (issue #1499).
+	pr, err := r.misnamedCodePR(ctx, issue.Number)
+	if err != nil {
+		return err
+	}
+	if pr != nil {
+		_ = r.store(issue.Number).Delete(noCodePRSinceKey)
+		prefix := fmt.Sprintf("issue-%d-", issue.Number)
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: PR #%d looks like the code PR for this issue, but its head branch %q does not "+
+				"start with %q, the prefix agentloop finds code PRs by, so the CI gate cannot track it. "+
+				"Push the same commit to a branch named %s<slug> and open a new PR from it (renaming the "+
+				"branch on GitHub closes the PR), then close PR #%d and remove NeedSupervisor.",
+			pr.Number, pr.Head, prefix, prefix, pr.Number))
+	}
 	if p.CIPendingTimeout <= 0 {
 		return nil
 	}
@@ -4595,6 +4612,26 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 			"CI is green again), the branch was committed locally but never pushed, or PR creation "+
 			"failed. Escalating so a human can inspect the run log.",
 		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries), labels)
+}
+
+// misnamedCodePR returns the first open PR whose head branch names issue n as
+// a "/", "-" or "_" delimited segment (e.g. "fix/1492-slug") but lacks the
+// "issue-<n>-" prefix FindPRByBranchPrefix keys on, or nil when there is none.
+// The delimiters keep version-like names ("renovate/go-1.2", "v2") from
+// matching small issue numbers, and an "issue-" branch belongs to another
+// issue. Only called once the prefix lookup has come back empty (issue #1499).
+func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error) {
+	prs, err := r.Tracker.ListOpenPRs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list open PRs for issue #%d: %w", n, err)
+	}
+	names := regexp.MustCompile(`(^|[/_-])` + strconv.Itoa(n) + `([/_-]|$)`)
+	for i := range prs {
+		if !strings.HasPrefix(prs[i].Head, "issue-") && names.MatchString(prs[i].Head) {
+			return &prs[i], nil
+		}
+	}
+	return nil, nil
 }
 
 // requeueNoCodePR moves a CI-gate issue whose code run finished without opening
