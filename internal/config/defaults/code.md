@@ -32,8 +32,11 @@ never arrive (which would otherwise escalate the issue to a supervisor).
 
 When the work is done:
 
-- Commit your work on a new branch named after the issue (for example
-  issue-<NNNN>-short-description).
+- Commit your work on a new branch whose name STARTS WITH `issue-<NNNN>-`
+  (for example issue-<NNNN>-short-description). This prefix is required, not
+  a suggestion: agentloop finds your pull request only by it, so a PR on any
+  other branch name (e.g. `fix/<NNNN>-...`) is invisible and the issue gets
+  escalated to a supervisor.
 - Open a pull request that references the issue (e.g. "Closes #<NNNN>") with a
   short description of what changed and how you verified it.
 
