@@ -64,6 +64,8 @@ Decide between two outcomes:
   marker `<!-- loop-route: no-fix -->` on its own line. agentloop then moves the
   issue to `loop/sre-reviewed` with your conclusion instead of waiting for a PR
   that will never arrive.
+  When you open a PR, end without a `loop-route` marker; never invent a token,
+  which escalates the issue.
 
 When the work is done for the PR path:
 
