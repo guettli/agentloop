@@ -206,4 +206,7 @@ func TestEnsureSessionNoWatcherWhenLeadZero(t *testing.T) {
 	if strings.Contains(string(out), stuckDiagnosticHeader) {
 		t.Errorf("watcher ran despite lead 0:\n%s", out)
 	}
+	if !strings.Contains(err.Error(), "acpx wrote no output (no process-tree snapshot was taken)") {
+		t.Errorf("error must name the silent hang and say no snapshot exists: %v", err)
+	}
 }
