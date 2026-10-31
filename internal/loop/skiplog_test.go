@@ -81,3 +81,31 @@ func TestIssueSkippedReasonChangeLogsAgain(t *testing.T) {
 		t.Fatalf("WARN lines = %d, want 2 (start + reason change); logs:\n%s", n, logs)
 	}
 }
+
+// TestIssueSkippedUnreadableStateIsReset: a torn skip-logged value is reset
+// with one WARN instead of failing every tick, and DEBUG still carries the
+// suppressed ticks.
+func TestIssueSkippedUnreadableStateIsReset(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	p := planPrompt()
+	ctx := context.Background()
+	if err := r.store(1).Set(skipLoggedKey, "garbage"); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := captureLoopLogs(t, func() {
+		for range 2 {
+			if err := r.logIssueSkipped(ctx, p, 1, "carries an excluded label"); err != nil {
+				t.Fatalf("logIssueSkipped: %v", err)
+			}
+		}
+	})
+	if !strings.Contains(logs, "unreadable skip-log state") {
+		t.Fatalf("the reset must be named; logs:\n%s", logs)
+	}
+	if n := strings.Count(logs, `"level":"DEBUG","msg":"issue skipped"`); n != 1 {
+		t.Fatalf("the second call must log at DEBUG, got %d DEBUG lines; logs:\n%s", n, logs)
+	}
+}

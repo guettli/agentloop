@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -34,14 +33,13 @@ func (r *Runner) logIssueSkipped(ctx context.Context, p *config.Prompt, n int, r
 	attrs := []any{"component", "loop", "loop", r.Repo.Name, "issue", n, "label", p.InputLabel, "reason", reason}
 	if ok {
 		at, prevReason, found := strings.Cut(strings.TrimSpace(prev), " ")
-		if !found {
-			return fmt.Errorf("malformed %s %q", skipLoggedKey, prev)
-		}
-		t, err := time.Parse(time.RFC3339, at)
-		if err != nil {
-			return fmt.Errorf("parse %s %q: %w", skipLoggedKey, prev, err)
-		}
-		if prevReason == reason && r.now().Sub(t) < skipLogHeartbeat {
+		t, perr := time.Parse(time.RFC3339, at)
+		// The key is this code's own log throttle, not data to interpret: an
+		// unreadable value (a torn write) is named once and overwritten below,
+		// rather than failing every tick and bringing the noise back.
+		if !found || perr != nil {
+			slog.WarnContext(ctx, "unreadable skip-log state; resetting it", "component", "loop", "issue", n, "value", prev)
+		} else if prevReason == reason && r.now().Sub(t) < skipLogHeartbeat {
 			slog.DebugContext(ctx, "issue skipped", attrs...)
 			return nil
 		}
