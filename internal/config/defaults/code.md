@@ -29,6 +29,8 @@ why nothing needs to change, and end that message with the marker
 `<!-- loop-route: no-change -->` on its own line. agentloop moves the issue to
 `loop/code-done` with your explanation instead of waiting for a PR that will
 never arrive (which would otherwise escalate the issue to a supervisor).
+In every other case, end without a `loop-route` marker; never invent a token
+such as `ci-pending`, which escalates the issue.
 
 When the work is done:
 
