@@ -89,7 +89,9 @@ than a specific issue, and it clears when the last one is cleared or closed.
 A tick that cannot list the escalations (forge outage, expired token) records
 nothing, so the gauge keeps its last measured value and the alert keeps firing
 instead of resolving on a fake 0 (#1478). If the daemon restarts during such an
-outage, the series is absent until the first successful listing.
+outage, the series is absent until the first successful listing. The outage
+itself shows on `agentloop_tick_errors_total` (every failed tick counts) and,
+when it stops all work, on `AgentloopStuck`.
 When that link matters, keep a shoutrrr URL configured alongside the metric
 alert.
 
