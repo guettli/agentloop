@@ -140,8 +140,8 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 	// Capture slog so we can assert the reconnect leaves an observable trace —
 	// the whole point of #1228's A-resilience being logged (workers export these
 	// via OTLP, so they are countable like the poison-pill errors were).
-	// The sink is the global logger, which grpc and streamWriter goroutines
-	// write to while the test reads it, so it is locked (issue #1480).
+	// Defensive: the sink is process-global, so any goroutine still logging
+	// must not race the test's read of it (issue #1480).
 	var logs syncBuffer
 	prevLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
