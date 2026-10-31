@@ -140,7 +140,9 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 	// Capture slog so we can assert the reconnect leaves an observable trace —
 	// the whole point of #1228's A-resilience being logged (workers export these
 	// via OTLP, so they are countable like the poison-pill errors were).
-	var logs bytes.Buffer
+	// Defensive: the sink is process-global, so any goroutine still logging
+	// must not race the test's read of it (issue #1480).
+	var logs syncBuffer
 	prevLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
@@ -471,4 +473,23 @@ func TestGRPCRestoreDownloadNonUnavailableSurfacesImmediately(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("non-Unavailable status took %s — must not ride the retry budget", elapsed)
 	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes a global slog
+// sink receives while a test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
