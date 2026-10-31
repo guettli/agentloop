@@ -42,7 +42,7 @@ func (r *Runner) parkForChat(ctx context.Context, p *config.Prompt, issue forges
 	if err := r.postChatPing(ctx, issue); err != nil {
 		return fmt.Errorf("post chat ping: %w", err)
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, target)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, target); err != nil {
 		return err
 	}
 	// Partial cleanup, holdForCI-style: drop the per-attempt counters (the
@@ -212,7 +212,7 @@ func (r *Runner) resumeOneChat(ctx context.Context, n int) error {
 	// after the resumed run's dispatch + lock write succeed (startOne),
 	// so a crash between now and the next tick re-includes the messages
 	// rather than dropping them.
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	slog.InfoContext(ctx, "chat: restored input label for parked issue",

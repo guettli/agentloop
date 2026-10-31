@@ -151,6 +151,9 @@ func (c *countingTracker) BehindUpstream(context.Context) (int, bool, string, er
 func (c *countingTracker) ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
 	return c.ListIssuesByLabel(ctx, label, openOnly)
 }
+func (c *countingTracker) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	return c.GetIssue(ctx, number)
+}
 func (c *countingTracker) SyncUpstream(context.Context, []string) (SyncUpstreamResult, error) {
 	return SyncUpstreamResult{}, nil
 }

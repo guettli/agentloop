@@ -249,6 +249,11 @@ const pendingPlanPrevKey = "pending-plan-prev"
 // terminal transition by cleanup so a fresh run never inherits a stale value.
 const queuedNextLabelKey = "queued-next-label"
 
+// queuedNextLabelAtKey records when queuedNextLabelKey was parked (RFC 3339).
+// The parked-queue sweep leaves a queue alone during the tick that parked it,
+// so the feedback lane gets a tick to fold the answers in first (issue #1492).
+const queuedNextLabelAtKey = "queued-next-label-at"
+
 // planPrevBodyKey is the per-issue meta key holding the plan-block text
 // from the revision immediately before the current one, so the Web UI's
 // plan-diff page can render a before/after view long after the transient

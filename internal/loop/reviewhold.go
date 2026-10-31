@@ -314,7 +314,7 @@ func (r *Runner) retryReviewerStart(ctx context.Context, p *config.Prompt, issue
 	_ = st.Delete(promptKey)
 	_ = st.Delete(sessionKey)
 	_ = lock.Release(r.lockPath(n))
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return false, err
 	}
 	slog.WarnContext(ctx, "reviewing agent failed to start; retrying before parking the review lane",
@@ -356,13 +356,23 @@ func (r *Runner) armReviewerHold(ctx context.Context, p *config.Prompt, issue fo
 	if err := r.Tracker.EnsureLabel(ctx, ReviewBlockedLabel, reviewBlockedLabelDesc); err != nil {
 		return err
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, appendLabel(withLoopLabel(issue, p.InputLabel), ReviewBlockedLabel)); err != nil {
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
+	// ReviewBlockedLabel rides along as a non-loop label, so the move keeps it
+	// and still parks or names any loop/* label added while the review ran.
+	if !hasLabel(fresh, ReviewBlockedLabel) {
+		fresh.Labels = append(fresh.Labels, forges.Label{Name: ReviewBlockedLabel})
+	}
+	if err := r.writeLoopLabel(ctx, p, fresh, p.InputLabel, queueClobbered); err != nil {
 		return err
 	}
 	// cleanup drops the per-attempt bookkeeping (including reviewStartRetriesKey,
 	// so the post-backstop probe gets a fresh ladder) but leaves the review cycle
-	// state alone: no review happened, so no cycle was spent.
-	r.cleanup(issue.Number)
+	// state alone: no review happened, so no cycle was spent. The review lane
+	// runs again later, so a parked handoff stays for that run's finish.
+	r.cleanupKeepingQueue(issue.Number)
 	// One park comment per issue per episode, idempotency key = the episode
 	// signature. The backstop deliberately elapses and re-arms, so "the hold
 	// expired and we failed again" must not earn a second comment (#799).

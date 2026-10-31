@@ -159,7 +159,7 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	if hasMarker {

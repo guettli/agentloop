@@ -278,6 +278,14 @@ type Tracker interface {
 	// does not store.
 	ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
 
+	// GetIssueLive is GetIssue that always reads from the live forge rather than
+	// the mirror. The label state machine uses it before every loop/* move: a
+	// move rewrites the issue's FULL label set, so a label a human added after
+	// the tick listed the issue would be erased by a write computed from that
+	// stale snapshot (issue #1492). One live GET per transition buys a label set
+	// that is current even on repos with no webhook delivery.
+	GetIssueLive(ctx context.Context, number int) (forges.Issue, error)
+
 	// SyncUpstream mechanically syncs a GitHub fork with its upstream by merging
 	// the parent's default branch into a dedicated branch and opening a PR (with
 	// prLabels) against the fork's default branch, all via the GitHub API — no
@@ -832,6 +840,13 @@ func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error)
 		return forges.Issue{}, err
 	}
 	return *issue, nil
+}
+
+// GetIssueLive is the live implementation of GetIssue. On the direct Client the
+// plain method already hits the forge, so this just forwards; the distinct name
+// matters for CachedClient, which serves GetIssue from the mirror.
+func (c *Client) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	return c.GetIssue(ctx, number)
 }
 
 func (c *Client) EnsureLabel(ctx context.Context, name, description string) error {

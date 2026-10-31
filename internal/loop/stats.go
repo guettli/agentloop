@@ -61,6 +61,17 @@ type tickStats struct {
 	// quarantining.
 	queuedTransition int
 
+	// labelRescued counts loop/* moves that honoured a label added while the
+	// tick was already in flight instead of erasing it (issue #1492): the
+	// finish-boundary rescue in finishOne and the deadlock sweep that applies a
+	// parked queue when no run is left to apply it.
+	labelRescued int
+
+	// labelDropNoted counts loop/* labels a move dropped that could not be
+	// queued (nobody's InputLabel) and that were therefore named in a comment,
+	// so a silent drop never leaves an issue looking finished (issue #1492).
+	labelDropNoted int
+
 	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
 	// instead of straight to OutputLabel this tick.
 	ciHeld int
@@ -378,6 +389,8 @@ func (s *tickStats) log(loopName string) {
 		"quarantined", s.quarantined,
 		"auto_cleaned", s.autoCleaned,
 		"queued_transition", s.queuedTransition,
+		"label_rescued", s.labelRescued,
+		"label_drop_noted", s.labelDropNoted,
 		"ci_held", s.ciHeld,
 		"ci_passed", s.ciPassed,
 		"ci_failed", s.ciFailed,
