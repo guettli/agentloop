@@ -2257,8 +2257,19 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	if rdErr != nil {
 		slog.ErrorContext(ctx, "watchdog: read latest run dir failed", "component", "loop", "issue", lk.number, "err", rdErr)
 	}
+	// killed is the run's own stream, read once: the wind-down check below
+	// and the hung path's run-stats both use it (issue #1439).
+	var killed agent.Result
 	if hasRun {
-		if res, rerr := agent.ReadResult(runDir); rerr == nil && !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
+		res, rerr := agent.ReadResult(runDir)
+		switch {
+		case rerr == nil:
+			killed = res
+		case !errors.Is(rerr, fs.ErrNotExist):
+			slog.ErrorContext(ctx, "watchdog: read the run's output failed; its usage is not recorded",
+				"component", "loop", "issue", lk.number, "err", rerr)
+		}
+		if rerr == nil && !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
 			stuck, err := r.stopWoundDownWorker(ctx, lk, elapsed)
 			if !stuck {
 				return err
@@ -2301,12 +2312,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		// made a 35-minute run look like a session that never started (issue
 		// #1439). No recordRunCost here: the escalation below resets the
 		// per-issue cost total anyway; a resumed timeout is costed by finishOne.
-		res, rerr := agent.ReadResult(runDir)
-		if rerr != nil {
-			slog.ErrorContext(ctx, "watchdog: read the killed run's output failed; its usage is not recorded",
-				"component", "loop", "issue", lk.number, "err", rerr)
-		}
-		writeRunStats(runDir, res, false, false, true, r.now())
+		writeRunStats(runDir, killed, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
