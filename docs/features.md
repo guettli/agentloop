@@ -14,7 +14,11 @@ form and the underlying DB rows use:
 - **Stacked PRs** (`Depends on #N`) — stack a child PR on an open
   parent PR's branch and retarget it once the parent merges.
 - **Routing** (`routes:`) — let the agent pick the next label itself
-  by emitting `<!-- loop-route: <token> -->`.
+  by emitting `<!-- loop-route: <token> -->`. No marker means the
+  prompt's default `outputLabel`; so do `none`, `null`, `nothing` and `-`
+  unless the prompt declares a route of that name. Any other undeclared
+  token escalates to `NeedSupervisor` with a comment listing the declared
+  routes and naming the run's open PR, if there is one.
 - **Repo readiness check** (`reportIssue`) — run an agent in the real
   worker environment to verify it has the tools, docs and tokens to plan
   and develop, and file the findings as a fresh, chained issue. See
