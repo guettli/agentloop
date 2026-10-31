@@ -202,7 +202,7 @@ func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
 
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
-	r.Repo.Config.RepoURL = "https://github.com/guettli/agentloop"
+	r.Repo.Config.RepoURL = "https://forge.example/guettli/agentloop"
 	rl := ratelimits.New()
 	r.RateLimits = rl
 
@@ -216,7 +216,7 @@ func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
 	if got[0].Loop != r.Repo.Name {
 		t.Errorf("loop = %q, want %q", got[0].Loop, r.Repo.Name)
 	}
-	if got[0].Repo != "https://github.com/guettli/agentloop" {
+	if got[0].Repo != "https://forge.example/guettli/agentloop" {
 		t.Errorf("repo = %q, want the loop's repoURL", got[0].Repo)
 	}
 	if got[0].Kind != ratelimits.KindPrimary {
