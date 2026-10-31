@@ -116,3 +116,42 @@ func TestWatchdogRecordsTimeoutErrorKind(t *testing.T) {
 		t.Errorf("comment missing the last narration message:\n%s", comment)
 	}
 }
+
+// TestWatchdogRecordsKilledRunUsage pins issue #1439: the watchdog's run-stats
+// row for a killed run is built from the run's own stream, so the usage the
+// agent reported before the kill is kept, instead of a 0/0 row that reads as
+// "never reached the model".
+func TestWatchdogRecordsKilledRunUsage(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	runDir, err := r.store(1).CreateRun(now().Add(-30 * time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":10000,"size":1000000}}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":28162,"size":1000000,"cost":{"amount":0.144988,"currency":"USD"}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLiveLockAged(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	stats, ok, err := readRunStats(runDir)
+	if err != nil || !ok {
+		t.Fatalf("readRunStats(%s) ok=%v err=%v", runDir, ok, err)
+	}
+	if stats.ErrorKind != "timeout" {
+		t.Errorf("ErrorKind = %q, want timeout", stats.ErrorKind)
+	}
+	if stats.ContextUsed != 28162 || stats.CostUSD != 0.144988 {
+		t.Errorf("killed run usage = contextUsed %d costUSD %v, want 28162 and 0.144988", stats.ContextUsed, stats.CostUSD)
+	}
+}
