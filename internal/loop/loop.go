@@ -2293,7 +2293,20 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		// record errorKind:"timeout" so retro tooling buckets it with the
 		// handleTimeout paths instead of the catch-all "other" (issues #974,
 		// #1197).
-		writeRunStats(runDir, agent.Result{}, false, false, true, r.now())
+		//
+		// The stats come from the run's own stream, not an empty Result: the
+		// agent usually worked right up to the kill, and the usage it reported
+		// (context position, any cost, any token breakdown) is what tells
+		// "ran out of budget" apart from "never reached the model" — a 0/0 row
+		// made a 35-minute run look like a session that never started (issue
+		// #1439). No recordRunCost here: the escalation below resets the
+		// per-issue cost total anyway; a resumed timeout is costed by finishOne.
+		res, rerr := agent.ReadResult(runDir)
+		if rerr != nil {
+			slog.ErrorContext(ctx, "watchdog: read the killed run's output failed; its usage is not recorded",
+				"component", "loop", "issue", lk.number, "err", rerr)
+		}
+		writeRunStats(runDir, res, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
