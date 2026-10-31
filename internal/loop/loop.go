@@ -4181,13 +4181,17 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 // escalation (cleanup clears it), so the note names it instead of dropping it
 // silently.
 func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note string, labelsFor func(forges.Issue) []string) error {
-	_ = lock.Release(r.lockPath(issue.Number))
 	fresh, err := r.freshIssue(ctx, issue)
 	if err != nil {
 		return err
 	}
+	_ = lock.Release(r.lockPath(issue.Number))
 	labels := labelsFor(fresh)
-	if queued, ok, err := r.store(issue.Number).Get(queuedNextLabelKey); err == nil && ok && strings.TrimSpace(queued) != "" {
+	queued, ok, err := r.store(issue.Number).Get(queuedNextLabelKey)
+	if err != nil {
+		slog.ErrorContext(ctx, "read queued transition before escalation failed", "component", "loop", "issue", issue.Number, "err", err)
+	}
+	if err == nil && ok && strings.TrimSpace(queued) != "" {
 		note = strings.TrimSpace(note + fmt.Sprintf(
 			"\n\nThe queued transition to %s was dropped by this escalation. Re-add %s once the issue is unblocked.",
 			strings.TrimSpace(queued), strings.TrimSpace(queued)))
@@ -4276,11 +4280,15 @@ func (r *Runner) cleanupKeepingQueue(n int) {
 			"component", "loop", "issue", n, "err", errors.Join(qErr, aErr))
 		return
 	}
-	if hasQueue {
-		_ = st.Set(queuedNextLabelKey, queued)
+	if !hasQueue {
+		return
 	}
-	if hasAt {
-		_ = st.Set(queuedNextLabelAtKey, at)
+	if !hasAt {
+		at = ""
+	}
+	if err := restoreQueue(st, queued, at); err != nil {
+		slog.Error("keep queued transition across cleanup failed; the queue is dropped",
+			"component", "loop", "issue", n, "err", err)
 	}
 }
 

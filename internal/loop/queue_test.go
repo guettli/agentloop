@@ -448,8 +448,8 @@ func TestQueuedQuestionsTransitionAppliedOnFinish(t *testing.T) {
 // TestParkedQueueAppliedWhenNothingLeftToRun is the "after" ordering and the
 // deadlock guard in one: loop/code arrives on a loop/plan-questions issue with
 // no pending answer comment, so no re-plan will ever run to apply the parked
-// handoff. The sweep applies it in the same tick instead of leaving the issue
-// parked forever.
+// handoff. The sweep applies it on the next tick (the parking tick is left to
+// the feedback lane) instead of leaving the issue parked forever.
 func TestParkedQueueAppliedWhenNothingLeftToRun(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-questions", "loop/code")

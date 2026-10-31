@@ -258,6 +258,10 @@ func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) er
 	// comment that should be folded in by a re-plan can still be missing from
 	// the comment mirror, so this tick's feedback poll may not have dispatched
 	// yet. A queue parked before this key existed has no timestamp and is old.
+	parkedAt, _, err := st.Get(queuedNextLabelAtKey)
+	if err != nil {
+		return err
+	}
 	parkedThisTick, err := r.parkedThisTick(st)
 	if err != nil {
 		return err
@@ -289,7 +293,7 @@ func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) er
 		return err
 	}
 	if err := r.moveLoopLabel(ctx, r.promptByAnyLabel(loopLabels(issue)), issue, queued); err != nil {
-		if rErr := st.Set(queuedNextLabelKey, queued); rErr != nil {
+		if rErr := restoreQueue(st, queued, parkedAt); rErr != nil {
 			return errors.Join(err, fmt.Errorf("restore queued transition: %w", rErr))
 		}
 		return err
@@ -317,6 +321,18 @@ func (r *Runner) parkedThisTick(st *meta.Store) (bool, error) {
 		return false, fmt.Errorf("parse %s %q: %w", queuedNextLabelAtKey, at, err)
 	}
 	return !t.Before(r.tickStart), nil
+}
+
+// restoreQueue puts back a handoff cleared by clearQueue, with its timestamp
+// when it had one.
+func restoreQueue(st *meta.Store, queued, parkedAt string) error {
+	if err := st.Set(queuedNextLabelKey, queued); err != nil {
+		return err
+	}
+	if parkedAt == "" {
+		return nil
+	}
+	return st.Set(queuedNextLabelAtKey, parkedAt)
 }
 
 // clearQueue removes a parked handoff and its timestamp.
