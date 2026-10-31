@@ -117,6 +117,9 @@ type tickStats struct {
 	// Open-only is load-bearing. It used to count closed issues too, so the gauge
 	// never returned to zero and an alert on it would fire permanently (#1474).
 	needSupervisor int
+	// needSupervisorKnown is set once needSupervisor was measured this tick; a
+	// failed listing leaves it false so the gauge is not reset to 0 (#1478).
+	needSupervisorKnown bool
 
 	// supervisorRepliesPosted counts NeedSupervisor issues for which the
 	// one-time explanatory reply was posted this tick because an allowlisted
@@ -467,6 +470,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		NoCodePRTimedOut:          s.noCodePRTimedOut,
 		SupervisorNotified:        s.supervisorNotified,
 		IssuesNeedSupervisor:      s.needSupervisor,
+		IssuesNeedSupervisorKnown: s.needSupervisorKnown,
 		IssueUpdated:              s.issueUpdated,
 		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
 		CIWorkflowIssuesCreated:   s.ciWorkflowIssuesCreated,

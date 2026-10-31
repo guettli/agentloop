@@ -143,6 +143,14 @@ type Snapshot struct {
 	// alert on it useless.
 	IssuesNeedSupervisor int
 
+	// IssuesNeedSupervisorKnown says IssuesNeedSupervisor was actually measured
+	// this tick. It is false when the escalation listing failed or the tick
+	// ended before it ran; RecordTick then leaves the gauge at its last value
+	// instead of publishing a 0 that reads as "every escalation is cleared" —
+	// which resolved AgentloopNeedsSupervisor during a forge outage, exactly
+	// when the loop could no longer see escalations at all (issue #1478).
+	IssuesNeedSupervisorKnown bool
+
 	// ReviewerHold is 1 while the loop's review lane is parked because the
 	// reviewing agent cannot start at all, 0 otherwise. Also a gauge, for the
 	// same reason: a parked review lane advances no issue and — by design since
@@ -803,9 +811,14 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 	if !finishedAt.IsZero() {
 		r.tickFinish.Record(ctx, finishedAt.Unix(), loop)
 	}
-	// Recorded unconditionally, including zero, so the gauge falls back to 0 the
-	// tick after the last escalation clears rather than sticking at its peak.
-	r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
+	// Recorded on every tick that measured it, including zero, so the gauge
+	// falls back to 0 the tick after the last escalation clears rather than
+	// sticking at its peak. A tick that could not measure it records nothing,
+	// so the series keeps its last real value (see IssuesNeedSupervisorKnown);
+	// the failed tick still counts on tick_errors.
+	if snap.IssuesNeedSupervisorKnown {
+		r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
+	}
 	r.reviewerHold.Record(ctx, int64(snap.ReviewerHold), loop)
 }
 
