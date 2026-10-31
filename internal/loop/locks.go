@@ -249,6 +249,11 @@ const pendingPlanPrevKey = "pending-plan-prev"
 // terminal transition by cleanup so a fresh run never inherits a stale value.
 const queuedNextLabelKey = "queued-next-label"
 
+// woundDownStoppedAtKey records when the watchdog stopped a worker that had
+// written the wind-down marker but not exited (RFC 3339). finish() waits
+// woundDownSettle after it before resuming the session (issue #1440).
+const woundDownStoppedAtKey = "wound-down-stopped-at"
+
 // queuedNextLabelAtKey records when queuedNextLabelKey was parked (RFC 3339).
 // The parked-queue sweep leaves a queue alone during the tick that parked it,
 // so the feedback lane gets a tick to fold the answers in first (issue #1492).
