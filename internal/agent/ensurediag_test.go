@@ -170,6 +170,11 @@ func TestEnsureSessionTimeoutCapturesStuckDiagnostic(t *testing.T) {
 	if !strings.Contains(err.Error(), "session-setup timeout") {
 		t.Errorf("error does not name the timeout: %v", err)
 	}
+	// A silent hang says so and points at the snapshot instead of ending in
+	// an empty ": " (issue #1482).
+	if !strings.Contains(err.Error(), "acpx wrote no output (see the process-tree snapshot") {
+		t.Errorf("error must name the silent hang and point at the snapshot: %v", err)
+	}
 	if !strings.Contains(string(out), stuckDiagnosticHeader) {
 		t.Errorf("returned output lacks the stuck diagnostic header; the watcher did not capture:\n%s", out)
 	}
@@ -200,5 +205,8 @@ func TestEnsureSessionNoWatcherWhenLeadZero(t *testing.T) {
 	}
 	if strings.Contains(string(out), stuckDiagnosticHeader) {
 		t.Errorf("watcher ran despite lead 0:\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "acpx wrote no output (no process-tree snapshot was taken)") {
+		t.Errorf("error must name the silent hang and say no snapshot exists: %v", err)
 	}
 }
