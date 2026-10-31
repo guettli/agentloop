@@ -128,12 +128,13 @@ So the recommended flow is simply:
 
 You can add the label before, after, or while the answer-triggered
 re-plan is running — agentloop queues the handoff either way. Your
-answers are folded into the plan by one re-plan first; if there is
-nothing new to fold in (no pending comment, or the feedback budget / cost
-cap is spent), the queued handoff is applied on the same tick instead of
-waiting for a run that will never start. (Two `InputLabel`s with no run
-in progress, or an in-process label paired with its **own** `InputLabel`,
-are still treated as genuine conflicts and escalated.)
+answers are folded into the plan by a re-plan first. If nothing picks the
+issue up — no pending comment, or the feedback budget / cost cap is spent
+— the queued handoff is applied on the **next** tick, not the one that
+parked it, so a comment that has not reached agentloop's comment mirror
+yet still gets its re-plan. (Two `InputLabel`s with no run in progress,
+or an in-process label paired with its **own** `InputLabel`, are still
+treated as genuine conflicts and escalated.)
 
 From `loop/plan-done` the pair needs no queue: the terminal marker is
 simply dropped and `loop/code` is kept, so coding starts on the next tick.
@@ -152,6 +153,13 @@ Three guarantees hold for every `loop/*` transition, not just this one
 - **Non-`loop/*` labels survive.** An `automerge` (or `Urgent`) added in
   the same window is preserved, because the write is computed from the
   fresh label set.
+- **A move never falls back to the stale snapshot.** If the fresh read
+  fails, the move fails and is retried on the next tick.
+
+A parked handoff survives a retry of the same stage (rate limit, auth
+hold, infrastructure / OOM / capacity backoff): the retried run still
+hands off when it finishes. An escalation to `NeedSupervisor` clears it,
+and the escalation comment names the label to re-add.
 
 Only one handoff can be parked per issue: first wins. A second,
 competing `InputLabel` is reported as ignored in a comment rather than
