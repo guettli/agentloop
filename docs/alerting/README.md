@@ -86,6 +86,10 @@ The one thing a metric cannot carry is the per-issue title and URL: the
 `agentloop_issues_need_supervisor` gauge is a per-loop count of OPEN labelled
 issues, so its alert points you at the repo's NeedSupervisor issue list rather
 than a specific issue, and it clears when the last one is cleared or closed.
+A tick that cannot list the escalations (forge outage, expired token) records
+nothing, so the gauge keeps its last measured value and the alert keeps firing
+instead of resolving on a fake 0 (#1478). If the daemon restarts during such an
+outage, the series is absent until the first successful listing.
 When that link matters, keep a shoutrrr URL configured alongside the metric
 alert.
 

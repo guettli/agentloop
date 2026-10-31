@@ -53,6 +53,7 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	// that counts closed ones never returns to zero, so an alert on it fires for
 	// ever and the number in the tick log reads as a backlog that is not there.
 	r.stats.needSupervisor = len(issues)
+	r.stats.needSupervisorKnown = true
 	seen := map[int]bool{}
 	var errs []error
 	for _, issue := range issues {
