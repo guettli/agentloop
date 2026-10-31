@@ -211,5 +211,6 @@ type timeoutMsgProbe struct{}
 
 func (timeoutMsgProbe) message() string {
 	return fmt.Sprintf("agent %q: ensureSession failed: acpx sessions ensure %q: "+
-		"exceeded the %s session-setup timeout: signal: terminated: ", "claude", "s", ensureSessionTimeout)
+		"exceeded the %s session-setup timeout: signal: terminated; acpx wrote no output "+
+		"(see the process-tree snapshot taken before the kill on the run's stderr page)", "claude", "s", ensureSessionTimeout)
 }

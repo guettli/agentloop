@@ -1425,8 +1425,20 @@ func finishEnsure(ctx, parent context.Context, spec StartSpec, out []byte, err e
 				out = append(append([]byte(nil), out...),
 					[]byte("\n"+stuckDiagnosticHeader+"\n"+stuckDiag)...)
 			}
-			return out, fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
-				spec.Session, ensureSessionTimeout, err, rawOut)
+			if len(bytes.TrimSpace(rawOut)) > 0 {
+				return out, fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
+					spec.Session, ensureSessionTimeout, err, rawOut)
+			}
+			// acpx printed nothing before the kill — the usual hang shape. Say
+			// so instead of ending the error in an empty ": ", which read as
+			// a missing cause, and point at the snapshot that is the cause
+			// when there is one (issue #1482).
+			where := "no process-tree snapshot was taken"
+			if stuckDiag != "" {
+				where = "see the process-tree snapshot taken before the kill on the run's stderr page"
+			}
+			return out, fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w; acpx wrote no output (%s)",
+				spec.Session, ensureSessionTimeout, err, where)
 		}
 		// Prefer the cause acpx reported over its raw output: with --format json
 		// the output also carries the agent's verbose chatter, and before issue
