@@ -6295,8 +6295,8 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 					r.stats.cooldownSkipLogged = true
 					slog.WarnContext(ctx, "loop skipping all input issues", "component", "loop", "loop", r.Repo.Name, "reason", reason)
 				}
-			} else {
-				slog.WarnContext(ctx, "issue skipped", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "label", p.InputLabel, "reason", reason)
+			} else if err := r.logIssueSkipped(ctx, p, issue.Number, reason); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: log skip: %w", issue.Number, err))
 			}
 			// The author-allowlist skip is permanent (it never clears on its
 			// own, unlike cooldown / rate-limit / infra-backoff), so the issue
@@ -6317,6 +6317,9 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// The chip is updated by refreshAndSummarize on the same issue's
 			// next timeline sync, so no additional write is needed here.
 			continue
+		}
+		if err := r.clearIssueSkipped(ctx, issue.Number); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: clear skip log state: %w", issue.Number, err))
 		}
 		// Per-issue cost cap: once cumulative spend reaches MaxIssueCostUSD,
 		// stop starting fresh runs and hand the issue to a human rather than
