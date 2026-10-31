@@ -508,6 +508,17 @@ func TestReviewVerdictIsBookedOncePerRun(t *testing.T) {
 // anything. Parking it on the review prompt's own output label would strand
 // the issue in a state no poll acts on, so it goes to a human instead.
 func TestReviewWithoutVerdictEscalates(t *testing.T) {
+	for _, text := range []string{
+		"I looked at it and I am not sure.",
+		// `none` is no verdict either (issue #1483).
+		"I looked at it and I am not sure.\\n\\n<!-- loop-route: none -->",
+	} {
+		testReviewWithoutVerdictEscalates(t, text)
+	}
+}
+
+func testReviewWithoutVerdictEscalates(t *testing.T, text string) {
+	t.Helper()
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/review-in-process")
 	r := reviewRunner(t, f)
@@ -515,7 +526,7 @@ func TestReviewWithoutVerdictEscalates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	finishReviewWith(t, f, r, "I looked at it and I am not sure.")
+	finishReviewWith(t, f, r, text)
 
 	got := labelsOf(f, 1)
 	if !contains(got, SupervisorLabel) {

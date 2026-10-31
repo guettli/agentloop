@@ -8530,21 +8530,23 @@ func TestDispatchLeavesExplicitPreflightCommands(t *testing.T) {
 	}
 }
 
-// TestRouteTargetNoRouteTokens: the spelled-out forms of "no route" mean the
-// default OutputLabel (issue #1483), a declared route of the same name still
-// wins, and the unknown-route error names what the prompt declares.
-func TestRouteTargetNoRouteTokens(t *testing.T) {
+// TestNormalizeRouteNoRouteTokens: the spelled-out forms of "no route" mean
+// the default (issue #1483), matched exactly; a declared route of the same name
+// still wins; and the unknown-route error names what the prompt declares.
+func TestNormalizeRouteNoRouteTokens(t *testing.T) {
 	p := &config.Prompt{Name: "code", OutputLabel: "loop/code-done", Routes: map[string]string{"blocked": "later", "approved": "loop/review"}}
-	for _, tok := range []string{"none", "None", "null", "nothing", "-"} {
-		got, err := routeTarget(p, tok)
-		if err != nil || got != "loop/code-done" {
-			t.Errorf("routeTarget(%q) = (%q, %v), want the OutputLabel", tok, got, err)
+	for _, tok := range []string{"none", "null", "nothing", "-"} {
+		if got := normalizeRoute(p, tok); got != "" {
+			t.Errorf("normalizeRoute(%q) = %q, want the empty route", tok, got)
 		}
+	}
+	if got := normalizeRoute(p, "None"); got != "None" {
+		t.Errorf("the match is exact: normalizeRoute(None) = %q", got)
 	}
 
 	p.Routes["none"] = "later"
-	if got, err := routeTarget(p, "none"); err != nil || got != "later" {
-		t.Errorf("a declared route named none must win, got (%q, %v)", got, err)
+	if got := normalizeRoute(p, "none"); got != "none" {
+		t.Errorf("a declared route named none must be kept, got %q", got)
 	}
 
 	_, err := routeTarget(p, "ci-pending")
@@ -8557,31 +8559,67 @@ func TestRouteTargetNoRouteTokens(t *testing.T) {
 	}
 }
 
-// TestUnknownRouteEscalationNamesOpenPR: a run that succeeded and left an open
-// PR, then escalated over its route token, says so, so the supervisor knows
-// there is nothing to redo (issue #1483).
-func TestUnknownRouteEscalationNamesOpenPR(t *testing.T) {
+// TestNoneRouteStillWaitsForCI: `none` behaves like an absent marker, so a code
+// run that emits it is held in the CI gate rather than skipping it.
+func TestNoneRouteStillWaitsForCI(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-process")
-	f.prsByPrefix = map[string]*tracker.PR{"issue-1-": {Number: 77, HTMLURL: "https://github.com/o/r/pull/77"}}
+	f.add(1, "guettli", "open", "loop/code-in-process")
 	r := newRunner(t, f, "")
 	r.stats = newTickStats()
+	p := codePrompt()
+	p.CIGateLabel = "loop/code-ci-pending"
 
-	stageFinishedRun(t, r, 1, successOutputJSON(t, "Done.\n\n<!-- loop-route: ci-pending -->"))
+	stageFinishedRun(t, r, 1, successOutputJSON(t, "Opened the PR.\n\n<!-- loop-route: none -->"))
 
-	if err := r.finishOne(context.Background(), planPrompt(), *f.issues[1]); err != nil {
+	if err := r.finishOne(context.Background(), p, *f.issues[1]); err != nil {
 		t.Fatalf("finishOne: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
-		t.Fatalf("an unknown route must still escalate, labels = %v", got)
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || contains(got, "loop/code-done") || contains(got, SupervisorLabel) {
+		t.Fatalf("a none route must wait in the CI gate like no marker, labels = %v", got)
 	}
-	var note string
-	for _, c := range f.comments[1] {
-		if strings.Contains(c, "unknown loop-route") {
-			note = c
-		}
-	}
-	if !strings.Contains(note, "PR #77 (https://github.com/o/r/pull/77) is open") {
-		t.Fatalf("the escalation must name the open PR, comments = %v", f.comments[1])
+}
+
+// TestUnknownRouteEscalationNamesOpenPR: a coding run escalated over its route
+// token says that a PR is open on the issue's branch (issue #1483); a prompt
+// that opens no PRs does not claim one.
+func TestUnknownRouteEscalationNamesOpenPR(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prompt func() *config.Prompt
+		label  string
+		want   bool
+	}{
+		{"code", func() *config.Prompt { p := codePrompt(); p.CIGateLabel = "loop/code-ci-pending"; return p }, "loop/code-in-process", true},
+		{"plan", planPrompt, "loop/plan-in-process", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.add(1, "guettli", "open", tc.label)
+			f.prsByPrefix = map[string]*tracker.PR{"issue-1-": {Number: 77, HTMLURL: "https://github.com/o/r/pull/77"}}
+			r := newRunner(t, f, "")
+			r.stats = newTickStats()
+
+			stageFinishedRun(t, r, 1, successOutputJSON(t, "Done.\n\n<!-- loop-route: ci-pending -->"))
+
+			if err := r.finishOne(context.Background(), tc.prompt(), *f.issues[1]); err != nil {
+				t.Fatalf("finishOne: %v", err)
+			}
+			if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+				t.Fatalf("an unknown route must still escalate, labels = %v", got)
+			}
+			var note string
+			for _, c := range f.comments[1] {
+				if strings.Contains(c, "unknown loop-route") {
+					note = c
+				}
+			}
+			if note == "" {
+				t.Fatalf("no escalation note, comments = %v", f.comments[1])
+			}
+			if got := strings.Contains(note, "PR #77 (https://github.com/o/r/pull/77) is open on this issue's branch"); got != tc.want {
+				t.Fatalf("PR named = %v, want %v; note = %q", got, tc.want, note)
+			}
+		})
 	}
 }

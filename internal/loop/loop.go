@@ -2728,10 +2728,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	runBranch = "success"
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
+	res.Route = normalizeRoute(p, res.Route)
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err)+r.openCodePRNote(ctx, issue.Number))
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err)+r.openCodePRNote(ctx, p, issue.Number))
 	}
 
 	// A triage-style prompt (one that can close issues) must record a reason
@@ -4019,20 +4020,13 @@ func (r *Runner) retryDeclinedNote(n int, p *config.Prompt, base string) string 
 // is a configuration mismatch (the agent emitted a token the prompt does not
 // declare) and is surfaced as an error so the caller routes to NeedSupervisor.
 // The error names the declared routes, so the fix is a lookup, not a guess.
-//
-// A declared route always wins. Only after that are the spelled-out forms of
-// "no route" (noRouteTokens) read as the empty route: `none` is how a model
-// most naturally writes the default, and escalating a finished run over it
-// cost a human round-trip each time (issue #1483).
+// Callers pass the route through normalizeRoute first.
 func routeTarget(p *config.Prompt, route string) (string, error) {
 	if route == "" {
 		return p.OutputLabel, nil
 	}
 	if target, ok := p.Routes[route]; ok {
 		return target, nil
-	}
-	if noRouteTokens[strings.ToLower(route)] {
-		return p.OutputLabel, nil
 	}
 	if len(p.Routes) == 0 {
 		return "", fmt.Errorf("agent emitted unknown loop-route %q (prompt %s declares no routes; omit the marker for the default)", route, p.Name)
@@ -4045,15 +4039,38 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 	return "", fmt.Errorf("agent emitted unknown loop-route %q (prompt %s declares: %s)", route, p.Name, strings.Join(declared, ", "))
 }
 
+// normalizeRoute turns the spelled-out forms of "no route" into the empty
+// route: `none` is how a model most naturally writes the default, and
+// escalating a finished run over it cost a human round-trip each time (issue
+// #1483). It runs before every check on the route — routeTarget, the CI gate,
+// the review verdict check all test for "" — so `none` behaves exactly like an
+// absent marker everywhere. The match is exact, and a route the prompt declares
+// under one of these names is left alone.
+func normalizeRoute(p *config.Prompt, route string) string {
+	if _, declared := p.Routes[route]; declared {
+		return route
+	}
+	if noRouteTokens[route] {
+		return ""
+	}
+	return route
+}
+
 // noRouteTokens are the route tokens that spell out "no route". The marker
 // regexp only admits [A-Za-z0-9_-], so these are all a model can write.
 var noRouteTokens = map[string]bool{"none": true, "null": true, "nothing": true, "-": true}
 
-// openCodePRNote tells the supervisor that a run escalated after it succeeded
-// has already left an open PR, so there is nothing to redo (issue #1483). It
-// returns "" when no PR is open on the issue's branch; a failed lookup is
-// logged and also returns "", since the escalation itself must not depend on it.
-func (r *Runner) openCodePRNote(ctx context.Context, n int) string {
+// openCodePRNote tells the supervisor that a coding run escalated over its
+// route token has an open PR on the issue's branch, which most likely holds
+// the run's work, so re-running is probably not needed (issue #1483). Only
+// prompts that open PRs (a CI gate) get the note: for a review or plan prompt
+// the PR on the branch is another stage's. It returns "" when there is no
+// open PR; a failed lookup is logged and also returns "", since the
+// escalation itself must not depend on it.
+func (r *Runner) openCodePRNote(ctx context.Context, p *config.Prompt, n int) string {
+	if p.CIGateLabel == "" || p.ReviewsPR {
+		return ""
+	}
 	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n))
 	if err != nil {
 		slog.ErrorContext(ctx, "look up the run's PR for an escalation note failed", "component", "loop", "issue", n, "err", err)
@@ -4062,8 +4079,8 @@ func (r *Runner) openCodePRNote(ctx context.Context, n int) string {
 	if pr == nil {
 		return ""
 	}
-	return fmt.Sprintf("\n\nThe run itself succeeded: PR #%d (%s) is open from it, so there is nothing to redo. "+
-		"Fix the route in the prompt (or review the PR), then clear NeedSupervisor.", pr.Number, pr.HTMLURL)
+	return fmt.Sprintf("\n\nPR #%d (%s) is open on this issue's branch and most likely holds this run's work. "+
+		"Review it before re-running; fix the route in the prompt, then clear NeedSupervisor.", pr.Number, pr.HTMLURL)
 }
 
 // fail moves an issue to NeedSupervisor: release the lock, post note and set
