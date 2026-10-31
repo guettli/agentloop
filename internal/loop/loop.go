@@ -2240,6 +2240,35 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	if elapsed <= hung {
 		return nil // within budget
 	}
+	var stuckNote string
+	// A worker that already wound down at its deadline (issue #1200) — the
+	// errorKind:"timeout" marker is on its output stream — but whose process
+	// then failed to exit is not hung: it ran out of budget, said so, and is
+	// (most likely) still uploading its resume snapshot. Treating it as hung
+	// escalated an ordinary long task on its FIRST timeout and never spent the
+	// MaxTimeouts resumes that exist for exactly this case (issue #1440).
+	//
+	// Stop the worker, but do NOT finish it here: finishing resumes the session
+	// at once, and the old worker could still be writing the snapshot the new
+	// one restores. finish() picks the issue up once the worker is gone and
+	// woundDownSettle has passed, and routes the marker through handleTimeout
+	// (resume, or "repeatedly timed out" once the budget is spent).
+	runDir, hasRun, rdErr := r.store(lk.number).LatestRunDir()
+	if rdErr != nil {
+		slog.ErrorContext(ctx, "watchdog: read latest run dir failed", "component", "loop", "issue", lk.number, "err", rdErr)
+	}
+	if hasRun {
+		if res, rerr := agent.ReadResult(runDir); rerr == nil && !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
+			stuck, err := r.stopWoundDownWorker(ctx, lk, elapsed)
+			if !stuck {
+				return err
+			}
+			// Still live 2×woundDownSettle after the stop: the stop is not
+			// working, so fall through to the hang escalation below rather
+			// than hold the slot forever with nobody told.
+			stuckNote = fmt.Sprintf("\n\nThe worker had wound down at its deadline but could not be stopped within %s.", 2*woundDownSettle)
+		}
+	}
 	issue, err := r.Tracker.GetIssue(ctx, lk.number)
 	if errors.Is(err, forges.ErrNotFound) {
 		// The issue was deleted while the agent was running; clean up the lock
@@ -2256,7 +2285,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent was still running %s after its run started — past its %s runtime budget "+
 			"plus %s of dispatcher startup grace — so it was treated as hung and stopped rather than "+
 			"exiting on its own.",
-		elapsed.Truncate(time.Second), p.Timeout, r.watchdogGrace())
+		elapsed.Truncate(time.Second), p.Timeout, r.watchdogGrace()) + stuckNote
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
 		note += assistantMessagesNote(runDir)
@@ -2267,6 +2296,68 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		writeRunStats(runDir, agent.Result{}, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
+}
+
+// woundDownSettle is how long finish() waits after the watchdog stopped a
+// wound-down worker before it resumes the session: longer than the worker
+// Pod's terminationGracePeriodSeconds (k8s workerTerminationGraceSecs, 120s,
+// set on gRPC-RunStore workers; others get the shorter Kubernetes default),
+// during which a deleted Pod may still finish uploading its snapshot.
+const woundDownSettle = 150 * time.Second
+
+// stopWoundDownWorker stops a worker that wrote the wind-down marker but did
+// not exit, and records when, so finish() resumes it only after
+// woundDownSettle (see watchdogOne). A later tick that still sees the worker
+// live stops it again without moving the timestamp. stuck is true once the
+// worker is still live 2×woundDownSettle after the first stop: the stop does
+// not work (a failing Job delete, a process ignoring SIGTERM), and the caller
+// escalates it as hung instead.
+func (r *Runner) stopWoundDownWorker(ctx context.Context, lk liveLock, elapsed time.Duration) (stuck bool, err error) {
+	st := r.store(lk.number)
+	v, ok, err := st.Get(woundDownStoppedAtKey)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		at, perr := time.Parse(time.RFC3339, strings.TrimSpace(v))
+		if perr != nil {
+			return false, fmt.Errorf("parse %s %q: %w", woundDownStoppedAtKey, v, perr)
+		}
+		if r.now().Sub(at) > 2*woundDownSettle {
+			return true, nil
+		}
+	} else {
+		if err := st.Set(woundDownStoppedAtKey, r.now().UTC().Format(time.RFC3339)); err != nil {
+			return false, err
+		}
+		r.stats.woundDownNotExited++
+		slog.WarnContext(ctx, "worker wound down but did not exit; stopping it, it resumes as a timeout, not a hang",
+			"component", "loop", "issue", lk.number, "elapsed", elapsed.Truncate(time.Second))
+	}
+	r.killOrphan(lk.info)
+	if err := r.dispatcher().Cleanup(ctx, lk.info); err != nil {
+		return false, fmt.Errorf("stop wound-down worker: %w", err)
+	}
+	return false, nil
+}
+
+// woundDownSettling reports whether issue n's wound-down worker was stopped
+// less than woundDownSettle ago, so finish() must wait. Once settled the key is
+// cleared and finishing proceeds.
+func (r *Runner) woundDownSettling(n int) (bool, error) {
+	st := r.store(n)
+	v, ok, err := st.Get(woundDownStoppedAtKey)
+	if err != nil || !ok {
+		return false, err
+	}
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return false, fmt.Errorf("parse %s %q: %w", woundDownStoppedAtKey, v, err)
+	}
+	if r.now().Sub(at) < woundDownSettle {
+		return true, nil
+	}
+	return false, st.Delete(woundDownStoppedAtKey)
 }
 
 // watchdogInfraFastFail checks whether a still-live worker is a Pod wedged
@@ -2342,6 +2433,14 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		}
 		if live {
 			continue // agent still running
+		}
+		// A wound-down worker the watchdog stopped may still be uploading its
+		// snapshot; resume only once that window has passed (issue #1440).
+		if settling, err := r.woundDownSettling(issue.Number); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			continue
+		} else if settling {
+			continue
 		}
 		// info was captured before finishOne ran so it still points at the
 		// dead worker even when finishOne resumed the session (handleTimeout)
@@ -4373,6 +4472,7 @@ func (r *Runner) cleanup(n int) {
 	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
 	// never fires after a human clears NeedSupervisor or the run restarts.
 	_ = clearQueue(r.store(n))
+	_ = r.store(n).Delete(woundDownStoppedAtKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)

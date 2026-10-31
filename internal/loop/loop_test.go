@@ -8642,3 +8642,157 @@ func TestUnknownRouteEscalationNamesOpenPR(t *testing.T) {
 		})
 	}
 }
+
+// woundDownTestDispatcher is timeoutTestDispatcher with an "old-worker" whose
+// liveness the test controls, and a record of Cleanup calls, so the order
+// stop-old -> settle -> resume can be asserted.
+type woundDownTestDispatcher struct {
+	timeoutTestDispatcher
+	oldLive    bool
+	cleanups   []string
+	cleanupErr error // non-nil: the delete fails and the old worker stays live
+}
+
+func (d *woundDownTestDispatcher) Live(info lock.Info) bool {
+	if info.Match == "old-worker" {
+		return d.oldLive
+	}
+	return d.timeoutTestDispatcher.Live(info)
+}
+
+func (d *woundDownTestDispatcher) Cleanup(_ context.Context, info lock.Info) error {
+	d.cleanups = append(d.cleanups, info.Match)
+	if d.cleanupErr != nil {
+		return d.cleanupErr
+	}
+	if info.Match == "old-worker" {
+		d.oldLive = false
+	}
+	return nil
+}
+
+// TestWatchdogResumesWoundDownWorkerAsTimeout pins issue #1440: a worker past
+// its budget that already wrote the wind-down marker but did not exit is not
+// escalated as hung. The watchdog stops it; the session resumes (counting
+// against MaxTimeouts) only after woundDownSettle, so the old worker cannot
+// still be writing the snapshot the resumed one restores.
+func TestWatchdogResumesWoundDownWorkerAsTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	d := &woundDownTestDispatcher{oldLive: true}
+	r.Dispatcher = d
+	clock := now()
+	r.Now = func() time.Time { return clock }
+	runDir, err := r.store(1).CreateRun(clock.Add(-30 * time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"nearly done"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","error":{"message":"agentloop: run wound down at the timeout deadline before finishing; resuming the session","data":{"errorKind":"timeout"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "old-worker"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	for k, v := range map[string]string{promptKey: "plan", sessionKey: "agentloop-r-issue-1"} {
+		if err := r.store(1).Set(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func() {
+		t.Helper()
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+
+	// Tick 1: the watchdog stops the old worker, nothing is resumed yet.
+	run()
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("a wound-down worker must not be escalated as hung, labels = %v", got)
+	}
+	if len(d.cleanups) != 1 || d.cleanups[0] != "old-worker" || d.startCount != 0 {
+		t.Fatalf("tick 1 must stop the old worker only: cleanups=%v starts=%d", d.cleanups, d.startCount)
+	}
+	if r.stats.woundDownNotExited != 1 || r.stats.hung != 0 {
+		t.Errorf("woundDownNotExited=%d hung=%d, want 1 and 0", r.stats.woundDownNotExited, r.stats.hung)
+	}
+
+	// Tick 2, inside the settle window: still nothing resumed.
+	clock = clock.Add(time.Minute)
+	run()
+	if d.startCount != 0 {
+		t.Fatalf("resumed inside the settle window (starts=%d)", d.startCount)
+	}
+
+	// Tick 3, settled: resumed as a timeout.
+	clock = clock.Add(woundDownSettle)
+	run()
+	if d.startCount != 1 {
+		t.Fatalf("starts = %d after the settle window, want 1", d.startCount)
+	}
+	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
+		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "treated as hung") {
+			t.Fatalf("no hung note expected, got %q", c)
+		}
+	}
+}
+
+// TestWatchdogEscalatesWoundDownWorkerThatCannotBeStopped: the stop is not a
+// way around the hang backstop. A wound-down worker still live 2×woundDownSettle
+// after the first stop (here: the Job delete keeps failing) is escalated as
+// hung, and the note says the stop failed (issue #1440 review).
+func TestWatchdogEscalatesWoundDownWorkerThatCannotBeStopped(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	d := &woundDownTestDispatcher{oldLive: true, cleanupErr: fmt.Errorf("forbidden")}
+	r.Dispatcher = d
+	clock := now()
+	r.Now = func() time.Time { return clock }
+	runDir, err := r.store(1).CreateRun(clock.Add(-30 * time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"jsonrpc":"2.0","error":{"message":"agentloop: run wound down at the timeout deadline before finishing; resuming the session","data":{"errorKind":"timeout"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "old-worker"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("a failing stop must surface as a tick error, got %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("not escalated before the ceiling, labels = %v", got)
+	}
+
+	clock = clock.Add(2*woundDownSettle + time.Second)
+	_ = r.Run(context.Background())
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("a worker that cannot be stopped must be escalated, labels = %v", got)
+	}
+	var note string
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "treated as hung") {
+			note = c
+		}
+	}
+	if !strings.Contains(note, "could not be stopped within") {
+		t.Fatalf("the hung note must say the stop failed, comments = %q", f.comments[1])
+	}
+}

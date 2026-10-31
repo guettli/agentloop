@@ -47,6 +47,11 @@ type tickStats struct {
 	// agent whose run exceeded the prompt's Timeout).
 	hung int
 
+	// woundDownNotExited counts workers the watchdog found past their budget
+	// that had already written the wind-down marker but not exited. They are
+	// stopped and later resumed as timeouts, not escalated as hung (#1440).
+	woundDownNotExited int
+
 	// quarantined counts multi-loop-label issues moved to NeedSupervisor by
 	// resolveMultiLoop (genuinely ambiguous state).
 	quarantined int
@@ -389,6 +394,7 @@ func (s *tickStats) log(loopName string) {
 		"finished_fail", s.finishedFail,
 		"orphans", s.orphans,
 		"hung", s.hung,
+		"wound_down_not_exited", s.woundDownNotExited,
 		"quarantined", s.quarantined,
 		"auto_cleaned", s.autoCleaned,
 		"queued_transition", s.queuedTransition,
