@@ -495,6 +495,19 @@ func (c *CachedClient) ListIssuesByLabelLive(ctx context.Context, label string, 
 	return c.under.ListIssuesByLabelLive(ctx, label, openOnly)
 }
 
+// GetIssueLive bypasses the mirror and reads the issue from the forge, then
+// upserts the result so the mirror row is repaired by the same call (same shape
+// as GetIssue's miss path). The label state machine uses it so a loop/* move is
+// never computed from a label set the mirror learned a tick ago (issue #1492).
+func (c *CachedClient) GetIssueLive(ctx context.Context, number int) (forges.Issue, error) {
+	issue, err := c.under.GetIssue(ctx, number)
+	if err != nil {
+		return forges.Issue{}, err
+	}
+	_, _ = c.mirror.UpsertIssue(issueRowFromForge(issue))
+	return issue, nil
+}
+
 // SyncUpstream forwards to the live client — it mutates the forge (branch, merge,
 // PR) so there is nothing to cache.
 func (c *CachedClient) SyncUpstream(ctx context.Context, prLabels []string) (SyncUpstreamResult, error) {

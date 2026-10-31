@@ -95,25 +95,31 @@ detector's reason in the tooltip.
 
 ### Answer & advance
 
-You often want to do two things at once on a `loop/plan-done` issue:
-**answer** the plan's open questions and **advance** to coding. The
-natural GitHub UX is to post your answers as a comment and then add
-`loop/code`.
+You often want to do two things at once on a `loop/plan-done` or
+`loop/plan-questions` issue: **answer** the plan's open questions and
+**advance** to coding. The natural GitHub UX is to post your answers as a
+comment and then add `loop/code`.
 
 The catch is timing. A comment on a plan issue re-triggers the plan
-agent — the issue flips back to `loop/plan-in-process` while the agent
-folds your answers into the plan. If you then add `loop/code`, the issue
+agent — the issue flips to `loop/plan-in-process` while the agent folds
+your answers into the plan. If you then add `loop/code`, the issue
 briefly carries **two** `loop/*` labels (`loop/plan-in-process` +
 `loop/code`), which normally means "ambiguous state → escalate to
 `NeedSupervisor`".
 
-AgentLoop recognises this specific pair — one prompt's `InProcessLabel`
-plus a **different** prompt's `InputLabel` — as a *queued transition*
-rather than a conflict. It drops the queued label, records the intent,
-posts a note, and lets the running plan revision finish. When that run
-completes, the issue moves **straight to your queued label**
-(`loop/code`) instead of `loop/plan-done` — no need to remove
-`loop/plan-done` by hand.
+AgentLoop recognises this pair — one prompt's `InProcessLabel` **or**
+`QuestionsLabel` plus a **different** prompt's `InputLabel` — as a
+*queued transition* rather than a conflict. It drops the queued label,
+records the intent, posts a note, and lets the answers lane run. Once
+there is no plan work left, the issue moves **straight to your queued
+label** (`loop/code`) instead of `loop/plan-done` — no need to remove the
+plan's label by hand.
+
+The `QuestionsLabel` half matters because the label usually arrives
+*before* your comment has flipped the issue to `loop/plan-in-process`:
+for that second the pair is `loop/plan-questions` + `loop/code`. That
+shape used to read as "stale terminal marker + live input label", which
+discarded the answers lane (#1492).
 
 So the recommended flow is simply:
 
@@ -121,10 +127,44 @@ So the recommended flow is simply:
 2. Add the next-step `InputLabel` (`loop/code`).
 
 You can add the label before, after, or while the answer-triggered
-re-plan is running — agentloop queues the handoff either way. (Two
-`InputLabel`s with no run in progress, or an in-process label paired with
-its **own** `InputLabel`, are still treated as genuine conflicts and
-escalated.)
+re-plan is running — agentloop queues the handoff either way. Your
+answers are folded into the plan by a re-plan first. If nothing picks the
+issue up — no pending comment, or the feedback budget / cost cap is spent
+— the queued handoff is applied on the **next** tick, not the one that
+parked it, so a comment that has not reached agentloop's comment mirror
+yet still gets its re-plan. (Two `InputLabel`s with no run in progress,
+or an in-process label paired with its **own** `InputLabel`, are still
+treated as genuine conflicts and escalated.)
+
+From `loop/plan-done` the pair needs no queue: the terminal marker is
+simply dropped and `loop/code` is kept, so coding starts on the next tick.
+
+Three guarantees hold for every `loop/*` transition, not just this one
+(#1492):
+
+- **The move is computed from a fresh read of the issue's labels.** A
+  transition rewrites the issue's *whole* label set, so a label added
+  while the tick was in flight used to be erased by a write computed from
+  a minutes-old snapshot. Such a label is now queued (or honoured
+  directly, when the run it would wait for has already finished) instead.
+- **A label agentloop does drop is named in a comment.** A silent drop
+  leaves an issue looking finished when it is not — that is how #1490 sat
+  on `loop/plan-done` for three hours.
+- **Non-`loop/*` labels survive.** An `automerge` (or `Urgent`) added in
+  the same window is preserved, because the write is computed from the
+  fresh label set.
+- **A move never falls back to the stale snapshot.** If the fresh read
+  fails, the move fails and is retried on the next tick.
+
+A parked handoff survives a retry of the same stage (rate limit, auth
+hold, infrastructure / OOM / capacity backoff): the retried run still
+hands off when it finishes. An escalation to `NeedSupervisor` clears it,
+and the escalation comment names the label to re-add.
+
+Only one handoff can be parked per issue: first wins. A second,
+competing `InputLabel` is reported as ignored in a comment rather than
+replacing the parked one, so you can see which label is actually queued
+and re-add the other afterwards.
 
 `ciPendingTimeout` (default 30m) bounds two waits inside the CI gate:
 the ordinary "CI has been reporting pending on the PR for too long" case
