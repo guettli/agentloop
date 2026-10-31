@@ -266,6 +266,9 @@ type Runner struct {
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
+	// tickStart is when the current tick began; the parked-queue sweep skips
+	// queues parked after it (see applyParkedQueueOne).
+	tickStart time.Time
 
 	// cloneCacheReady (and cloneCacheErr) memoise the per-tick refresh of the
 	// shared clone cache so the forge is contacted at most once even when
@@ -541,6 +544,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// Record per-tick metrics. The named return runErr is bound after the
 	// errors.Join below, so the deferred call sees the tick's final outcome.
 	tickStart := r.now()
+	r.tickStart = tickStart
 	defer func() {
 		if r.Metrics == nil {
 			return
@@ -1307,7 +1311,6 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 	// in outputs: on a loop/plan-questions + loop/code issue the split would
 	// read the answers lane as a stale leftover and discard it (issue #1492).
 	if up, queued, ok := r.matchQueueShape(loopLabels(issue)); ok {
-		r.stats.queuedTransition++
 		return r.queueNextTransition(ctx, issue, up, queued)
 	}
 	var keep, stale []string
@@ -1324,7 +1327,6 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		// next stage's label while the current run was still going. Treat it as
 		// a queued handoff instead of a conflict: let the run finish, then move
 		// straight to the queued label (see finishOne / applyQueuedTransition).
-		r.stats.queuedTransition++
 		return r.queueNextTransition(ctx, issue, up, queued)
 	}
 	if len(keep) > 1 {
@@ -1519,17 +1521,26 @@ func (r *Runner) promptByInputLabel(label string) *config.Prompt {
 }
 
 // queueNextTransition parks an "answer & advance" handoff (issue #775): it
-// persists the queued InputLabel in per-issue meta, rewrites the issue's labels
-// to drop the queued label (leaving only the upstream InProcessLabel so the run
-// is the unambiguous active state), and posts a short note explaining the
-// deferred transition. finishOne applies the queued label when the upstream run
-// finishes cleanly.
+// persists the queued InputLabel in per-issue meta (first wins, see
+// parkQueuedLabel), rewrites the issue's labels to drop the queued label
+// (leaving only the upstream label so the run is the unambiguous active state),
+// and posts a short note explaining the deferred transition. finishOne — or the
+// parked-queue sweep, for an upstream that is not running — applies the queued
+// label later.
+//
+// The label set is rebuilt from a live read, not from the listed snapshot: the
+// write is a full replace, and a label added since the listing must survive.
 func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, upstream *config.Prompt, queued string) error {
-	if err := r.store(issue.Number).Set(queuedNextLabelKey, queued); err != nil {
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
+	note, err := r.parkQueuedLabel(upstream, issue.Number, queued)
+	if err != nil {
 		return err
 	}
 	var next []string
-	for _, l := range labelNames(issue) {
+	for _, l := range labelNames(fresh) {
 		if l == queued {
 			continue
 		}
@@ -1538,7 +1549,10 @@ func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, up
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
 	}
-	return r.Tracker.CreateComment(ctx, issue.Number, queuedTransitionNote(upstream, queued))
+	if note == "" {
+		return nil
+	}
+	return r.Tracker.CreateComment(ctx, issue.Number, note)
 }
 
 // applyQueuedTransition consumes a queued "answer & advance" label (issue #775)
@@ -1562,7 +1576,7 @@ func (r *Runner) applyQueuedTransition(ctx context.Context, upstream *config.Pro
 	}
 	label = strings.TrimSpace(label)
 	// Clear regardless of validity so a stale/invalid queue never fires again.
-	if err := st.Delete(queuedNextLabelKey); err != nil {
+	if err := clearQueue(st); err != nil {
 		slog.ErrorContext(ctx, "clear queued transition failed", "component", "loop", "issue", n, "err", err)
 	}
 	if label == "" || r.promptByInputLabel(label) == nil {
@@ -2659,10 +2673,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) && agent.AuthCredentialsValid(os.Getenv("HOME"), r.now()) {
 					authHoldSkipReason = "credentials-modified-after-start"
 					_ = lock.Release(r.lockPath(issue.Number))
-					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+					if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 						return err
 					}
-					r.cleanup(issue.Number)
+					r.cleanupKeepingQueue(issue.Number)
 					r.refreshAndSummarize(ctx, issue.Number)
 					return nil
 				}
@@ -2704,10 +2718,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			_ = lock.Release(r.lockPath(issue.Number))
-			if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+			if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 				return err
 			}
-			r.cleanup(issue.Number)
+			r.cleanupKeepingQueue(issue.Number)
 			// The pause is surfaced by the agentloop:waitstate chip at the
 			// top of the issue body (rendered in syncTimelineSection). The
 			// old finishOne comment repeated itself every tick because
@@ -2929,7 +2943,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// re-picked if reopened) and close. Reopening leaves it with no input
 	// label, so it stays put until a human re-adds one — no re-triage loop.
 	if target == RouteClose {
-		if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, "")); err != nil {
+		fresh, err := r.freshIssue(ctx, issue)
+		if err != nil {
+			return err
+		}
+		if err := r.writeLoopLabel(ctx, p, fresh, "", noteClobbered); err != nil {
 			return err
 		}
 		if err := r.Tracker.CloseIssue(ctx, issue.Number); err != nil {
@@ -2961,7 +2979,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// decision, the escalation shape and the final write — is computed from it
 	// rather than from the snapshot this tick listed, so a label added while the
 	// agent was running is seen instead of being erased (issue #1492).
-	fresh := r.freshIssue(ctx, issue)
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
 
 	// Queued "answer & advance" handoff (issue #775): the user added the next
 	// stage's InputLabel while this run was in-process, so resolveMultiLoop
@@ -3118,10 +3139,10 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 			"remediation", authHoldRemediation(cred.Mode))
 	}
 	_ = lock.Release(r.lockPath(issue.Number))
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
-	r.cleanup(issue.Number)
+	r.cleanupKeepingQueue(issue.Number)
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
 	// One park comment per issue per auth event: the fingerprint of the failing
 	// credentials is the idempotency key, so re-entering the hold after the
@@ -3750,7 +3771,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	_ = st.Delete(promptKey)
 	_ = st.Delete(sessionKey)
 
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	note := fmt.Sprintf(
@@ -3826,7 +3847,7 @@ func (r *Runner) handleOOM(ctx context.Context, p *config.Prompt, issue forges.I
 	_ = st.Delete(promptKey)
 	_ = st.Delete(sessionKey)
 
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	note := fmt.Sprintf(
@@ -4035,7 +4056,7 @@ func (r *Runner) handleCapacityWait(ctx context.Context, p *config.Prompt, issue
 	_ = st.Delete(promptKey)
 	_ = st.Delete(sessionKey)
 
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	r.stats.capacityWaited++
@@ -4144,7 +4165,7 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 // bumpSessionGen in locks.go — including why acpx's "agent needs reconnect"
 // banner is NOT an example of a broken session (issue #801).
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
-	return r.failWithLabels(ctx, issue, note, r.escalationLabels(issue))
+	return r.failWithLabels(ctx, issue, note, r.escalationLabels)
 }
 
 // failWithLabels is fail with the escalated label set computed by the caller,
@@ -4153,8 +4174,24 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 // clearing NeedSupervisor re-dispatches the code phase — issue #1231).
 // Everything else — the restart footer, session-generation bump and cleanup —
 // is identical to fail.
-func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note string, labels []string) error {
+//
+// labelsFor is applied to a live read of the issue, not to the listed snapshot,
+// so an escalation does not erase a label added while the run was going
+// (issue #1492). A parked "answer & advance" handoff does not survive an
+// escalation (cleanup clears it), so the note names it instead of dropping it
+// silently.
+func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note string, labelsFor func(forges.Issue) []string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
+	labels := labelsFor(fresh)
+	if queued, ok, err := r.store(issue.Number).Get(queuedNextLabelKey); err == nil && ok && strings.TrimSpace(queued) != "" {
+		note = strings.TrimSpace(note + fmt.Sprintf(
+			"\n\nThe queued transition to %s was dropped by this escalation. Re-add %s once the issue is unblocked.",
+			strings.TrimSpace(queued), strings.TrimSpace(queued)))
+	}
 	if note != "" {
 		// Every escalation comment gets a link into the AgentLoop Web UI so the
 		// operator can jump to the page with the detailed run output (worker-pod
@@ -4225,6 +4262,28 @@ func withRestartFooter(note string) string {
 // not returned — a cleanup failure must not flip a finished run's outcome. The
 // per-issue lock has already been released and the agent has exited by the time
 // cleanup runs, and the global lock guarantees no concurrent tick is cloning.
+// cleanupKeepingQueue is cleanup for an exit that requeues the issue to its
+// InputLabel (rate-limit, auth, infra/OOM/capacity backoff): the same prompt
+// runs again, and that run's finish still owes a parked "answer & advance"
+// handoff, so the queue and its timestamp survive the per-run cleanup.
+func (r *Runner) cleanupKeepingQueue(n int) {
+	st := r.store(n)
+	queued, hasQueue, qErr := st.Get(queuedNextLabelKey)
+	at, hasAt, aErr := st.Get(queuedNextLabelAtKey)
+	r.cleanup(n)
+	if qErr != nil || aErr != nil {
+		slog.Error("read queued transition before cleanup failed; the queue is dropped",
+			"component", "loop", "issue", n, "err", errors.Join(qErr, aErr))
+		return
+	}
+	if hasQueue {
+		_ = st.Set(queuedNextLabelKey, queued)
+	}
+	if hasAt {
+		_ = st.Set(queuedNextLabelAtKey, at)
+	}
+}
+
 func (r *Runner) cleanup(n int) {
 	// The lock is released; clear the per-run keys so a future run of this
 	// issue starts from a clean meta state (no leftover session/restart count
@@ -4251,7 +4310,7 @@ func (r *Runner) cleanup(n int) {
 	// finishOne's success path before cleanup runs; clearing it here covers the
 	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
 	// never fires after a human clears NeedSupervisor or the run restarts.
-	_ = r.store(n).Delete(queuedNextLabelKey)
+	_ = clearQueue(r.store(n))
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
@@ -4697,7 +4756,9 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 	// clears NeedSupervisor the issue sits on the actionable code trigger and
 	// start() re-dispatches, instead of re-entering the gate and re-arming this
 	// watchdog forever (issue #1231).
-	labels := r.escalationLabelsWithRevert(issue, map[string]string{p.CIGateLabel: p.InputLabel})
+	labels := func(fresh forges.Issue) []string {
+		return r.escalationLabelsWithRevert(fresh, map[string]string{p.CIGateLabel: p.InputLabel})
+	}
 	return r.failWithLabels(ctx, issue, fmt.Sprintf(
 		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
 			"(noCodePRTimeout %s, reusing ciPendingTimeout), and re-running the code phase %d time(s) "+
@@ -4777,7 +4838,7 @@ func (r *Runner) requeueNoCodePR(ctx context.Context, p *config.Prompt, issue fo
 		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries+1, p.MaxCIFixes)); err != nil {
 		return err
 	}
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return err
 	}
 	r.stats.noCodePRRequeued++
@@ -4981,7 +5042,10 @@ func (r *Runner) ciPassTo(ctx context.Context, p *config.Prompt, issue forges.Is
 	// handoff holdForCI parked is applied here, and an InputLabel that arrived
 	// during the CI wait is honoured rather than erased by the full-label-set
 	// write below.
-	fresh := r.freshIssue(ctx, issue)
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
 	target := p.OutputLabel
 	if queued := r.applyQueuedTransition(ctx, p, issue); queued != "" {
 		target = queued
@@ -6487,7 +6551,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			if owner := r.reviewHandoffPrompt(p); owner != nil {
 				slog.InfoContext(ctx, "PR already merged; skipping the review",
 					"component", "review", "issue", n, "target", owner.OutputLabel)
-				return r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, owner.OutputLabel))
+				return r.moveLoopLabel(ctx, p, issue, owner.OutputLabel)
 			}
 		}
 		if err != nil {

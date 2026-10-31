@@ -314,7 +314,7 @@ func (r *Runner) retryReviewerStart(ctx context.Context, p *config.Prompt, issue
 	_ = st.Delete(promptKey)
 	_ = st.Delete(sessionKey)
 	_ = lock.Release(r.lockPath(n))
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+	if err := r.moveLoopLabel(ctx, p, issue, p.InputLabel); err != nil {
 		return false, err
 	}
 	slog.WarnContext(ctx, "reviewing agent failed to start; retrying before parking the review lane",
@@ -356,7 +356,11 @@ func (r *Runner) armReviewerHold(ctx context.Context, p *config.Prompt, issue fo
 	if err := r.Tracker.EnsureLabel(ctx, ReviewBlockedLabel, reviewBlockedLabelDesc); err != nil {
 		return err
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, appendLabel(withLoopLabel(issue, p.InputLabel), ReviewBlockedLabel)); err != nil {
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, appendLabel(withLoopLabel(fresh, p.InputLabel), ReviewBlockedLabel)); err != nil {
 		return err
 	}
 	// cleanup drops the per-attempt bookkeeping (including reviewStartRetriesKey,

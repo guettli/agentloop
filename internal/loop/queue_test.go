@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
@@ -455,10 +456,21 @@ func TestParkedQueueAppliedWhenNothingLeftToRun(t *testing.T) {
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
 	r.stats = newTickStats()
+	r.tickStart = r.now()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
 		t.Fatalf("resolveMultiLoop: %v", err)
 	}
+	// Same tick: the answers may not be in the comment mirror yet, so the
+	// feedback lane gets one more tick to fold them in before the sweep fires.
+	if err := r.applyParkedQueues(context.Background()); err != nil {
+		t.Fatalf("applyParkedQueues: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, "loop/code") {
+		t.Fatalf("a queue parked this tick must not be applied by the same tick's sweep, labels = %v", got)
+	}
+
+	r.tickStart = r.now().Add(time.Second)
 	if err := r.applyParkedQueues(context.Background()); err != nil {
 		t.Fatalf("applyParkedQueues: %v", err)
 	}

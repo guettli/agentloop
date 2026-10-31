@@ -3,10 +3,15 @@ package loop
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
 )
 
 // TestStartOneParksLabelAddedMidTick covers the start-side of issue #1492: the
@@ -105,11 +110,11 @@ func TestMoveLoopLabelKeepsFirstQueuedLabel(t *testing.T) {
 	}
 }
 
-// TestMoveLoopLabelFallsBackWhenLiveReadFails: a forge hiccup on the pre-move
-// live read must not block the transition — a stuck label move is worse than a
-// possible clobber — so the move proceeds from the caller's snapshot and the
-// fallback is counted, making "clobbering was possible" visible in the tick log.
-func TestMoveLoopLabelFallsBackWhenLiveReadFails(t *testing.T) {
+// TestMoveLoopLabelFailsWhenLiveReadFails: a failed pre-move live read fails
+// the move instead of writing the full label set from the stale snapshot — that
+// write is the clobber of issue #1492 — and leaves the labels untouched, so the
+// next tick retries against a fresh read.
+func TestMoveLoopLabelFailsWhenLiveReadFails(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 	f.getIssueLiveErr = errors.New("boom")
@@ -118,17 +123,157 @@ func TestMoveLoopLabelFallsBackWhenLiveReadFails(t *testing.T) {
 	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
 	r.stats = newTickStats()
 
-	if err := r.moveLoopLabel(context.Background(), p, *f.issues[1], p.InProcessLabel); err != nil {
-		t.Fatalf("moveLoopLabel: %v", err)
+	err := r.moveLoopLabel(context.Background(), p, *f.issues[1], p.InProcessLabel)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("moveLoopLabel error = %v, want the live-read failure", err)
+	}
+	if got := labelsOf(f, 1); contains(got, "loop/plan-in-process") || !contains(got, "loop/plan") {
+		t.Fatalf("a failed live read must not move the issue, labels = %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Errorf("no comment may describe a move that did not happen, got %v", f.comments[1])
+	}
+}
+
+// TestRateLimitRequeueKeepsQueueAndLateLabel covers a finish-side failure exit
+// (issue #1492 review): the re-plan runs with loop/code parked and hits the
+// rate limit. The issue goes back to loop/plan for a retry, and that retry's
+// finish still owes the handoff — so the queue survives the per-run cleanup —
+// and automerge, added after the tick listed the issue, survives the write.
+func TestRateLimitRequeueKeepsQueueAndLateLabel(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	p := planPrompt()
+	r.Repo.Prompts = []*config.Prompt{p, codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You're out of extra usage · resets 1pm (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-		t.Fatalf("the move must happen even when the live read failed, labels = %v", got)
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "automerge"})
+
+	if err := r.finishOne(context.Background(), p, stale); err != nil {
+		t.Fatalf("finishOne: %v", err)
 	}
-	if f.getIssueLiveCalls != 1 {
-		t.Errorf("GetIssueLive calls = %d, want 1", f.getIssueLiveCalls)
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("a rate-limited run must be requeued to loop/plan, labels = %v", got)
 	}
-	if r.stats.labelReadFallback != 1 {
-		t.Errorf("labelReadFallback counter = %d, want 1", r.stats.labelReadFallback)
+	if !contains(got, "automerge") {
+		t.Fatalf("a label added after the listing must survive the requeue: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
+		t.Fatalf("the parked handoff must survive a requeue: queuedNextLabelKey = (%q, %v)", v, ok)
+	}
+}
+
+// TestFailNamesDroppedQueueAndKeepsLateLabel: an escalation computes its label
+// set from a live read, and since it clears a parked handoff it says so.
+func TestFailNamesDroppedQueueAndKeepsLateLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process", "automerge"})
+
+	if err := r.fail(context.Background(), stale, "agentloop: boom"); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || !contains(got, "loop/plan") {
+		t.Fatalf("fail must escalate and revert to loop/plan, labels = %v", got)
+	}
+	if !contains(got, "automerge") {
+		t.Fatalf("a label added after the listing must survive the escalation: %v", got)
+	}
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "queued transition to loop/code was dropped") {
+		t.Fatalf("the escalation note must name the dropped handoff, comments = %v", f.comments[1])
+	}
+	if _, ok, _ := r.store(1).Get(queuedNextLabelKey); ok {
+		t.Fatal("an escalation clears the parked handoff")
+	}
+}
+
+// TestQueueShapeKeepsFirstQueuedLabel: resolveMultiLoop finding a second
+// handoff while one is already parked must not overwrite it (first wins), and
+// its full-replace label write comes from a live read.
+func TestQueueShapeKeepsFirstQueuedLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-in-process", "loop/review")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt(), reviewPrompt()}
+	r.stats = newTickStats()
+
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/plan"); err != nil {
+		t.Fatal(err)
+	}
+	stale := *f.issues[1]
+	f.issues[1].Labels = toLabels([]string{"loop/code-in-process", "loop/review", "automerge"})
+
+	if err := r.resolveMultiLoopOne(context.Background(), stale, r.outputLabelSet()); err != nil {
+		t.Fatalf("resolveMultiLoopOne: %v", err)
+	}
+
+	if v, _, _ := r.store(1).Get(queuedNextLabelKey); v != "loop/plan" {
+		t.Fatalf("the first queued label must win, queuedNextLabelKey = %q", v)
+	}
+	got := labelsOf(f, 1)
+	if contains(got, "loop/review") || !contains(got, "loop/code-in-process") {
+		t.Fatalf("the second handoff label must be dropped, labels = %v", got)
+	}
+	if !contains(got, "automerge") {
+		t.Fatalf("a label added after the listing must survive: %v", got)
+	}
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "loop/review was ignored") {
+		t.Fatalf("expected an ignored-label note, got %v", f.comments[1])
+	}
+}
+
+// TestParkedQueueSurvivesFailedApply: when the sweep's move fails, the queue
+// stays parked for the next tick and no comment claims it was applied.
+func TestParkedQueueSurvivesFailedApply(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions(), codePrompt()}
+	r.stats = newTickStats()
+	r.tickStart = r.now().Add(time.Hour)
+
+	if err := r.store(1).Set(queuedNextLabelKey, "loop/code"); err != nil {
+		t.Fatal(err)
+	}
+	f.getIssueLiveErr = errors.New("boom")
+
+	if err := r.applyParkedQueueOne(context.Background(), *f.issues[1]); err == nil {
+		t.Fatal("applyParkedQueueOne must surface the failed move")
+	}
+	if v, ok, _ := r.store(1).Get(queuedNextLabelKey); !ok || v != "loop/code" {
+		t.Fatalf("a failed apply must leave the queue parked: (%q, %v)", v, ok)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no comment may claim a handoff that did not happen, got %v", f.comments[1])
 	}
 }

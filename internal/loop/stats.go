@@ -72,11 +72,6 @@ type tickStats struct {
 	// so a silent drop never leaves an issue looking finished (issue #1492).
 	labelDropNoted int
 
-	// labelReadFallback counts loop/* moves that had to be computed from the
-	// tick's snapshot because the pre-move live read of the issue failed. A
-	// non-zero value means label clobbering was possible on those moves.
-	labelReadFallback int
-
 	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
 	// instead of straight to OutputLabel this tick.
 	ciHeld int
@@ -396,7 +391,6 @@ func (s *tickStats) log(loopName string) {
 		"queued_transition", s.queuedTransition,
 		"label_rescued", s.labelRescued,
 		"label_drop_noted", s.labelDropNoted,
-		"label_read_fallback", s.labelReadFallback,
 		"ci_held", s.ciHeld,
 		"ci_passed", s.ciPassed,
 		"ci_failed", s.ciFailed,

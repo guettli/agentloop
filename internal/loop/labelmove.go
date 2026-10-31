@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -32,7 +33,11 @@ import (
 // any other loop/* label that the move drops is named in a comment. Non-loop
 // labels (automerge, Urgent, …) come from the fresh read, so they survive.
 func (r *Runner) moveLoopLabel(ctx context.Context, p *config.Prompt, issue forges.Issue, target string) error {
-	return r.writeLoopLabel(ctx, p, r.freshIssue(ctx, issue), target, queueClobbered)
+	fresh, err := r.freshIssue(ctx, issue)
+	if err != nil {
+		return err
+	}
+	return r.writeLoopLabel(ctx, p, fresh, target, queueClobbered)
 }
 
 // clobberPolicy says what a move does with a loop/* label it would erase.
@@ -50,32 +55,37 @@ const (
 	noteClobbered
 )
 
-// freshIssue returns a live read of the issue. A forge hiccup on the read must
-// not block the transition — a stuck label move is worse than a possible clobber
-// — so the caller's snapshot is returned instead and the fallback is logged and
-// counted, making "label clobbering was possible this tick" greppable.
-func (r *Runner) freshIssue(ctx context.Context, issue forges.Issue) forges.Issue {
+// freshIssue returns a live read of the issue. A failed read fails the move:
+// writing the full label set from the tick's snapshot instead is exactly the
+// clobber this file exists to prevent, and every caller is safe to retry on the
+// next tick (startOne re-dispatches, finishOne is re-entrant). The error keeps
+// its forge cause, so a rate limit still reaches IsRateLimitDetail.
+func (r *Runner) freshIssue(ctx context.Context, issue forges.Issue) (forges.Issue, error) {
 	fresh, err := r.Tracker.GetIssueLive(ctx, issue.Number)
 	if err != nil {
-		slog.ErrorContext(ctx, "live issue read before a loop/* move failed; using the tick's snapshot",
-			"component", "loop", "issue", issue.Number, "err", err)
-		if r.stats != nil {
-			r.stats.labelReadFallback++
-		}
-		return issue
+		return forges.Issue{}, fmt.Errorf("live read of issue %d before a loop/* move: %w", issue.Number, err)
 	}
-	return fresh
+	return fresh, nil
 }
 
 // writeLoopLabel is moveLoopLabel from an already-fresh issue, for callers that
 // had to consult the live label set before picking the target (finishOne). The
 // policy decides whether a clobbered InputLabel can still be parked as a
 // handoff or only reported.
+//
+// The comments explaining the move are posted only after SetLabels succeeded,
+// so a failed write leaves no note describing a move that never happened, and
+// the read-to-write window stays as short as possible.
 func (r *Runner) writeLoopLabel(ctx context.Context, p *config.Prompt, fresh forges.Issue, target string, policy clobberPolicy) error {
+	var notes []string
 	for _, l := range r.clobberedLoopLabels(p, fresh, target) {
 		if next := r.promptByInputLabel(l); policy == queueClobbered && next != nil && (p == nil || next.Name != p.Name) {
-			if err := r.parkQueuedLabel(ctx, p, fresh, l); err != nil {
+			note, err := r.parkQueuedLabel(p, fresh.Number, l)
+			if err != nil {
 				return err
+			}
+			if note != "" {
+				notes = append(notes, note)
 			}
 			continue
 		}
@@ -87,14 +97,24 @@ func (r *Runner) writeLoopLabel(ctx context.Context, p *config.Prompt, fresh for
 		if r.stats != nil {
 			r.stats.labelDropNoted++
 		}
-		note := fmt.Sprintf(
+		notes = append(notes, fmt.Sprintf(
 			"agentloop: dropped label %s while moving this issue to %s — an issue carries exactly one loop/* label. "+
-				"Re-add it if you still need it.", l, target)
-		if err := r.Tracker.CreateComment(ctx, fresh.Number, note); err != nil {
+				"Re-add it if you still need it.", l, target))
+	}
+	if err := r.Tracker.SetLabels(ctx, fresh.Number, withLoopLabel(fresh, target)); err != nil {
+		return err
+	}
+	return r.postNotes(ctx, fresh.Number, notes)
+}
+
+// postNotes posts each note as its own comment, in order.
+func (r *Runner) postNotes(ctx context.Context, n int, notes []string) error {
+	for _, note := range notes {
+		if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 			return err
 		}
 	}
-	return r.Tracker.SetLabels(ctx, fresh.Number, withLoopLabel(fresh, target))
+	return nil
 }
 
 // clobberedLoopLabels returns the loop/* labels on issue that the move to
@@ -122,36 +142,39 @@ func (r *Runner) clobberedLoopLabels(p *config.Prompt, issue forges.Issue, targe
 
 // parkQueuedLabel records an "answer & advance" handoff (issue #775) that a
 // loop/* move would otherwise erase: the label itself is dropped by the caller's
-// SetLabels, and the intent is persisted so finishOne (or the deadlock sweep)
-// applies it later.
+// SetLabels, and the intent is persisted so finishOne (or the parked-queue
+// sweep) applies it later. It returns the comment the caller posts once its
+// label write succeeded ("" when there is nothing to say).
 //
 // Only one handoff can be parked per issue: first wins. A second, different
 // label is reported as ignored rather than overwriting the first, so the
 // maintainer learns which of the two is actually queued. Re-parking the label
 // that is already queued is a silent no-op so repeated moves do not stack
 // duplicate notes.
-func (r *Runner) parkQueuedLabel(ctx context.Context, p *config.Prompt, issue forges.Issue, label string) error {
-	st := r.store(issue.Number)
+func (r *Runner) parkQueuedLabel(p *config.Prompt, n int, label string) (string, error) {
+	st := r.store(n)
 	cur, ok, err := st.Get(queuedNextLabelKey)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if cur = strings.TrimSpace(cur); ok && cur != "" {
 		if cur == label {
-			return nil
+			return "", nil
 		}
-		note := fmt.Sprintf(
+		return fmt.Sprintf(
 			"agentloop: %s was ignored — %s is already queued for this issue. Re-add %s once the queued handoff has been applied.",
-			label, cur, label)
-		return r.Tracker.CreateComment(ctx, issue.Number, note)
+			label, cur, label), nil
 	}
 	if err := st.Set(queuedNextLabelKey, label); err != nil {
-		return err
+		return "", err
+	}
+	if err := st.Set(queuedNextLabelAtKey, r.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return "", err
 	}
 	if r.stats != nil {
 		r.stats.queuedTransition++
 	}
-	return r.Tracker.CreateComment(ctx, issue.Number, queuedTransitionNote(p, label))
+	return queuedTransitionNote(p, label), nil
 }
 
 // queuedTransitionNote renders the comment that explains a parked handoff. One
@@ -217,7 +240,8 @@ func (r *Runner) applyParkedQueues(ctx context.Context) error {
 
 // applyParkedQueueOne applies the queue parked on one terminal-label issue, or
 // does nothing when there is none, a run is still in flight (its finish applies
-// the queue), or the queued label no longer belongs to a configured prompt.
+// the queue), the queue was parked during this very tick, or the queued label
+// no longer belongs to a configured prompt.
 func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) error {
 	n := issue.Number
 	st := r.store(n)
@@ -227,6 +251,18 @@ func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) er
 	}
 	queued = strings.TrimSpace(queued)
 	if !ok || queued == "" {
+		return nil
+	}
+	// A queue parked this tick (resolveMultiLoop on loop/plan-questions +
+	// loop/code) gets one more tick before the sweep may apply it: the answer
+	// comment that should be folded in by a re-plan can still be missing from
+	// the comment mirror, so this tick's feedback poll may not have dispatched
+	// yet. A queue parked before this key existed has no timestamp and is old.
+	parkedThisTick, err := r.parkedThisTick(st)
+	if err != nil {
+		return err
+	}
+	if parkedThisTick {
 		return nil
 	}
 	// A lock means a run is in flight (or waiting to be finished) for this
@@ -241,24 +277,54 @@ func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) er
 		return nil
 	}
 	owner := r.promptByInputLabel(queued)
-	if err := st.Delete(queuedNextLabelKey); err != nil {
-		return err
-	}
 	if owner == nil {
 		// The config changed between queuing and now; the key is cleared so the
 		// stale queue cannot fire again.
-		return nil
+		return clearQueue(st)
+	}
+	// The key is cleared before the move so the move cannot report the queued
+	// label as "already queued", and restored if the move fails, so a forge
+	// hiccup leaves the handoff parked for the next tick instead of losing it.
+	if err := clearQueue(st); err != nil {
+		return err
+	}
+	if err := r.moveLoopLabel(ctx, r.promptByAnyLabel(loopLabels(issue)), issue, queued); err != nil {
+		if rErr := st.Set(queuedNextLabelKey, queued); rErr != nil {
+			return errors.Join(err, fmt.Errorf("restore queued transition: %w", rErr))
+		}
+		return err
 	}
 	if r.stats != nil {
 		r.stats.labelRescued++
 	}
-	note := fmt.Sprintf(
-		"agentloop: applying the queued transition to %s — nothing is running on this issue, so there is no run left to hand off from.",
-		queued)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	return r.Tracker.CreateComment(ctx, n, fmt.Sprintf(
+		"agentloop: applied the queued transition to %s — nothing is running on this issue, so there is no run left to hand off from.",
+		queued))
+}
+
+// parkedThisTick reports whether the queue in st was parked after the current
+// tick started.
+func (r *Runner) parkedThisTick(st *meta.Store) (bool, error) {
+	at, ok, err := st.Get(queuedNextLabelAtKey)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at))
+	if err != nil {
+		return false, fmt.Errorf("parse %s %q: %w", queuedNextLabelAtKey, at, err)
+	}
+	return !t.Before(r.tickStart), nil
+}
+
+// clearQueue removes a parked handoff and its timestamp.
+func clearQueue(st *meta.Store) error {
+	if err := st.Delete(queuedNextLabelKey); err != nil {
 		return err
 	}
-	return r.moveLoopLabel(ctx, r.promptByAnyLabel(loopLabels(issue)), issue, queued)
+	return st.Delete(queuedNextLabelAtKey)
 }
 
 // promptByAnyLabel returns the prompt that owns any of the given loop/* labels,
