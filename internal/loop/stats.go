@@ -47,6 +47,11 @@ type tickStats struct {
 	// agent whose run exceeded the prompt's Timeout).
 	hung int
 
+	// woundDownNotExited counts workers the watchdog found past their budget
+	// that had already written the wind-down marker but not exited. They are
+	// stopped and later resumed as timeouts, not escalated as hung (#1440).
+	woundDownNotExited int
+
 	// quarantined counts multi-loop-label issues moved to NeedSupervisor by
 	// resolveMultiLoop (genuinely ambiguous state).
 	quarantined int
@@ -116,11 +121,6 @@ type tickStats struct {
 	//
 	// Open-only is load-bearing. It used to count closed issues too, so the gauge
 	// never returned to zero and an alert on it would fire permanently (#1474).
-	// woundDownNotExited counts workers the watchdog found past their budget
-	// that had already written the wind-down marker but not exited; they are
-	// finished as timeouts (resumable), not escalated as hung (issue #1440).
-	woundDownNotExited int
-
 	needSupervisor int
 	// needSupervisorKnown is set once needSupervisor was measured this tick; a
 	// failed listing leaves it false so the gauge is not reset to 0 (#1478).

@@ -8643,18 +8643,45 @@ func TestUnknownRouteEscalationNamesOpenPR(t *testing.T) {
 	}
 }
 
-// TestWatchdogFinishesWoundDownWorkerAsTimeout pins issue #1440: a worker past
-// its budget that already wrote the wind-down marker but did not exit is
-// finished as a resumable timeout (MaxTimeouts), not escalated as hung.
-func TestWatchdogFinishesWoundDownWorkerAsTimeout(t *testing.T) {
+// woundDownTestDispatcher is timeoutTestDispatcher with an "old-worker" whose
+// liveness the test controls, and a record of Cleanup calls, so the order
+// stop-old -> settle -> resume can be asserted.
+type woundDownTestDispatcher struct {
+	timeoutTestDispatcher
+	oldLive  bool
+	cleanups []string
+}
+
+func (d *woundDownTestDispatcher) Live(info lock.Info) bool {
+	if info.Match == "old-worker" {
+		return d.oldLive
+	}
+	return d.timeoutTestDispatcher.Live(info)
+}
+
+func (d *woundDownTestDispatcher) Cleanup(_ context.Context, info lock.Info) error {
+	d.cleanups = append(d.cleanups, info.Match)
+	if info.Match == "old-worker" {
+		d.oldLive = false
+	}
+	return nil
+}
+
+// TestWatchdogResumesWoundDownWorkerAsTimeout pins issue #1440: a worker past
+// its budget that already wrote the wind-down marker but did not exit is not
+// escalated as hung. The watchdog stops it; the session resumes (counting
+// against MaxTimeouts) only after woundDownSettle, so the old worker cannot
+// still be writing the snapshot the resumed one restores.
+func TestWatchdogResumesWoundDownWorkerAsTimeout(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 	r.Repo.Prompts[0].Timeout = 10 * time.Minute
-	// Live() is true for the "resumed-worker" lock below, so the watchdog sees
-	// a still-running worker; Start is stubbed, so the resume needs no clone.
-	r.Dispatcher = &timeoutTestDispatcher{ok: false}
-	runDir, err := r.store(1).CreateRun(now().Add(-30 * time.Minute))
+	d := &woundDownTestDispatcher{oldLive: true}
+	r.Dispatcher = d
+	clock := now()
+	r.Now = func() time.Time { return clock }
+	runDir, err := r.store(1).CreateRun(clock.Add(-30 * time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -8663,22 +8690,46 @@ func TestWatchdogFinishesWoundDownWorkerAsTimeout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Write(r.lockPath(1), lock.Info{Match: "resumed-worker"}); err != nil {
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "old-worker"}); err != nil {
 		t.Fatal(err)
 	}
 	ageLockfile(t, r.lockPath(1))
-	if err := r.store(1).Set(promptKey, "plan"); err != nil {
-		t.Fatal(err)
+	for k, v := range map[string]string{promptKey: "plan", sessionKey: "agentloop-r-issue-1"} {
+		if err := r.store(1).Set(k, v); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
-		t.Fatal(err)
+	run := func() {
+		t.Helper()
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
 	}
 
-	if err := r.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+	// Tick 1: the watchdog stops the old worker, nothing is resumed yet.
+	run()
 	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
-		t.Fatalf("a wound-down worker must not be escalated as hung, labels = %v, comments = %q", got, f.comments[1])
+		t.Fatalf("a wound-down worker must not be escalated as hung, labels = %v", got)
+	}
+	if len(d.cleanups) != 1 || d.cleanups[0] != "old-worker" || d.startCount != 0 {
+		t.Fatalf("tick 1 must stop the old worker only: cleanups=%v starts=%d", d.cleanups, d.startCount)
+	}
+	if r.stats.woundDownNotExited != 1 || r.stats.hung != 0 {
+		t.Errorf("woundDownNotExited=%d hung=%d, want 1 and 0", r.stats.woundDownNotExited, r.stats.hung)
+	}
+
+	// Tick 2, inside the settle window: still nothing resumed.
+	clock = clock.Add(time.Minute)
+	run()
+	if d.startCount != 0 {
+		t.Fatalf("resumed inside the settle window (starts=%d)", d.startCount)
+	}
+
+	// Tick 3, settled: resumed as a timeout.
+	clock = clock.Add(woundDownSettle)
+	run()
+	if d.startCount != 1 {
+		t.Fatalf("starts = %d after the settle window, want 1", d.startCount)
 	}
 	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
 		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
@@ -8687,8 +8738,5 @@ func TestWatchdogFinishesWoundDownWorkerAsTimeout(t *testing.T) {
 		if strings.Contains(c, "treated as hung") {
 			t.Fatalf("no hung note expected, got %q", c)
 		}
-	}
-	if r.stats.hung != 0 || r.stats.woundDownNotExited != 1 {
-		t.Errorf("hung=%d woundDownNotExited=%d, want 0 and 1", r.stats.hung, r.stats.woundDownNotExited)
 	}
 }
