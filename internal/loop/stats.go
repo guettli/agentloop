@@ -116,6 +116,11 @@ type tickStats struct {
 	//
 	// Open-only is load-bearing. It used to count closed issues too, so the gauge
 	// never returned to zero and an alert on it would fire permanently (#1474).
+	// woundDownNotExited counts workers the watchdog found past their budget
+	// that had already written the wind-down marker but not exited; they are
+	// finished as timeouts (resumable), not escalated as hung (issue #1440).
+	woundDownNotExited int
+
 	needSupervisor int
 	// needSupervisorKnown is set once needSupervisor was measured this tick; a
 	// failed listing leaves it false so the gauge is not reset to 0 (#1478).
@@ -389,6 +394,7 @@ func (s *tickStats) log(loopName string) {
 		"finished_fail", s.finishedFail,
 		"orphans", s.orphans,
 		"hung", s.hung,
+		"wound_down_not_exited", s.woundDownNotExited,
 		"quarantined", s.quarantined,
 		"auto_cleaned", s.autoCleaned,
 		"queued_transition", s.queuedTransition,

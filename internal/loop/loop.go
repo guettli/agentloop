@@ -2250,6 +2250,24 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	if err != nil {
 		return err
 	}
+	// A worker that already wound down at its deadline (issue #1200) — the
+	// errorKind:"timeout" marker is on its output stream — but whose process
+	// then failed to exit is not hung: it ran out of budget, said so, and
+	// snapshotted for a resume. Treating it as hung escalated an ordinary long
+	// task on its FIRST timeout and never spent the MaxTimeouts resumes that
+	// exist for exactly this case (issue #1440). Stop the worker and take the
+	// same finish path an exited one takes, which routes the marker through
+	// handleTimeout: resume, or a "repeatedly timed out" escalation once the
+	// budget is spent.
+	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
+		if res, rerr := agent.ReadResult(runDir); rerr == nil && !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
+			slog.WarnContext(ctx, "worker wound down but did not exit; finishing it as a timeout, not a hang",
+				"component", "loop", "issue", lk.number, "elapsed", elapsed.Truncate(time.Second))
+			r.killOrphan(lk.info)
+			r.stats.woundDownNotExited++
+			return r.finishOneAndCleanup(ctx, p, issue, lk.info)
+		}
+	}
 	r.killOrphan(lk.info)
 	r.stats.hung++
 	note := fmt.Sprintf(

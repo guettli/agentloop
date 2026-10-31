@@ -8642,3 +8642,53 @@ func TestUnknownRouteEscalationNamesOpenPR(t *testing.T) {
 		})
 	}
 }
+
+// TestWatchdogFinishesWoundDownWorkerAsTimeout pins issue #1440: a worker past
+// its budget that already wrote the wind-down marker but did not exit is
+// finished as a resumable timeout (MaxTimeouts), not escalated as hung.
+func TestWatchdogFinishesWoundDownWorkerAsTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	// Live() is true for the "resumed-worker" lock below, so the watchdog sees
+	// a still-running worker; Start is stubbed, so the resume needs no clone.
+	r.Dispatcher = &timeoutTestDispatcher{ok: false}
+	runDir, err := r.store(1).CreateRun(now().Add(-30 * time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"nearly done"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","error":{"message":"agentloop: run wound down at the timeout deadline before finishing; resuming the session","data":{"errorKind":"timeout"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "resumed-worker"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("a wound-down worker must not be escalated as hung, labels = %v, comments = %q", got, f.comments[1])
+	}
+	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
+		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "treated as hung") {
+			t.Fatalf("no hung note expected, got %q", c)
+		}
+	}
+	if r.stats.hung != 0 || r.stats.woundDownNotExited != 1 {
+		t.Errorf("hung=%d woundDownNotExited=%d, want 0 and 1", r.stats.hung, r.stats.woundDownNotExited)
+	}
+}
