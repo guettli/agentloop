@@ -173,13 +173,25 @@ func TestRecordTickIssuesNeedSupervisorGauge(t *testing.T) {
 	r := NewRegistry()
 	t0 := time.Unix(1700000000, 0)
 
-	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 2}, time.Second, t0, nil)
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 2, IssuesNeedSupervisorKnown: true}, time.Second, t0, nil)
 	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 2`)
 
 	// A later tick with the escalation cleared drops the gauge back to zero
 	// rather than leaving it stuck at the peak.
-	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 0}, time.Second, t0.Add(time.Minute), nil)
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 0, IssuesNeedSupervisorKnown: true}, time.Second, t0.Add(time.Minute), nil)
 	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 0`)
+}
+
+// A tick that could not list escalations (forge outage, expired token) must
+// not publish 0: that resolved the alert exactly when escalations became
+// invisible (issue #1478). The gauge keeps its last measured value.
+func TestRecordTickIssuesNeedSupervisorUnknownKeepsLastValue(t *testing.T) {
+	r := NewRegistry()
+	t0 := time.Unix(1700000000, 0)
+
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 3, IssuesNeedSupervisorKnown: true}, time.Second, t0, nil)
+	r.RecordTick("alpha", Snapshot{}, time.Second, t0.Add(time.Minute), errors.New("list NeedSupervisor: 401"))
+	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 3`)
 }
 
 func TestHandlerServesPrometheusTextWithBuildInfo(t *testing.T) {

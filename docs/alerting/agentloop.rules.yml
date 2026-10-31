@@ -63,6 +63,8 @@ groups:
       # standing level of open escalations, so the alert clears automatically
       # once the label is removed or the issue is closed. The metric cannot carry the per-issue title/URL a shoutrrr
       # message does — it points you at the repo's NeedSupervisor issue list.
+      # A tick whose escalation listing fails records nothing, so the gauge
+      # keeps its last value rather than dropping to 0 during an outage (#1478).
       - alert: AgentloopNeedsSupervisor
         expr: agentloop_issues_need_supervisor > 0
         for: 5m
