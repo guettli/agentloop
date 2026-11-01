@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,5 +231,30 @@ func TestErrorLogTransportFlagsUnauthorized(t *testing.T) {
 		if got := rejected.Load(); got != tc.want {
 			t.Errorf("status %d: rejected = %v, want %v", tc.status, got, tc.want)
 		}
+	}
+}
+
+// TestInstrumentedHTTPClientFlagsUnauthorized: the rejected flag passed to
+// instrumentedHTTPClient is the one its transport stack sets on a 401, so the
+// wiring newWithToken relies on can't silently drop it.
+func TestInstrumentedHTTPClientFlagsUnauthorized(t *testing.T) {
+	captureLogs(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	rejected := new(atomic.Bool)
+	hc := instrumentedHTTPClient(nil, "loop", "o/r", "", rejected)
+	cli := &Client{httpClient: hc, authRejected: rejected}
+	resp, err := hc.Get(srv.URL + "/repos/o/r/pulls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !cli.TakeAuthRejected() {
+		t.Fatal("a 401 through the instrumented client must set the rejected flag")
+	}
+	if cli.TakeAuthRejected() {
+		t.Fatal("TakeAuthRejected must clear the flag")
 	}
 }
