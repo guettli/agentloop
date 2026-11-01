@@ -55,7 +55,7 @@ func TestClientHTTPClientInstrumented(t *testing.T) {
 		token:      "t",
 		forgeType:  forges.GitHub,
 		apiBase:    srv.URL,
-		httpClient: instrumentedHTTPClient(obs, "agentloop", "foo/bar", ""),
+		httpClient: instrumentedHTTPClient(obs, "agentloop", "foo/bar", "", nil),
 	}
 	if err := cli.CheckRepoWriteAccess(context.Background()); err != nil {
 		t.Fatalf("CheckRepoWriteAccess: %v", err)
