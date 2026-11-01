@@ -86,9 +86,12 @@ type Config struct {
 	// PreflightCommands are per-repo capability probes the worker runs on a
 	// freshly-cloned tree BEFORE dispatching the agent (see internal/loop and
 	// runissue workerPreflight). Each must exit 0; a non-zero exit fails the
-	// preflight loudly (worker_preflight_failed) and escalates to NeedSupervisor
-	// WITHOUT consuming the code/CI-fix budget, so an environment that cannot
-	// validate the project (a missing SDK, an unreachable build engine) surfaces
+	// preflight loudly (capability_probe_preflight_failed) WITHOUT consuming the
+	// code/CI-fix budget. The probes are the same for every issue, so a second
+	// failure in a row parks the whole loop — one log line, one notification,
+	// the agentloop_probe_hold gauge, nothing escalated — until a run passes the
+	// probes again (issue #1481; see internal/loop/probehold.go). An
+	// environment that cannot validate the project (a missing SDK, an unreachable build engine) surfaces
 	// as an operator-actionable "fix the worker" signal at dispatch time rather
 	// than as the agent guessing fixes it cannot check and exhausting its
 	// retries one slow CI round-trip at a time. Each entry is run via `sh -c`,

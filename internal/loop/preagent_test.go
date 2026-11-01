@@ -141,6 +141,7 @@ func TestPreAgentFailureReason(t *testing.T) {
 		want string
 	}{
 		{workerPreflightErrorKind, reasonPreflight},
+		{capabilityProbeErrorKind, reasonCapabilityProbe},
 		{agent.EnsureSessionErrorKind, reasonSessionSetup},
 		{agent.WorkspaceSetupErrorKind, reasonWorkspaceSetup},
 		{agent.QueueDirPreflightErrorKind, reasonQueueDirPreflight},
@@ -173,6 +174,7 @@ func TestInfraNoteSubject(t *testing.T) {
 		{reasonPreflight, "worker Pod failed to start"},
 		{reasonSessionSetup, "the run failed before the agent started"},
 		{reasonWorkspaceSetup, "the run failed before the agent started"},
+		{reasonCapabilityProbe, "the run failed before the agent started"},
 		{reasonQueueDirPreflight, "the run failed before the agent started"},
 	} {
 		if got := infraNoteSubject(agent.StartFailure{Reason: tc.reason}); got != tc.want {

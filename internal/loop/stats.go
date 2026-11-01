@@ -313,6 +313,13 @@ type tickStats struct {
 	reviewerHeld        int
 	reviewerHeldSkipped int
 
+	// probeHeld counts runs that failed the repo's capability probe and paused
+	// the loop instead of spending the issue's infra budget (issue #1481);
+	// probeHoldActive is the end-of-tick level that feeds the
+	// agentloop_probe_hold gauge, reviewerHoldActive's twin.
+	probeHeld       int
+	probeHoldActive int
+
 	// autoMergeUnreviewed counts open, CI-green, opted-in PRs auto-merge
 	// declined this tick because no review approval is recorded for the issue
 	// (issue #1411). A non-zero value is not an error — it is the gate doing its
@@ -441,6 +448,8 @@ func (s *tickStats) log(loopName string) {
 		"reviewer_held", s.reviewerHeld,
 		"reviewer_held_skipped", s.reviewerHeldSkipped,
 		"reviewer_hold_active", s.reviewerHoldActive,
+		"probe_held", s.probeHeld,
+		"probe_hold_active", s.probeHoldActive,
 		"automerge_unreviewed", s.autoMergeUnreviewed,
 		"code_prs_reaped", s.codePRsReaped,
 		"code_prs_spared_recovered", s.codePRsSparedRecovered,
@@ -505,6 +514,8 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		ReviewerHeld:              s.reviewerHeld,
 		ReviewerHeldSkipped:       s.reviewerHeldSkipped,
 		ReviewerHold:              s.reviewerHoldActive,
+		ProbeHeld:                 s.probeHeld,
+		ProbeHold:                 s.probeHoldActive,
 		AutoMergeUnreviewed:       s.autoMergeUnreviewed,
 		Inputs:                    inputs,
 	}

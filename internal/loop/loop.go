@@ -561,6 +561,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		if _, active, err := r.activeReviewerHold(); err == nil && active {
 			r.stats.reviewerHoldActive = 1
 		}
+		if _, active, err := r.activeProbeHold(); err == nil && active {
+			r.stats.probeHoldActive = 1
+		}
 	}()
 	// Worker-completion wake (issue #1295): append a finished chat run's reply
 	// and nothing else. Placed before the forge preflight because the repo-chat
@@ -2746,6 +2749,15 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
 		}
 	}
+	// Likewise a run that got past the capability probes ends the probe streak
+	// and releases a parked loop (issue #1481). Logged, not returned, for the
+	// same reason; the backstop re-probes anyway.
+	if probesPassed(res) {
+		if relErr := r.releaseProbeHold(ctx); relErr != nil {
+			slog.ErrorContext(ctx, "releasing the probe hold failed", "component", "loop",
+				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
+		}
+	}
 	if !res.Success {
 		// A reviewing agent that could not start at all is a fleet-level fault,
 		// not this issue's failure: every other issue reaching review will fail
@@ -2862,6 +2874,19 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
+		// A failing capability probe fails every issue of the loop the same way,
+		// so from the second failure in a row it parks the loop instead of
+		// spending each issue's infra budget and escalating it (issue #1481).
+		if preAgentFailureReason(res) == reasonCapabilityProbe {
+			held, err := r.handleProbeFailure(ctx, p, issue, res, runDir)
+			if err != nil {
+				return err
+			}
+			if held {
+				runBranch, runErrorKind = "probe-hold", capabilityProbeErrorKind
+				return nil
+			}
+		}
 		// A run that failed before the agent was prompted is an infrastructure
 		// failure, not an agent crash, so it is routed to the infra handler
 		// instead of the restart budget (issue #1366):
@@ -7309,7 +7334,16 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 		if err := r.clearCooldown(); err != nil {
 			return cooldownFile{}, err
 		}
-		return cooldownFile{}, nil
+		cd = cooldownFile{}
+	}
+	// A parked capability probe pauses dispatch like a cooldown (issue #1481).
+	// The later deadline wins, so a long quota cooldown is never shortened.
+	probe, err := r.probeHoldCooldown()
+	if err != nil {
+		return cooldownFile{}, err
+	}
+	if probe.Until.After(cd.Until) {
+		return probe, nil
 	}
 	return cd, nil
 }
@@ -7322,6 +7356,9 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 func cooldownSkipReason(cd cooldownFile) string {
 	until := cd.Until.Format(time.RFC3339)
 	switch {
+	case cd.Reason == cooldownReasonProbeDown:
+		return fmt.Sprintf("loop parked by a failing capability probe — %s. Fix the environment the probe "+
+			"checks; the loop auto-resumes once a run passes the probes (re-probe at %s)", cd.Detail, until)
 	case cd.Reason == cooldownReasonAuth:
 		detail := cd.Detail
 		if detail == "" {
@@ -7488,10 +7525,18 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
 		return waitStateCooldown{}
 	}
-	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
-		return waitStateCooldown{}
-	}
 	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+		cd = cooldownFile{}
+	}
+	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
+		cd = cooldownFile{}
+	}
+	if probe, err := r.probeHoldCooldown(); err != nil {
+		slog.WarnContext(ctx, "read probe hold for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
+	} else if probe.Until.After(cd.Until) {
+		cd = probe
+	}
+	if cd.Until.IsZero() {
 		return waitStateCooldown{}
 	}
 	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason}

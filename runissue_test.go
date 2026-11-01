@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/guettli/agentloop/internal/agent"
 	"os"
 	"os/exec"
@@ -367,13 +368,14 @@ func TestWorkerPreflightSkipsBlankProbes(t *testing.T) {
 	}
 }
 
-// TestWorkerPreflightProbeFailureRoutesToPreflightKind pins the behaviour the
-// whole feature exists for: a failing capability probe flows through the same
+// TestWorkerPreflightProbeFailureRoutesToProbeKind pins the behaviour the whole
+// feature exists for: a failing capability probe flows through the same
 // writePreflightFailure path the git/tools/helper checks use, so the run
-// terminates with errorKind == preflightErrorKind (the budget-preserving,
-// loud-escalation lane) rather than looking like an agent error. Mirrors the
-// runissue main loop (workerPreflight err -> writePreflightFailure).
-func TestWorkerPreflightProbeFailureRoutesToPreflightKind(t *testing.T) {
+// terminates as a pre-agent failure rather than looking like an agent error —
+// and under its own capabilityProbeErrorKind, which the loop runner parks the
+// loop on instead of escalating each issue (issue #1481). Mirrors the runissue
+// main loop (workerPreflight err -> writePreflightFailure).
+func TestWorkerPreflightProbeFailureRoutesToProbeKind(t *testing.T) {
 	disableBasicToolsCheck(t)
 	clone := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", clone)
@@ -395,11 +397,28 @@ func TestWorkerPreflightProbeFailureRoutesToPreflightKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResult: %v", err)
 	}
-	if res.ErrorKind != preflightErrorKind {
-		t.Errorf("ErrorKind = %q, want %q (must route to the budget-preserving lane)", res.ErrorKind, preflightErrorKind)
+	if res.ErrorKind != capabilityProbeErrorKind {
+		t.Errorf("ErrorKind = %q, want %q (must route to the loop-level probe hold)", res.ErrorKind, capabilityProbeErrorKind)
 	}
 	if !strings.Contains(res.ErrorMessage, "capability probe") {
 		t.Errorf("ErrorMessage should name the probe failure, got: %q", res.ErrorMessage)
+	}
+}
+
+// A generic preflight failure keeps preflightErrorKind: it also covers transient
+// faults, so it must stay on the per-issue infra budget, not park the loop.
+func TestWritePreflightFailureKeepsGenericKindForNonProbeErrors(t *testing.T) {
+	run := t.TempDir()
+	if err := writePreflightFailure(filepath.Join(run, "output.json"), filepath.Join(run, "stderr"),
+		errors.New("worker preflight: basic tools not found on PATH: jq")); err != nil {
+		t.Fatalf("writePreflightFailure: %v", err)
+	}
+	res, err := agent.ReadResult(run)
+	if err != nil {
+		t.Fatalf("ReadResult: %v", err)
+	}
+	if res.ErrorKind != preflightErrorKind {
+		t.Errorf("ErrorKind = %q, want %q", res.ErrorKind, preflightErrorKind)
 	}
 }
 
