@@ -5587,20 +5587,10 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 
 	prNewComments, prMaxID := filterNewFeedbackComments(prComments, prLastID, r.loginAllowed)
 	issueNewComments, issueMaxID := filterNewFeedbackComments(issueComments, issueLastID, r.loginAllowed)
-	// Submitted reviews and inline review comments are neither PR nor issue
-	// comments on the forge, so a "Request changes" review never reached the
-	// agent through the two lists above (issue #1432).
-	var reviews prReviewFeedback
-	if pr != nil {
-		reviews, err = r.pollPRReviews(ctx, st, pr.Number)
-		if err != nil {
-			return err
-		}
-	}
-	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 {
-		return nil
-	}
-	// Check the per-issue PR-feedback budget.
+	// Check the per-issue PR-feedback budget. Both this and the cost cap below
+	// gate the resume whatever the feedback is, so they run before the review
+	// listing: an issue that can no longer be resumed must not keep polling
+	// its PR's reviews every tick.
 	count, err := readPRFeedbackCount(st)
 	if err != nil {
 		return err
@@ -5616,6 +5606,19 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if reached, _, err := r.costCapReached(n); err != nil {
 		return err
 	} else if reached {
+		return nil
+	}
+	// Submitted reviews and inline review comments are neither PR nor issue
+	// comments on the forge, so a "Request changes" review never reached the
+	// agent through the two lists above (issue #1432).
+	var reviews prReviewFeedback
+	if pr != nil {
+		reviews, err = r.pollPRReviews(ctx, st, pr.Number)
+		if err != nil {
+			return err
+		}
+	}
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 {
 		return nil
 	}
 
@@ -5721,11 +5724,8 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if err := st.Set(issueFeedbackLastIDKey, strconv.FormatInt(issueMaxID, 10)); err != nil {
 		return err
 	}
-	if reviews.hasListing {
-		if err := st.Set(prReviewLastIDKey, strconv.FormatInt(reviews.reviewMax, 10)); err != nil {
-			return err
-		}
-		if err := st.Set(prReviewCommentLastIDKey, strconv.FormatInt(reviews.commentMax, 10)); err != nil {
+	if reviews.seen != nil {
+		if err := writePRReviewSeen(st, *reviews.seen); err != nil {
 			return err
 		}
 	}

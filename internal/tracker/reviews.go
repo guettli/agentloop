@@ -2,10 +2,13 @@ package tracker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,7 +17,7 @@ import (
 
 // ReviewFeedbackKind tells a submitted PR review apart from one of its inline
 // (line-level) comments. The two live on different forge endpoints with
-// separate ID sequences, so callers keep one watermark per kind (issue #1432).
+// separate ID sequences (issue #1432).
 type ReviewFeedbackKind string
 
 const (
@@ -40,15 +43,27 @@ const (
 type ReviewFeedback struct {
 	Kind ReviewFeedbackKind
 	ID   int64
+	// ReviewID is the review an inline comment belongs to (every GitHub inline
+	// comment, replies included, is posted as part of one); 0 for reviews.
+	ReviewID int64
 	// State is the review verdict (ReviewState*); empty for inline comments.
 	State  string
 	Author string
-	Body   string
+	// FromSelf marks feedback written by the account this tracker
+	// authenticates as — the loop's own bot, e.g. the agent replying in an
+	// inline thread. It must never count as reviewer feedback.
+	FromSelf bool
+	Body     string
 	// Path and Line locate an inline comment; Line is 0 when the forge did not
-	// report one (e.g. a comment on an outdated diff).
-	Path      string
-	Line      int
-	HTMLURL   string
+	// report one.
+	Path    string
+	Line    int
+	HTMLURL string
+	// SubmittedAt is when a review was submitted; zero while it is pending.
+	SubmittedAt time.Time
+	// CreatedAt is when an inline comment was drafted. Its review may have
+	// been submitted much later, which is why the loop never orders feedback
+	// by this or by ID.
 	CreatedAt time.Time
 }
 
@@ -73,41 +88,68 @@ type reviewCacheEntry struct {
 	items []ReviewFeedback
 }
 
-// reviewCache holds the per-(listing, PR) conditional-request state. It is in
-// memory only: a restart costs one full fetch per PR.
-type reviewCache struct {
-	mu      sync.Mutex
-	entries map[string]reviewCacheEntry
-}
+// reviewCache holds the per-listing conditional-request state, and
+// selfLogins the token-owner login per token. Both are package-level rather
+// than per-Client so a caller that rebuilds its Client every tick (the
+// scheduler) still gets 304s and a single GET /user.
+var (
+	reviewCacheMu sync.Mutex
+	reviewCache   = map[string]reviewCacheEntry{}
+	selfLogins    = map[string]string{}
+)
 
-func (rc *reviewCache) get(key string) (reviewCacheEntry, bool) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	e, ok := rc.entries[key]
+func reviewCacheGet(key string) (reviewCacheEntry, bool) {
+	reviewCacheMu.Lock()
+	defer reviewCacheMu.Unlock()
+	e, ok := reviewCache[key]
 	return e, ok
 }
 
-func (rc *reviewCache) put(key string, e reviewCacheEntry) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	if rc.entries == nil {
-		rc.entries = map[string]reviewCacheEntry{}
-	}
+func reviewCachePut(key string, e reviewCacheEntry) {
+	reviewCacheMu.Lock()
+	defer reviewCacheMu.Unlock()
 	if e.etag == "" {
-		delete(rc.entries, key)
+		delete(reviewCache, key)
 		return
 	}
-	rc.entries[key] = e
+	reviewCache[key] = e
 }
 
-// ListPRReviewFeedback returns the submitted reviews and inline review
-// comments on PR prNumber, oldest first within each kind. On GitHub both
-// listings are conditional requests against the last-seen ETag, so polling
-// an unchanged PR every tick costs no REST quota (a 304 is free). Other forges
-// go through the forge library and report reviews only.
+// selfLogin returns the login of the account c's token belongs to, fetched
+// once per token. A failed lookup returns "" and is retried next call.
+func (c *Client) selfLogin(ctx context.Context) string {
+	sum := sha256.Sum256([]byte(c.githubAPIBase() + "\x00" + c.token))
+	key := hex.EncodeToString(sum[:])
+	reviewCacheMu.Lock()
+	login, ok := selfLogins[key]
+	reviewCacheMu.Unlock()
+	if ok {
+		return login
+	}
+	login, err := c.githubAuthenticatedLogin(ctx)
+	if err != nil || login == "" {
+		return ""
+	}
+	reviewCacheMu.Lock()
+	selfLogins[key] = login
+	reviewCacheMu.Unlock()
+	return login
+}
+
+// ListPRReviewFeedback returns the reviews and inline review comments on PR
+// prNumber. On GitHub both listings are conditional requests against the
+// last-seen ETag, so polling an unchanged PR costs no REST quota (a 304 is
+// free). Gitea/Forgejo list reviews through the forge library. Other forges
+// report nothing: the forge library's GitLab and Bitbucket "reviews" are
+// approvals and participants with no ID or body, so polling them would only
+// cost requests.
 func (c *Client) ListPRReviewFeedback(ctx context.Context, prNumber int) ([]ReviewFeedback, error) {
-	if c.forgeType != forges.GitHub {
+	switch c.forgeType {
+	case forges.GitHub:
+	case forges.Gitea, forges.Forgejo:
 		return c.listForgeReviews(ctx, prNumber)
+	default:
+		return nil, nil
 	}
 	reviews, err := c.githubReviewListing(ctx, prNumber, "reviews", decodeGitHubReviews)
 	if err != nil {
@@ -117,7 +159,13 @@ func (c *Client) ListPRReviewFeedback(ctx context.Context, prNumber int) ([]Revi
 	if err != nil {
 		return nil, err
 	}
-	return append(reviews, comments...), nil
+	out := append(reviews, comments...)
+	if self := c.selfLogin(ctx); self != "" {
+		for i := range out {
+			out[i].FromSelf = strings.EqualFold(out[i].Author, self)
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) listForgeReviews(ctx context.Context, prNumber int) ([]ReviewFeedback, error) {
@@ -128,13 +176,13 @@ func (c *Client) listForgeReviews(ctx context.Context, prNumber int) ([]ReviewFe
 	out := make([]ReviewFeedback, 0, len(rs))
 	for _, r := range rs {
 		out = append(out, ReviewFeedback{
-			Kind:      ReviewKindReview,
-			ID:        r.ID,
-			State:     normalizeForgeReviewState(r.State),
-			Author:    r.Author.Login,
-			Body:      r.Body,
-			HTMLURL:   r.HTMLURL,
-			CreatedAt: r.SubmittedAt,
+			Kind:        ReviewKindReview,
+			ID:          r.ID,
+			State:       normalizeForgeReviewState(r.State),
+			Author:      r.Author.Login,
+			Body:        r.Body,
+			HTMLURL:     r.HTMLURL,
+			SubmittedAt: r.SubmittedAt,
 		})
 	}
 	return out, nil
@@ -158,17 +206,16 @@ func normalizeForgeReviewState(s forges.ReviewState) string {
 }
 
 // githubReviewListing fetches every page of /pulls/{n}/{endpoint}. The first
-// page is conditional when a cached ETag exists and the cached listing fit in
-// one page.
+// page is conditional when a cached ETag exists; the cache only ever holds a
+// listing that fit in one page.
 func (c *Client) githubReviewListing(ctx context.Context, prNumber int, endpoint string,
 	decode func(*http.Response) ([]ReviewFeedback, int, error)) ([]ReviewFeedback, error) {
-	key := fmt.Sprintf("%s/%d", endpoint, prNumber)
-	cached, hasCached := c.reviews.get(key)
+	base := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/%s",
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), prNumber, endpoint)
+	cached, hasCached := reviewCacheGet(base)
 	var all []ReviewFeedback
 	for page := 1; ; page++ {
-		u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/%s?per_page=%d&page=%d",
-			c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo),
-			prNumber, endpoint, reviewPageSize, page)
+		u := fmt.Sprintf("%s?per_page=%d&page=%d", base, reviewPageSize, page)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return nil, fmt.Errorf("build %s request: %w", endpoint, err)
@@ -187,11 +234,11 @@ func (c *Client) githubReviewListing(ctx context.Context, prNumber int, endpoint
 		}
 		all = append(all, items...)
 		if n < reviewPageSize {
+			entry := reviewCacheEntry{}
 			if page == 1 {
-				c.reviews.put(key, reviewCacheEntry{etag: etag, items: append([]ReviewFeedback(nil), items...)})
-			} else {
-				c.reviews.put(key, reviewCacheEntry{})
+				entry = reviewCacheEntry{etag: etag, items: append([]ReviewFeedback(nil), items...)}
 			}
+			reviewCachePut(base, entry)
 			return all, nil
 		}
 	}
@@ -236,22 +283,25 @@ func decodeGitHubReviews(resp *http.Response) ([]ReviewFeedback, int, error) {
 		Body        string         `json:"body"`
 		User        githubUserJSON `json:"user"`
 		HTMLURL     string         `json:"html_url"`
-		SubmittedAt time.Time      `json:"submitted_at"`
+		SubmittedAt *time.Time     `json:"submitted_at"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, 0, err
 	}
 	out := make([]ReviewFeedback, 0, len(raw))
 	for _, r := range raw {
-		out = append(out, ReviewFeedback{
-			Kind:      ReviewKindReview,
-			ID:        r.ID,
-			State:     r.State,
-			Author:    r.User.Login,
-			Body:      r.Body,
-			HTMLURL:   r.HTMLURL,
-			CreatedAt: r.SubmittedAt,
-		})
+		fb := ReviewFeedback{
+			Kind:    ReviewKindReview,
+			ID:      r.ID,
+			State:   r.State,
+			Author:  r.User.Login,
+			Body:    r.Body,
+			HTMLURL: r.HTMLURL,
+		}
+		if r.SubmittedAt != nil {
+			fb.SubmittedAt = *r.SubmittedAt
+		}
+		out = append(out, fb)
 	}
 	return out, len(raw), nil
 }
@@ -259,6 +309,7 @@ func decodeGitHubReviews(resp *http.Response) ([]ReviewFeedback, int, error) {
 func decodeGitHubReviewComments(resp *http.Response) ([]ReviewFeedback, int, error) {
 	var raw []struct {
 		ID           int64          `json:"id"`
+		ReviewID     int64          `json:"pull_request_review_id"`
 		Body         string         `json:"body"`
 		User         githubUserJSON `json:"user"`
 		Path         string         `json:"path"`
@@ -281,6 +332,7 @@ func decodeGitHubReviewComments(resp *http.Response) ([]ReviewFeedback, int, err
 		out = append(out, ReviewFeedback{
 			Kind:      ReviewKindComment,
 			ID:        r.ID,
+			ReviewID:  r.ReviewID,
 			Author:    r.User.Login,
 			Body:      r.Body,
 			Path:      r.Path,

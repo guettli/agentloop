@@ -2,8 +2,9 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,40 +12,64 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// prReviewLastIDKey and prReviewCommentLastIDKey are the PR-review
-// counterparts of prFeedbackLastIDKey (issue #1432): the highest submitted
-// review ID and inline review-comment ID already forwarded to the agent or
-// baselined. Reviews, inline comments and conversation comments are three
-// separate ID sequences on the forge, so each needs its own watermark — a
-// shared max would skip whichever sequence runs lower. Like
-// prFeedbackLastIDKey they are not reset by cleanup.
-const (
-	prReviewLastIDKey        = "pr-review-last-id"
-	prReviewCommentLastIDKey = "pr-review-comment-last-id"
-)
+// prReviewSeenKey is the per-issue meta key holding the IDs of every PR review
+// and inline review comment the loop has already dealt with — forwarded to
+// the agent, deliberately skipped, or baselined (issue #1432). Like
+// prFeedbackLastIDKey it is not reset by cleanup.
+//
+// It is a set, not a max-ID watermark. GitHub hands a review and its inline
+// comments their IDs when the reviewer starts drafting, and only publishes
+// them on submit, so a long review can surface with IDs below ones the loop
+// has already forwarded. A watermark would drop it — the very silent loss
+// this feedback path exists to fix.
+const prReviewSeenKey = "pr-review-seen"
 
-// prReviewFeedback is the review feedback a poll found, plus the watermarks to
-// persist once it has been forwarded.
-type prReviewFeedback struct {
-	fresh      []tracker.ReviewFeedback
-	reviewMax  int64
-	commentMax int64
-	// hasListing is false when the tracker cannot list reviews; the
-	// watermarks are then left alone.
-	hasListing bool
+// prReviewSeen is the JSON shape of prReviewSeenKey. Reviews and inline
+// comments are separate ID sequences, so they are kept apart.
+type prReviewSeen struct {
+	Reviews  []int64 `json:"reviews"`
+	Comments []int64 `json:"comments"`
 }
 
-// pollPRReviews lists PR prNumber's submitted reviews and inline review
-// comments and returns those newer than the stored watermarks. A tracker that
-// cannot list reviews reports none.
+func (s *prReviewSeen) has(it tracker.ReviewFeedback) bool {
+	if it.Kind == tracker.ReviewKindComment {
+		return slices.Contains(s.Comments, it.ID)
+	}
+	return slices.Contains(s.Reviews, it.ID)
+}
+
+func (s *prReviewSeen) add(it tracker.ReviewFeedback) {
+	if s.has(it) {
+		return
+	}
+	if it.Kind == tracker.ReviewKindComment {
+		s.Comments = append(s.Comments, it.ID)
+	} else {
+		s.Reviews = append(s.Reviews, it.ID)
+	}
+}
+
+// prReviewFeedback is the review feedback a poll found, plus the seen set to
+// persist once it has been forwarded.
+type prReviewFeedback struct {
+	fresh []tracker.ReviewFeedback
+	// seen is the stored set extended with everything this poll settled.
+	// nil when the tracker cannot list reviews.
+	seen *prReviewSeen
+}
+
+// pollPRReviews lists PR prNumber's reviews and inline review comments and
+// returns the ones that still need forwarding. A tracker that cannot list
+// reviews reports none.
 //
-// The first time an issue is seen with no watermark (a PR that predates this
-// code, or a fresh PR), the watermark is baselined at the issue's latest run
-// start and written immediately: feedback submitted before that run is
-// assumed handled by whoever was supervising, and feedback after it is
-// exactly what the agent has not seen. Persisting the baseline right away
-// keeps a later run (a CI-fix relaunch, say) from moving it past a review
-// that was never forwarded.
+// The first time an issue is polled with no seen set (a PR that predates this
+// code, or a fresh PR), everything submitted before the issue's latest run
+// start is baselined as seen and written immediately: feedback from before
+// that run is assumed handled by whoever was supervising, and feedback after
+// it is exactly what the agent has not seen. With no run on record at all
+// there is nothing to anchor on, so everything visible is baselined. Writing
+// the baseline right away keeps a later run (a CI-fix relaunch, say) from
+// moving the anchor past a review that was never forwarded.
 func (r *Runner) pollPRReviews(ctx context.Context, st *meta.Store, prNumber int) (prReviewFeedback, error) {
 	var out prReviewFeedback
 	lister, ok := r.Tracker.(tracker.ReviewFeedbackLister)
@@ -55,80 +80,86 @@ func (r *Runner) pollPRReviews(ctx context.Context, st *meta.Store, prNumber int
 	if err != nil {
 		return out, fmt.Errorf("list PR #%d reviews: %w", prNumber, err)
 	}
-	out.hasListing = true
-	reviewLast, reviewOK, err := readInt64Key(st, prReviewLastIDKey)
+	seen, ok, err := readPRReviewSeen(st)
 	if err != nil {
 		return out, err
 	}
-	commentLast, commentOK, err := readInt64Key(st, prReviewCommentLastIDKey)
-	if err != nil {
-		return out, err
-	}
-	if !reviewOK || !commentOK {
+	submitted := reviewSubmitTimes(items)
+	if !ok {
 		start, has, err := st.LatestRunStart()
 		if err != nil {
 			return out, err
 		}
-		if !has {
-			start = time.Time{}
-		}
-		if !reviewOK {
-			reviewLast = baselineReviewID(items, tracker.ReviewKindReview, start)
-			if err := st.Set(prReviewLastIDKey, strconv.FormatInt(reviewLast, 10)); err != nil {
-				return out, err
+		for _, it := range items {
+			t, settled := effectiveSubmitTime(it, submitted)
+			if settled && (!has || t.Before(start)) {
+				seen.add(it)
 			}
 		}
-		if !commentOK {
-			commentLast = baselineReviewID(items, tracker.ReviewKindComment, start)
-			if err := st.Set(prReviewCommentLastIDKey, strconv.FormatInt(commentLast, 10)); err != nil {
-				return out, err
-			}
+		if err := writePRReviewSeen(st, seen); err != nil {
+			return out, err
 		}
 	}
-	out.fresh, out.reviewMax, out.commentMax = filterNewReviewFeedback(items, reviewLast, commentLast, r.loginAllowed)
+	out.fresh = r.filterNewReviewFeedback(items, &seen, submitted)
+	out.seen = &seen
 	return out, nil
 }
 
-// baselineReviewID is the highest ID of kind created before t: everything up
-// to it counts as already seen. A zero t (no run recorded) baselines at 0.
-func baselineReviewID(items []tracker.ReviewFeedback, kind tracker.ReviewFeedbackKind, t time.Time) int64 {
-	var maxID int64
-	if t.IsZero() {
-		return 0
-	}
+// reviewSubmitTimes maps each submitted review's ID to its submit time.
+// Pending reviews have none and are left out.
+func reviewSubmitTimes(items []tracker.ReviewFeedback) map[int64]time.Time {
+	out := map[int64]time.Time{}
 	for _, it := range items {
-		if it.Kind == kind && it.CreatedAt.Before(t) && it.ID > maxID {
-			maxID = it.ID
+		if it.Kind == tracker.ReviewKindReview && it.State != tracker.ReviewStatePending && !it.SubmittedAt.IsZero() {
+			out[it.ID] = it.SubmittedAt
 		}
 	}
-	return maxID
+	return out
 }
 
-// filterNewReviewFeedback selects reviews and inline comments above their
-// watermark that carry something for the agent to act on, and returns the
-// new watermark per kind (the max ID seen, forwarded or not).
-//
-// Dropped: authors outside the allowlist (the same gate conversation
-// comments get), agentloop's own notes, pending (unsubmitted) and dismissed
-// reviews, and reviews with no body unless they request changes. An
-// approval or a bare "commented" review with no text is not feedback — the
-// latter is just the envelope GitHub wraps inline comments in, and those
-// comments arrive on their own. A body-less "changes requested" is still a
-// verdict, so it is forwarded with a note to read the inline threads.
-func filterNewReviewFeedback(items []tracker.ReviewFeedback, reviewLast, commentLast int64, allowed func(string) bool) ([]tracker.ReviewFeedback, int64, int64) {
-	var out []tracker.ReviewFeedback
-	reviewMax, commentMax := reviewLast, commentLast
-	for _, it := range items {
-		last := reviewLast
-		if it.Kind == tracker.ReviewKindComment {
-			last = commentLast
-			if it.ID > commentMax {
-				commentMax = it.ID
-			}
-		} else if it.ID > reviewMax {
-			reviewMax = it.ID
+// effectiveSubmitTime is when it became visible to the agent's reviewers: a
+// review's submit time, or an inline comment's review's submit time. settled
+// is false while that is not known yet — a pending review, or an inline
+// comment whose review is not in this listing (still pending, or submitted
+// between the two requests). Unsettled items are neither forwarded nor marked
+// seen, so they are picked up once their review shows up.
+func effectiveSubmitTime(it tracker.ReviewFeedback, submitted map[int64]time.Time) (time.Time, bool) {
+	if it.Kind == tracker.ReviewKindComment {
+		if it.ReviewID == 0 {
+			return it.CreatedAt, true
 		}
-		if it.ID <= last || !allowed(it.Author) {
+		t, ok := submitted[it.ReviewID]
+		return t, ok
+	}
+	t, ok := submitted[it.ID]
+	return t, ok
+}
+
+// filterNewReviewFeedback returns the unseen, settled items that carry
+// something for the agent to act on, and marks every unseen settled item as
+// seen whether or not it is forwarded.
+//
+// Dropped (but marked seen): authors outside the allowlist (the same gate
+// conversation comments get), the loop's own account and notes, dismissed
+// reviews, approvals, and reviews with no body unless they request changes.
+// An approval is the reviewer saying the work is done; resuming the agent to
+// "address" it would at best waste a round and at worst push a commit that
+// dismisses the approval. A bare "commented" review is just the envelope
+// GitHub wraps inline comments in, and those comments arrive on their own. A
+// body-less "changes requested" is still a verdict, so it is forwarded with a
+// pointer to the inline threads.
+func (r *Runner) filterNewReviewFeedback(items []tracker.ReviewFeedback, seen *prReviewSeen, submitted map[int64]time.Time) []tracker.ReviewFeedback {
+	bot := strings.TrimSpace(r.Repo.Config.BotUsername)
+	var out []tracker.ReviewFeedback
+	for _, it := range items {
+		if seen.has(it) {
+			continue
+		}
+		if _, settled := effectiveSubmitTime(it, submitted); !settled {
+			continue
+		}
+		seen.add(it)
+		if it.FromSelf || (bot != "" && strings.EqualFold(it.Author, bot)) || !r.loginAllowed(it.Author) {
 			continue
 		}
 		body := strings.TrimSpace(it.Body)
@@ -137,7 +168,7 @@ func filterNewReviewFeedback(items []tracker.ReviewFeedback, reviewLast, comment
 		}
 		if it.Kind == tracker.ReviewKindReview {
 			switch it.State {
-			case tracker.ReviewStatePending, tracker.ReviewStateDismissed:
+			case tracker.ReviewStateDismissed, tracker.ReviewStateApproved:
 				continue
 			}
 			if body == "" && it.State != tracker.ReviewStateChangesRequested {
@@ -148,7 +179,7 @@ func filterNewReviewFeedback(items []tracker.ReviewFeedback, reviewLast, comment
 		}
 		out = append(out, it)
 	}
-	return out, reviewMax, commentMax
+	return out
 }
 
 // writeReviewFeedbackBody appends the review section of a PR-feedback prompt.
@@ -176,26 +207,39 @@ func writeReviewFeedbackBody(sb *strings.Builder, items []tracker.ReviewFeedback
 }
 
 func reviewStateLabel(state string) string {
-	switch state {
-	case tracker.ReviewStateChangesRequested:
+	if state == tracker.ReviewStateChangesRequested {
 		return "changes requested"
-	case tracker.ReviewStateApproved:
-		return "approved"
-	default:
-		return "commented"
 	}
+	return "commented"
 }
 
-// readInt64Key reads an integer meta key, reporting whether it was set. A
-// corrupt value reads as an unset key so it is re-baselined, not trusted.
-func readInt64Key(st *meta.Store, key string) (int64, bool, error) {
-	v, ok, err := st.Get(key)
+// readPRReviewSeen loads prReviewSeenKey, reporting whether it was set. A
+// corrupt value reads as unset so the issue is re-baselined rather than
+// replaying every review.
+func readPRReviewSeen(st *meta.Store) (prReviewSeen, bool, error) {
+	var s prReviewSeen
+	v, ok, err := st.Get(prReviewSeenKey)
 	if err != nil || !ok {
-		return 0, false, err
+		return s, false, err
 	}
-	id, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if perr != nil {
-		return 0, false, nil
+	if err := json.Unmarshal([]byte(v), &s); err != nil {
+		return prReviewSeen{}, false, nil
 	}
-	return id, true, nil
+	return s, true, nil
+}
+
+func writePRReviewSeen(st *meta.Store, s prReviewSeen) error {
+	slices.Sort(s.Reviews)
+	slices.Sort(s.Comments)
+	if s.Reviews == nil {
+		s.Reviews = []int64{}
+	}
+	if s.Comments == nil {
+		s.Comments = []int64{}
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	return st.Set(prReviewSeenKey, string(b))
 }
