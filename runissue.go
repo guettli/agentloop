@@ -34,6 +34,22 @@ import (
 // ever started" apart from "the agent produced a normal failure".
 const preflightErrorKind = "worker_preflight_failed"
 
+// capabilityProbeErrorKind tags a preflight that failed on one of the repo's own
+// capability probes (Config.PreflightCommands) rather than on the worker's
+// generic checks. The probes are the same for every issue of the loop, so the
+// loop runner parks the whole loop on this kind instead of escalating each issue
+// in turn (issue #1481); the generic preflightErrorKind keeps its per-issue infra
+// routing because it also covers transient faults (a credential restore's gRPC
+// hiccup). Ends in _preflight_failed so the docs/alerting advice to alert on the
+// specific *_preflight_failed kinds of agentloop_run_failures covers it.
+const capabilityProbeErrorKind = "capability_probe_preflight_failed"
+
+// capabilityProbeError is the error runPreflightCommands returns, so the worker
+// can stage capabilityProbeErrorKind for it and nothing else.
+type capabilityProbeError struct{ msg string }
+
+func (e *capabilityProbeError) Error() string { return e.msg }
+
 // requiredBasicToolsFn returns the list of basic CLI tools workerPreflight
 // asserts on PATH. Held as a func var (not a const list) so tests running on
 // a CI runner that does not carry the full contract can swap in a shorter
@@ -475,12 +491,12 @@ func runPreflightCommands(ctx context.Context, cloneDir string, cmds []string) e
 			// A SIGKILLed probe returns "signal: killed", which hides the real
 			// cause; name the cap so the operator knows to speed the probe up or
 			// fix the environment it is waiting on.
-			return fmt.Errorf("worker preflight: capability probe %q timed out after %s\n%s",
-				c, preflightCommandTimeout, strings.TrimSpace(tailString(string(out), 2000)))
+			return &capabilityProbeError{fmt.Sprintf("worker preflight: capability probe %q timed out after %s\n%s",
+				c, preflightCommandTimeout, strings.TrimSpace(tailString(string(out), 2000)))}
 		}
 		if err != nil {
-			return fmt.Errorf("worker preflight: capability probe %q failed: %w\n%s",
-				c, err, strings.TrimSpace(tailString(string(out), 2000)))
+			return &capabilityProbeError{fmt.Sprintf("worker preflight: capability probe %q failed: %v\n%s",
+				c, err, strings.TrimSpace(tailString(string(out), 2000)))}
 		}
 	}
 	return nil
@@ -581,12 +597,18 @@ func helperBinaryPath(helper string) string {
 // writePreflightFailure writes a JSON-RPC error line to outputPath (matching
 // the shape ParseResult reads from real acpx output) plus a plain-text one-liner
 // to stderrPath. The error.data.errorKind is preflightErrorKind so #602 can
-// render "worker environment broken" distinct from "agent errored".
+// render "worker environment broken" distinct from "agent errored" — or
+// capabilityProbeErrorKind when one of the repo's own probes failed (#1481).
 func writePreflightFailure(outputPath, stderrPath string, cause error) error {
+	kind := preflightErrorKind
+	var probeErr *capabilityProbeError
+	if errors.As(cause, &probeErr) {
+		kind = capabilityProbeErrorKind
+	}
 	// stderrPath shares the run directory with outputPath; the store writes both
 	// under runDir. Routed through the seam so a grpc worker's preflight failure
 	// still reaches the leader (issue #1089).
-	return agent.WritePreflightFailure(filepath.Dir(outputPath), preflightErrorKind, cause)
+	return agent.WritePreflightFailure(filepath.Dir(outputPath), kind, cause)
 }
 
 // prepareWorkerClone materialises a PV-free (grpc-backend) worker's clone the

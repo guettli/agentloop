@@ -148,9 +148,11 @@ Several instruments exist specifically to be alerted on:
 `agentloop_issues_need_supervisor` (a per-loop gauge of open issues carrying
 the `NeedSupervisor` label), and `agentloop_reviewer_hold` (1 while the loop's
 review lane is parked because the reviewing agent cannot start — a condition
-that deliberately escalates nothing, so no other instrument moves for it).
+that deliberately escalates nothing, so no other instrument moves for it), and
+`agentloop_probe_hold` (1 while the whole loop is paused because the repo's
+capability probe keeps failing — likewise escalation-free).
 [`docs/alerting/`](alerting/) ships ready-to-load
-Prometheus rules and an Alertmanager route example for all five — the
+Prometheus rules and an Alertmanager route example for all six — the
 metric-backed alternative to the in-process shoutrrr notifier described in
 [docs/features.md](features.md#supervisor-notifications).
 

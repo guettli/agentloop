@@ -148,6 +148,10 @@ func renderCooldownChip(cd waitStateCooldown) string {
 		// release signal — a review run that starts is — so a pinned deadline
 		// would read as a promise the loop has not made (issue #1411).
 		return "🔧 paused — the reviewing agent cannot start"
+	case cooldownReasonProbeDown:
+		// No timestamp either: the backstop only schedules a re-probe; a run
+		// that passes the probes is the release signal (issue #1481).
+		return "🧪 paused — this repo's capability probe keeps failing"
 	}
 	return fmt.Sprintf("🚦 paused — Anthropic quota resumes at %s", cd.Until.UTC().Format(time.RFC3339))
 }

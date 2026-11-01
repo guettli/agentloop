@@ -68,6 +68,7 @@ receivers:
 | `AgentloopStuck` | `increase(agentloop_tick_stuck_alerted_total[…]) > 0` | stuck / credential-outage alert |
 | `AgentloopNeedsSupervisor` | `agentloop_issues_need_supervisor > 0` | NeedSupervisor alert |
 | `AgentloopReviewerDown` | `agentloop_reviewer_hold > 0` | "review agent cannot start" notification |
+| `AgentloopProbeDown` | `agentloop_probe_hold > 0` | "capability probe failing — loop paused" notification |
 
 `agentloop_reviewer_hold` is the gauge for a **parked review lane**: the
 reviewing agent cannot start at all, so the loop stopped dispatching reviews
@@ -81,6 +82,16 @@ continues meanwhile, and the lane releases itself once a review run starts.
 The per-tick `agentloop_tick_reviewer_held_total` /
 `agentloop_tick_reviewer_held_skipped_total` counters say how many issues the
 park has touched.
+
+`agentloop_probe_hold` is the same kind of gauge for a **parked loop**: the
+repo's capability probe (`preflightCommands`) failed on two runs in a row, and
+since the probe is identical for every issue of the loop, the loop stopped
+dispatching instead of letting each issue burn its infra budget and escalate
+(#1481). Again the park escalates nothing, so this is the only signal. Paging
+on it means: fix the environment the probe checks (an unreachable build engine,
+a missing SDK) or the probe itself. Issues wait at their input labels; the loop
+re-probes every 30 minutes and resumes once a run passes the probes.
+`agentloop_tick_probe_held_total` counts the runs that hit the parked probe.
 
 The one thing a metric cannot carry is the per-issue title and URL: the
 `agentloop_issues_need_supervisor` gauge is a per-loop count of OPEN labelled

@@ -123,6 +123,11 @@ type Snapshot struct {
 	ReviewerHeld        int
 	ReviewerHeldSkipped int
 
+	// ProbeHeld counts runs that failed the repo's capability probe while the
+	// loop-wide probe hold was armed (or arming), so they paused the loop
+	// instead of spending the issue's infra budget (issue #1481).
+	ProbeHeld int
+
 	// AutoMergeUnreviewed counts open, CI-green, opted-in PRs auto-merge
 	// declined because no review approval is recorded for the issue (#1411).
 	AutoMergeUnreviewed int
@@ -158,6 +163,11 @@ type Snapshot struct {
 	// no counter an operator could alert on. Pair it with the tick's
 	// reviewer_held counter, which says how many issues the park touched.
 	ReviewerHold int
+
+	// ProbeHold is 1 while the loop is parked because the repo's capability
+	// probe failed on consecutive runs (issue #1481). A gauge for ReviewerHold's
+	// reason: the park escalates nothing, so this is the only alertable signal.
+	ProbeHold int
 }
 
 // tickCounts maps each per-tick counter's instrument suffix to its value in s.
@@ -212,6 +222,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"forge_rate_limited":           int64(s.ForgeRateLimited),
 		"reviewer_held":                int64(s.ReviewerHeld),
 		"reviewer_held_skipped":        int64(s.ReviewerHeldSkipped),
+		"probe_held":                   int64(s.ProbeHeld),
 		"automerge_unreviewed":         int64(s.AutoMergeUnreviewed),
 	}
 }
@@ -247,6 +258,10 @@ type Registry struct {
 	// reviewing agent cannot start (issue #1411), recorded every tick (including
 	// zero) so the alert recovers on its own once the reviewer works again.
 	reviewerHold metric.Int64Gauge
+
+	// probeHold is 1 while the loop is parked on a failing capability probe
+	// (issue #1481), recorded every tick so the alert recovers on its own.
+	probeHold metric.Int64Gauge
 
 	// dispatchFailures / lastSuccessfulDispatch make a worker dispatch that
 	// fails BEFORE a Pod exists observable. Such a failure (missing RBAC, a
@@ -411,6 +426,7 @@ func NewRegistry() *Registry {
 
 		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Open issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
 		reviewerHold:         int64Gauge(m, "agentloop.reviewer_hold", "1 while the loop's review lane is parked because the reviewing agent cannot start at all. A parked lane escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
+		probeHold:            int64Gauge(m, "agentloop.probe_hold", "1 while the loop is parked because the repo's capability probe (preflightCommands) failed on consecutive runs. A parked loop escalates nothing by design, so this gauge is the only signal. Alert on > 0 (see docs/alerting).", ""),
 
 		dispatchFailures:       int64Counter(m, "agentloop.dispatch_failures", "Worker dispatches that failed before a Pod was created, by loop and reason (rbac_forbidden|legacy_secret|template|other). A pre-Pod failure moves no other counter, so a non-zero rate here is the only signal a loop cannot start workers at all."),
 		lastSuccessfulDispatch: int64Gauge(m, "agentloop.last_successful_dispatch_timestamp", "Unix time a worker was last successfully dispatched (Job created) for a loop. Advances only on a real dispatch (unlike tick.last_finish); alert on time() - this while the loop has open input.", "s"),
@@ -820,6 +836,7 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 		r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
 	}
 	r.reviewerHold.Record(ctx, int64(snap.ReviewerHold), loop)
+	r.probeHold.Record(ctx, int64(snap.ProbeHold), loop)
 }
 
 // RecordSweep records one completed web-UI event sweep: which sweep it was

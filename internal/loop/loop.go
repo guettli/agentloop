@@ -561,6 +561,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		if _, active, err := r.activeReviewerHold(); err == nil && active {
 			r.stats.reviewerHoldActive = 1
 		}
+		if _, active, err := r.activeProbeHold(); err == nil && active {
+			r.stats.probeHoldActive = 1
+		}
 	}()
 	// Worker-completion wake (issue #1295): append a finished chat run's reply
 	// and nothing else. Placed before the forge preflight because the repo-chat
@@ -2746,7 +2749,32 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
 		}
 	}
+	// Likewise a run that got past the capability probes ends the probe streak
+	// and releases a parked loop (issue #1481). Logged, not returned, for the
+	// same reason; the backstop re-probes anyway.
+	if probesPassed(res) {
+		if relErr := r.releaseProbeHold(ctx, issue.Number); relErr != nil {
+			slog.ErrorContext(ctx, "releasing the probe hold failed", "component", "loop",
+				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
+		}
+	}
 	if !res.Success {
+		// A failing capability probe fails every issue of the loop the same way,
+		// so from the second failure in a row it parks the loop instead of
+		// spending each issue's infra budget and escalating it (issue #1481).
+		// Routed first: the message quotes the probe's own output, which can
+		// read like an auth or quota error ("401 Unauthorized" from a registry
+		// login) and must not arm the Claude auth hold or a quota cooldown.
+		if preAgentFailureReason(res) == reasonCapabilityProbe {
+			runBranch, runErrorKind = "probe", capabilityProbeErrorKind
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			held, err := r.handleProbeFailure(ctx, p, issue, res, runDir)
+			if err != nil || held {
+				return err
+			}
+			sf := agent.StartFailure{Reason: reasonCapabilityProbe, Message: failNote(res) + stderrTail(runDir)}
+			return r.handleInfraFailure(ctx, p, issue, sf, lock.Info{}, runDir)
+		}
 		// A reviewing agent that could not start at all is a fleet-level fault,
 		// not this issue's failure: every other issue reaching review will fail
 		// the same way. Park the review lane and raise one escalation naming the
@@ -3771,6 +3799,12 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	if r.now().Before(until) {
 		r.refreshAndSummarize(ctx, issue.Number)
 		return nil // wait, in cooldown
+	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		r.refreshAndSummarize(ctx, issue.Number)
+		return nil // wait, parked on a failing capability probe (issue #1481)
 	}
 	restarted, err := r.maybeRestart(ctx, p, issue, base)
 	if err != nil {
@@ -5301,6 +5335,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI failed on PR #%d; per-issue start rate-limit exhausted.", pr.Number))
 	}
+	// Skip the clone work while a probe hold's backstop runs. The re-probe is
+	// claimed further down, after the conflict hand-off: relaunchSession does
+	// its own probeGate, and claiming here first would burn the slot (#1481).
+	if running, err := r.probeBackstopRunning(); err != nil {
+		return err
+	} else if running {
+		return nil
+	}
 
 	// Refresh the PR branch before resuming so the CI-fix agent sees any
 	// commits that landed on the base branch while CI was running. A real
@@ -5336,6 +5378,11 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		}
 		// Transient — leave attempts/counters alone and retry next tick.
 		return nil
+	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		return nil // parked on a failing capability probe (issue #1481)
 	}
 
 	prevRun := latestRunName(st)
@@ -5543,7 +5590,6 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
 		return nil
 	}
-
 	// Check the per-issue PR-feedback budget.
 	count, err := readPRFeedbackCount(st)
 	if err != nil {
@@ -5569,6 +5615,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	if !ok {
+		return nil
+	}
+	// A loop parked on a failing capability probe would only fail this relaunch
+	// on the same probe. Wait without advancing the feedback cursors, so the
+	// comments are forwarded once the loop resumes (issue #1481).
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
 		return nil
 	}
 
@@ -6480,6 +6534,14 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// prompt so the agent bases its branch on the parent's branch and
 		// opens its PR against the parent's branch instead of the configured
 		// base.
+		// The last check before dispatch, so an elapsed probe hold's single
+		// re-probe is claimed only by an issue that really starts (#1481).
+		if held, err := r.probeGate(); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: probe hold: %w", issue.Number, err))
+			continue
+		} else if held {
+			continue
+		}
 		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
 			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
 				r.noteForgeRateLimit(p.Name, issue.Number, "start issue", reset, kind)
@@ -7309,7 +7371,16 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 		if err := r.clearCooldown(); err != nil {
 			return cooldownFile{}, err
 		}
-		return cooldownFile{}, nil
+		cd = cooldownFile{}
+	}
+	// A parked capability probe pauses dispatch like a cooldown (issue #1481).
+	// The later deadline wins, so a long quota cooldown is never shortened.
+	probe, err := r.probeHoldCooldown()
+	if err != nil {
+		return cooldownFile{}, err
+	}
+	if probe.Until.After(cd.Until) {
+		return probe, nil
 	}
 	return cd, nil
 }
@@ -7322,6 +7393,9 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 func cooldownSkipReason(cd cooldownFile) string {
 	until := cd.Until.Format(time.RFC3339)
 	switch {
+	case cd.Reason == cooldownReasonProbeDown:
+		return fmt.Sprintf("loop parked by a failing capability probe — %s. Fix the environment the probe "+
+			"checks; the loop auto-resumes once a run passes the probes (re-probe at %s)", cd.Detail, until)
 	case cd.Reason == cooldownReasonAuth:
 		detail := cd.Detail
 		if detail == "" {
@@ -7486,12 +7560,22 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	cd, err := r.readCooldown()
 	if err != nil {
 		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
-		return waitStateCooldown{}
-	}
-	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
-		return waitStateCooldown{}
+		cd = cooldownFile{}
 	}
 	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+		cd = cooldownFile{}
+	}
+	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
+		cd = cooldownFile{}
+	}
+	// The chip follows the armed hold, not its backstop: a loop waiting for its
+	// re-probe is still parked.
+	if h, armed, err := r.activeProbeHold(); err != nil {
+		slog.WarnContext(ctx, "read probe hold for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
+	} else if armed && cd.Until.IsZero() {
+		cd = cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}
+	}
+	if cd.Until.IsZero() {
 		return waitStateCooldown{}
 	}
 	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason}

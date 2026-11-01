@@ -1392,8 +1392,10 @@ export interface components {
              * @description Per-repo capability probes the worker runs on the fresh clone
              *     before the agent starts (each via `sh -c`, e.g.
              *     `task analyze --help` or `dart --version`). A non-zero exit fails
-             *     the worker preflight loudly and escalates to NeedSupervisor without
-             *     burning the code/CI-fix budget, so a worker that cannot validate
+             *     the worker preflight loudly without burning the code/CI-fix
+             *     budget; a second failure in a row pauses the whole loop (nothing
+             *     is escalated; it resumes once a run passes the probes), so a
+             *     worker that cannot validate
              *     the project (missing SDK, unreachable build engine) surfaces as a
              *     fix-the-image signal at dispatch time instead of the agent running
              *     blind. Optional in a PATCH: omit to leave the current list

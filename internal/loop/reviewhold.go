@@ -241,6 +241,11 @@ func (r *Runner) reviewerRecovered(ctx context.Context, p *config.Prompt, issue 
 	if r.reviewerStartFailure(ctx, p, issue, res, runDir) {
 		return false
 	}
+	// Any other pre-agent failure (the worker preflight, a capability probe)
+	// never reached the reviewer either, so it proves nothing about it.
+	if preAgentFailureReason(res) != "" {
+		return false
+	}
 	return res.Success || !resIsEmpty(res)
 }
 
