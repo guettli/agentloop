@@ -714,9 +714,20 @@ func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string
 // path on GitHub-backed clients: If-None-Match against the stored ETag means
 // the typical revalidation is a 304 Not Modified and costs no quota (issue
 // #555). The cached verdict is replayed on 304 and replaced on 200.
+//
+// A 401 seen on any call through the underlying Client since the last
+// preflight bypasses the cache, so a token revoked mid-window is classified
+// on the next tick rather than up to accessCheckBackstop later.
 func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
+	// Any 401 since the last preflight means the cached verdict may be
+	// covering a dead token: re-probe so the loop's 401 classification sees it
+	// this tick instead of at the end of the backstop window.
+	rejected := false
+	if ar, ok := c.under.(interface{ TakeAuthRejected() bool }); ok {
+		rejected = ar.TakeAuthRejected()
+	}
 	c.accessMu.Lock()
-	if c.accessHasSeen && c.now().Sub(c.accessAt) < accessCheckBackstop {
+	if !rejected && c.accessHasSeen && c.now().Sub(c.accessAt) < accessCheckBackstop {
 		err := c.accessErr
 		c.accessMu.Unlock()
 		c.recordCache("check_write_access", true)

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -200,5 +201,34 @@ func TestErrorLogTransportUsesRequestContext(t *testing.T) {
 	}
 	if gotCtx.Value(marker{}) != "present" {
 		t.Fatal("log was emitted with a different context; span correlation would be lost")
+	}
+}
+
+// TestErrorLogTransportFlagsUnauthorized: only a 401 sets the rejected flag
+// CachedClient consults to re-run the write-access preflight.
+func TestErrorLogTransportFlagsUnauthorized(t *testing.T) {
+	captureLogs(t)
+	for _, tc := range []struct {
+		status int
+		want   bool
+	}{
+		{http.StatusOK, false},
+		{http.StatusForbidden, false},
+		{http.StatusNotFound, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusUnauthorized, true},
+	} {
+		var rejected atomic.Bool
+		rt := errorLogTransport{next: stubRT{status: tc.status}, rejected: &rejected}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet,
+			"https://api.github.com/repos/o/r/pulls", nil)
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got := rejected.Load(); got != tc.want {
+			t.Errorf("status %d: rejected = %v, want %v", tc.status, got, tc.want)
+		}
 	}
 }

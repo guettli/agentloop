@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -488,6 +489,21 @@ type Client struct {
 	tokenExpMu sync.Mutex
 	tokenExp   time.Time
 	tokenExpOK bool
+
+	// authRejected is set by the transport whenever any request through this
+	// Client is answered 401, and cleared by TakeAuthRejected. nil for Clients
+	// built by-field in tests.
+	authRejected *atomic.Bool
+}
+
+// TakeAuthRejected reports whether any request through this Client was
+// answered 401 since the previous call, and clears the flag. CachedClient uses
+// it to bypass its cached write-access verdict: that preflight is the only
+// place a 401 is classified as a forge-auth outage, and a verdict cached for
+// hours would otherwise hide a token that died mid-window behind generic
+// "loop tick failed" lines (2026-10-31: 4.5h of 401s before the first alert).
+func (c *Client) TakeAuthRejected() bool {
+	return c.authRejected != nil && c.authRejected.Swap(false)
 }
 
 // Option configures a Client built by New / NewWithToken. Options are
@@ -581,7 +597,7 @@ func ListReposForOwner(ctx context.Context, domain, token, owner string, opts ..
 	for _, opt := range opts {
 		opt(&co)
 	}
-	hc := instrumentedHTTPClient(co.observer, co.loop, "", co.credential)
+	hc := instrumentedHTTPClient(co.observer, co.loop, "", co.credential, nil)
 	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
@@ -606,7 +622,8 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 	for _, opt := range opts {
 		opt(&co)
 	}
-	hc := instrumentedHTTPClient(co.observer, co.loop, owner+"/"+repo, co.credential)
+	rejected := new(atomic.Bool)
+	hc := instrumentedHTTPClient(co.observer, co.loop, owner+"/"+repo, co.credential, rejected)
 	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
@@ -621,13 +638,14 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 	// unknown/no distinction but preserves the legacy behaviour.
 	forgeType, _ := forges.DetectForgeType(ctx, domain)
 	c := &Client{
-		forge:      forge,
-		owner:      owner,
-		repo:       repo,
-		domain:     domain,
-		token:      token,
-		forgeType:  forgeType,
-		httpClient: hc,
+		forge:        forge,
+		owner:        owner,
+		repo:         repo,
+		domain:       domain,
+		token:        token,
+		forgeType:    forgeType,
+		httpClient:   hc,
+		authRejected: rejected,
 	}
 	c.gh = newGitHubClient(token, hc)
 	if err := probeRepoHost(ctx, forge, domain, owner, repo); err != nil {
@@ -641,8 +659,9 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 // library, the go-github client and the direct REST helpers so every forge
 // call funnels through one observation point. When obs is nil the returned
 // client uses an unwrapped transport — production callers always pass a
-// registry; tests that don't care leave it nil.
-func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string) *http.Client {
+// registry; tests that don't care leave it nil. A non-nil rejected is set on
+// every 401 response (see Client.TakeAuthRejected).
+func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string, rejected *atomic.Bool) *http.Client {
 	inner := http.DefaultTransport
 	if obs != nil {
 		inner = &forgeapi.Transport{
@@ -664,7 +683,7 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string
 	// cardinality the same way it would for a metric label. forgeapi already
 	// solved this for /metrics; reusing it keeps the two views comparable.
 	return &http.Client{
-		Transport: otelhttp.NewTransport(errorLogTransport{next: inner, credential: credential},
+		Transport: otelhttp.NewTransport(errorLogTransport{next: inner, credential: credential, rejected: rejected},
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 				return r.Method + " " + forgeapi.NormalizeRoute(r.URL.Path)
 			}),
@@ -695,6 +714,8 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string
 type errorLogTransport struct {
 	next       http.RoundTripper
 	credential string
+	// rejected, when non-nil, is set on every 401 response.
+	rejected *atomic.Bool
 }
 
 func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -720,6 +741,9 @@ func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if resp == nil || resp.StatusCode < 400 {
 		return resp, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && t.rejected != nil {
+		t.rejected.Store(true)
 	}
 	// 403/404 are expected control flow throughout this codebase — an
 	// Actions-disabled repo 404s on every CI poll, a label ensure 404s on a
