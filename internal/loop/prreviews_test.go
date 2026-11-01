@@ -201,26 +201,48 @@ func TestPRReviewNoRunBaselinesEverything(t *testing.T) {
 	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
 		t.Fatalf("history must not be replayed, labels = %v", got)
 	}
+	if seen, ok, _ := readPRReviewSeen(r.store(1)); !ok || !slices.Equal(seen.Reviews, []int64{100}) {
+		t.Fatalf("seen = %+v (set=%v), want reviews [100]", seen, ok)
+	}
 }
 
-// TestPRReviewExhaustedBudgetSkipsListing: an issue whose feedback budget is
-// spent must not list its PR's reviews every tick.
-func TestPRReviewExhaustedBudgetSkipsListing(t *testing.T) {
+// TestPRReviewExhaustedBudgetBaselinesOnce: an issue whose feedback budget
+// is spent still gets its first-sight baseline — taken later, against a newer
+// run, it would swallow a review submitted while the budget was spent — but
+// once the baseline exists its PR's reviews are no longer listed every tick.
+func TestPRReviewExhaustedBudgetBaselinesOnce(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	counting := &countingReviewTracker{fakeTracker: f}
 	r := newRunner(t, f, "")
+	r.Tracker = counting
 	p := codePromptWithPRFeedback()
 	r.Repo.Prompts = []*config.Prompt{p}
 	if err := r.store(1).Set(prFeedbackAttemptsKey, strconv.Itoa(p.MaxPRFeedback)); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
-		t.Fatal(err)
+	for range 3 {
+		if err := r.pollPRFeedbackOne(context.Background(), p, *f.issues[1]); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, ok, _ := r.store(1).Get(prReviewSeenKey); ok {
-		t.Fatal("the review listing ran for an issue with no feedback budget left")
+	if _, ok, _ := r.store(1).Get(prReviewSeenKey); !ok {
+		t.Fatal("a gated issue must still be baselined")
 	}
+	if counting.calls != 1 {
+		t.Fatalf("review listings = %d, want 1 (the baseline only)", counting.calls)
+	}
+}
+
+type countingReviewTracker struct {
+	*fakeTracker
+	calls int
+}
+
+func (c *countingReviewTracker) ListPRReviewFeedback(ctx context.Context, n int) ([]tracker.ReviewFeedback, error) {
+	c.calls++
+	return c.fakeTracker.ListPRReviewFeedback(ctx, n)
 }
 
 func TestWriteReviewFeedbackBodyEmptyChangesRequested(t *testing.T) {

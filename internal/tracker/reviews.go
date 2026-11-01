@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -95,8 +96,19 @@ type reviewCacheEntry struct {
 var (
 	reviewCacheMu sync.Mutex
 	reviewCache   = map[string]reviewCacheEntry{}
-	selfLogins    = map[string]string{}
+	selfLogins    = map[string]selfLoginEntry{}
 )
+
+// selfLoginEntry is a cached GET /user result. A failed lookup is cached too
+// (login "", with a retry time), so a token that cannot call /user — an
+// Actions or App installation token answers 403 — costs one request per
+// selfLoginRetry instead of one per poll.
+type selfLoginEntry struct {
+	login      string
+	retryAfter time.Time
+}
+
+const selfLoginRetry = 15 * time.Minute
 
 func reviewCacheGet(key string) (reviewCacheEntry, bool) {
 	reviewCacheMu.Lock()
@@ -116,22 +128,29 @@ func reviewCachePut(key string, e reviewCacheEntry) {
 }
 
 // selfLogin returns the login of the account c's token belongs to, fetched
-// once per token. A failed lookup returns "" and is retried next call.
+// once per token. A failed lookup returns "" and is retried after
+// selfLoginRetry; the first failure per token is logged, because without the
+// login the loop cannot tell the bot's own inline replies from a reviewer's
+// unless Config.BotUsername names it.
 func (c *Client) selfLogin(ctx context.Context) string {
 	sum := sha256.Sum256([]byte(c.githubAPIBase() + "\x00" + c.token))
 	key := hex.EncodeToString(sum[:])
 	reviewCacheMu.Lock()
-	login, ok := selfLogins[key]
+	e, ok := selfLogins[key]
 	reviewCacheMu.Unlock()
-	if ok {
-		return login
+	if ok && (e.login != "" || time.Now().Before(e.retryAfter)) {
+		return e.login
 	}
 	login, err := c.githubAuthenticatedLogin(ctx)
 	if err != nil || login == "" {
-		return ""
+		if !ok {
+			slog.WarnContext(ctx, "cannot resolve the forge token's own login; PR review feedback from the bot itself is only filtered when botUsername is set",
+				"component", "tracker", "repo", c.owner+"/"+c.repo, "err", err)
+		}
+		login = ""
 	}
 	reviewCacheMu.Lock()
-	selfLogins[key] = login
+	selfLogins[key] = selfLoginEntry{login: login, retryAfter: time.Now().Add(selfLoginRetry)}
 	reviewCacheMu.Unlock()
 	return login
 }

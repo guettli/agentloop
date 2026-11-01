@@ -151,3 +151,27 @@ func TestListPRReviewFeedbackSkipsOtherForges(t *testing.T) {
 		t.Fatalf("got (%v, %v), want (nil, nil) without a request", got, err)
 	}
 }
+
+// TestSelfLoginFailureIsCached: a token that cannot call /user (Actions or App
+// installation tokens answer 403) must not cost a failing request per poll.
+func TestSelfLoginFailureIsCached(t *testing.T) {
+	var lookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			lookups.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	cli := &Client{owner: "o", repo: "r", token: "installation", forgeType: forges.GitHub, apiBase: srv.URL}
+	for range 3 {
+		if _, err := cli.ListPRReviewFeedback(context.Background(), 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("/user lookups = %d, want 1", got)
+	}
+}

@@ -5596,7 +5596,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	if count >= p.MaxPRFeedback {
-		return nil // budget exhausted; human must intervene
+		return r.baselinePRReviewsIfUnset(ctx, st, pr) // budget exhausted; human must intervene
 	}
 	// Per-issue cost cap: stop resuming to forward PR feedback once the issue's
 	// cumulative spend has reached the cap. Like the budget-exhausted case above
@@ -5606,7 +5606,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if reached, _, err := r.costCapReached(n); err != nil {
 		return err
 	} else if reached {
-		return nil
+		return r.baselinePRReviewsIfUnset(ctx, st, pr)
 	}
 	// Submitted reviews and inline review comments are neither PR nor issue
 	// comments on the forge, so a "Request changes" review never reached the

@@ -105,6 +105,22 @@ func (r *Runner) pollPRReviews(ctx context.Context, st *meta.Store, prNumber int
 	return out, nil
 }
 
+// baselinePRReviewsIfUnset writes the first-sight baseline for an issue whose
+// resume is gated (feedback budget or cost cap) without listing its reviews
+// on every later tick. Without it the baseline would be taken only once the
+// gate lifts — against a newer latest run — and would swallow a review that
+// arrived while the gate was closed.
+func (r *Runner) baselinePRReviewsIfUnset(ctx context.Context, st *meta.Store, pr *tracker.PR) error {
+	if pr == nil {
+		return nil
+	}
+	if _, ok, err := readPRReviewSeen(st); err != nil || ok {
+		return err
+	}
+	_, err := r.pollPRReviews(ctx, st, pr.Number)
+	return err
+}
+
 // reviewSubmitTimes maps each submitted review's ID to its submit time.
 // Pending reviews have none and are left out.
 func reviewSubmitTimes(items []tracker.ReviewFeedback) map[int64]time.Time {
