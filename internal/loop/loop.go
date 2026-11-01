@@ -3800,6 +3800,12 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 		r.refreshAndSummarize(ctx, issue.Number)
 		return nil // wait, in cooldown
 	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		r.refreshAndSummarize(ctx, issue.Number)
+		return nil // wait, parked on a failing capability probe (issue #1481)
+	}
 	restarted, err := r.maybeRestart(ctx, p, issue, base)
 	if err != nil {
 		return err
@@ -5329,6 +5335,11 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI failed on PR #%d; per-issue start rate-limit exhausted.", pr.Number))
 	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		return nil // parked on a failing capability probe (issue #1481)
+	}
 
 	// Refresh the PR branch before resuming so the CI-fix agent sees any
 	// commits that landed on the base branch while CI was running. A real
@@ -5571,15 +5582,6 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
 		return nil
 	}
-	// A loop parked on a failing capability probe would only fail this relaunch
-	// on the same probe. Wait without advancing the feedback cursors, so the
-	// comments are forwarded once the loop resumes (issue #1481).
-	if held, err := r.probeHoldGates(); err != nil {
-		return err
-	} else if held {
-		return nil
-	}
-
 	// Check the per-issue PR-feedback budget.
 	count, err := readPRFeedbackCount(st)
 	if err != nil {
@@ -5605,6 +5607,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	if !ok {
+		return nil
+	}
+	// A loop parked on a failing capability probe would only fail this relaunch
+	// on the same probe. Wait without advancing the feedback cursors, so the
+	// comments are forwarded once the loop resumes (issue #1481).
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
 		return nil
 	}
 
@@ -6516,6 +6526,14 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// prompt so the agent bases its branch on the parent's branch and
 		// opens its PR against the parent's branch instead of the configured
 		// base.
+		// The last check before dispatch, so an elapsed probe hold's single
+		// re-probe is claimed only by an issue that really starts (#1481).
+		if held, err := r.probeGate(); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: probe hold: %w", issue.Number, err))
+			continue
+		} else if held {
+			continue
+		}
 		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
 			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
 				r.noteForgeRateLimit(p.Name, issue.Number, "start issue", reset, kind)
@@ -6548,10 +6566,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	if err != nil {
 		return false, "", false, err
 	}
-	// A parked probe whose backstop elapsed admits exactly one re-probe: the
-	// first issue that is otherwise eligible claims it below (issue #1481).
-	reprobe := cd.Reason == cooldownReasonProbeDown && cd.probeReprobeDue
-	if r.now().Before(cd.Until) && !reprobe {
+	if r.now().Before(cd.Until) {
 		return false, cooldownSkipReason(cd), true, nil
 	}
 	// Honour the per-issue infra-retry backoff window: an issue that just hit
@@ -6575,11 +6590,6 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	}
 	if !ok {
 		return false, "per-issue rate limit reached", false, nil
-	}
-	if reprobe {
-		if err := r.claimProbeReprobe(); err != nil {
-			return false, "", false, err
-		}
 	}
 	return true, "", false, nil
 }
@@ -7245,11 +7255,6 @@ type cooldownFile struct {
 	Until  time.Time `json:"until"`
 	Reason string    `json:"reason,omitempty"`
 
-	// probeReprobeDue marks the synthetic probe-hold cooldown whose backstop
-	// elapsed: dispatch stays gated, except for the single re-probe eligible()
-	// hands out. Never persisted (cooldown.json never holds a probe hold).
-	probeReprobeDue bool
-
 	// Creds fingerprints the Claude OAuth token that was on disk when an
 	// auth hold was recorded (see setAuthCooldown). The hold releases when
 	// the fingerprint changes, which is the only reliable evidence that
@@ -7555,10 +7560,12 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
 		cd = cooldownFile{}
 	}
-	if probe, err := r.probeHoldCooldown(); err != nil {
+	// The chip follows the armed hold, not its backstop: a loop waiting for its
+	// re-probe is still parked.
+	if h, armed, err := r.activeProbeHold(); err != nil {
 		slog.WarnContext(ctx, "read probe hold for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
-	} else if probe.Until.After(cd.Until) {
-		cd = probe
+	} else if armed && cd.Until.IsZero() {
+		cd = cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}
 	}
 	if cd.Until.IsZero() {
 		return waitStateCooldown{}

@@ -215,7 +215,7 @@ func (r *Runner) handleBodyMention(ctx context.Context, issue forges.Issue, botL
 	if strings.TrimSpace(stored) == current {
 		return nil // already handled this body
 	}
-	if held, err := r.probeHoldGates(); err != nil {
+	if held, err := r.probeGate(); err != nil {
 		return err
 	} else if held {
 		return nil // parked on a failing capability probe; answer once it resumes
@@ -283,7 +283,7 @@ func (r *Runner) actOnNewMentions(ctx context.Context, n int, surface string, is
 	// While the loop is parked on a failing capability probe the answer run
 	// would only fail that probe. Return before the cursor advances, so the
 	// mention is answered once the loop resumes (issue #1481).
-	if held, err := r.probeHoldGates(); err != nil {
+	if held, err := r.probeGate(); err != nil {
 		return err
 	} else if held {
 		return nil

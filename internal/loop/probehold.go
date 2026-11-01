@@ -43,11 +43,8 @@ const probeHoldThreshold = 2
 // reviewerHoldBackstop and authHoldBackstop.
 const probeHoldBackstop = 30 * time.Minute
 
-// probeHoldStaleAfter ends a streak nobody refreshed. An armed hold re-probes
-// every backstop, so its LastFailureAt never gets this old while the fault
-// persists; an older record only means nothing ran since, and a fresh failure
-// must start a new streak — and a new, announced episode — instead of re-arming
-// a park someone may have fixed days ago.
+// probeHoldStaleAfter ends an unarmed streak nobody refreshed: one failure long
+// ago and one now are not "two in a row", so the fresh one starts over at one.
 const probeHoldStaleAfter = 2 * probeHoldBackstop
 
 // probeHoldNotifiedKey is the per-issue meta key recording which probe-hold
@@ -118,7 +115,7 @@ func (r *Runner) writeProbeHold(h probeHoldFile) error {
 
 // activeProbeHold returns the hold when it is armed. An armed hold stays in
 // effect after its backstop elapses — that only makes one re-probe due (see
-// probeHoldCooldown) — until a run passes the probes and releases it.
+// probeGate) — until a run passes the probes and releases it.
 func (r *Runner) activeProbeHold() (probeHoldFile, bool, error) {
 	h, err := r.readProbeHold()
 	if err != nil {
@@ -127,54 +124,50 @@ func (r *Runner) activeProbeHold() (probeHoldFile, bool, error) {
 	return h, !h.ArmedAt.IsZero(), nil
 }
 
-// probeHoldCooldown is the armed hold as the synthetic cooldown getCooldownFile
-// merges in, or the zero value. Expressing the park as a cooldown makes every
-// path that already waits out a cooldown before dispatching a worker — start's
-// eligibility, the CI-fix and conflict-fix relaunches, the restart retry — wait
-// it out too, without a second gate at each of them. Every one of those runs
-// would execute the same probes and fail the same way.
-//
-// Once the backstop elapses the cooldown stays in force (Until is pushed a
-// backstop ahead) but is marked probeReprobeDue: eligible() then admits a
-// single issue and claims the slot, so a re-probe costs one worker rather than
-// a burst of Concurrency fresh runs plus every pending CI-fix and conflict-fix
-// relaunch spending its budget on the same failing probe.
+// probeHoldCooldown is the hold, while its backstop runs, as the synthetic
+// cooldown getCooldownFile merges in; the zero value otherwise. Expressing the
+// park as a cooldown makes every path that already waits out a cooldown —
+// start's eligibility (with a loop-level skip reason), the CI-fix and
+// conflict-fix relaunches, the restart retry — wait it out too. Once the
+// backstop elapses the cooldown lifts and probeGate takes over, so a quota or
+// auth cooldown is judged on its own again.
 func (r *Runner) probeHoldCooldown() (cooldownFile, error) {
 	h, armed, err := r.activeProbeHold()
-	if err != nil || !armed {
+	if err != nil || !armed || !r.now().Before(h.Until) {
 		return cooldownFile{}, err
 	}
-	if r.now().Before(h.Until) {
-		return cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}, nil
+	return cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}, nil
+}
+
+// probeGate is called by every lane immediately before it dispatches a worker
+// (after its own budget, rate-limit and dependency checks), and reports whether
+// the dispatch must wait. Every lane would run the same failing probes:
+//
+//   - no armed hold: dispatch;
+//   - armed, backstop running: wait — the lane's work is still there next tick;
+//   - armed, backstop elapsed: this dispatch is the one re-probe. It claims the
+//     slot by moving the backstop forward, so every other lane waits again.
+//
+// Claiming here rather than in eligible() means any lane can carry the
+// re-probe — a loop with only CI-fix or PR-feedback work still recovers — and
+// a candidate that is skipped later (unmet dependencies, a full lane) cannot
+// burn the slot. A re-probe that fails re-arms the hold; one that passes the
+// probes releases it when the run finishes.
+func (r *Runner) probeGate() (bool, error) {
+	h, armed, err := r.activeProbeHold()
+	if err != nil || !armed {
+		return false, err
 	}
-	return cooldownFile{Until: r.now().Add(probeHoldBackstop), Reason: cooldownReasonProbeDown,
-		Detail: h.Detail, probeReprobeDue: true}, nil
-}
-
-// probeHoldGates reports whether the armed hold must stop a dispatch path that
-// does not go through the cooldown (PR-feedback relaunches, mention answers).
-// Such a path just waits: what it would have acted on is still there next tick.
-func (r *Runner) probeHoldGates() (bool, error) {
-	_, armed, err := r.activeProbeHold()
-	return armed, err
-}
-
-// claimProbeReprobe hands out the single re-probe of an elapsed hold by moving
-// its backstop forward, so every further eligibility check sees an active hold
-// again. If the claiming issue is not dispatched after all (the lane is full),
-// the next re-probe simply comes one backstop later.
-func (r *Runner) claimProbeReprobe() error {
-	h, err := r.readProbeHold()
-	if err != nil {
-		return err
+	if r.now().Before(h.Until) {
+		return true, nil
 	}
 	h.Until = r.now().Add(probeHoldBackstop)
 	if err := r.writeProbeHold(h); err != nil {
-		return err
+		return true, err
 	}
 	slog.InfoContext(context.Background(), "loop parked on a failing capability probe; dispatching one re-probe",
 		"component", "loop", "loop", r.Repo.Name, "cause", h.Detail)
-	return nil
+	return false, nil
 }
 
 // handleProbeFailure routes a run whose worker failed one of the repo's
@@ -192,7 +185,9 @@ func (r *Runner) handleProbeFailure(ctx context.Context, p *config.Prompt, issue
 	if err != nil {
 		return false, err
 	}
-	if !prev.LastFailureAt.IsZero() && r.now().Sub(prev.LastFailureAt) > probeHoldStaleAfter {
+	// Only an unarmed streak goes stale. An armed hold ends only when a run
+	// passes the probes; resetting it on a failure would open the gate.
+	if prev.ArmedAt.IsZero() && !prev.LastFailureAt.IsZero() && r.now().Sub(prev.LastFailureAt) > probeHoldStaleAfter {
 		prev = probeHoldFile{}
 	}
 	detail := holdDetail(res.ErrorMessage)

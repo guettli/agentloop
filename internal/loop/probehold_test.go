@@ -198,34 +198,31 @@ func TestRunPastTheProbesReleasesTheHold(t *testing.T) {
 	}
 }
 
-// After the backstop elapses exactly one issue may re-probe; everything else
-// stays gated, so a re-probe costs one worker rather than a burst.
+// After the backstop elapses exactly one dispatch — from whichever lane gets
+// there first — is the re-probe; every later one waits again. The cooldown lifts
+// meanwhile, so a quota or auth cooldown is judged on its own.
 func TestElapsedProbeHoldAdmitsASingleReprobe(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan")
-	f.add(2, "guettli", "open", "loop/plan")
 	r := newRunner(t, f, "")
 	if err := r.writeProbeHold(probeHoldFile{Failures: 2, Until: now().Add(-time.Minute),
 		ArmedAt: now().Add(-time.Hour), LastFailureAt: now().Add(-31 * time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	// Paths outside start() stay gated while the re-probe is due.
-	if until, err := r.getCooldown(); err != nil || !now().Before(until) {
-		t.Fatalf("an elapsed hold must keep gating relaunches, getCooldown = %v err=%v", until, err)
+	// CI-fix and conflict-fix relaunches gate on getCooldown; it must let them
+	// reach probeGate, so a loop with only that kind of work still re-probes.
+	if cd, err := r.getCooldownFile(); err != nil || cd.Reason == cooldownReasonProbeDown {
+		t.Fatalf("an elapsed hold must not mask the real cooldown state, got %+v err=%v", cd, err)
 	}
-	ok1, _, _, err := r.eligible(*f.issues[1])
-	if err != nil {
-		t.Fatal(err)
+	held, err := r.probeGate()
+	if err != nil || held {
+		t.Fatalf("the first dispatch must get the re-probe, held=%v err=%v", held, err)
 	}
-	ok2, reason, loopLevel, err := r.eligible(*f.issues[2])
-	if err != nil {
-		t.Fatal(err)
+	held, err = r.probeGate()
+	if err != nil || !held {
+		t.Fatalf("a second dispatch must wait for the re-probe, held=%v err=%v", held, err)
 	}
-	if !ok1 {
-		t.Fatal("the first eligible issue must get the re-probe")
-	}
-	if ok2 || !loopLevel || !strings.Contains(reason, "capability probe") {
-		t.Fatalf("the second issue must stay parked, got (%v, %q, loopLevel=%v)", ok2, reason, loopLevel)
+	if cd, err := r.getCooldownFile(); err != nil || cd.Reason != cooldownReasonProbeDown {
+		t.Fatalf("the claimed re-probe must gate the cooldown paths again, got %+v err=%v", cd, err)
 	}
 }
 
@@ -269,27 +266,42 @@ func TestProbeFailureWithAuthLikeOutputDoesNotArmTheAuthHold(t *testing.T) {
 	}
 }
 
-// A streak nobody refreshed for a long time is not the same fault any more: a
-// fresh failure starts over instead of re-arming the old park silently.
-func TestStaleProbeStreakStartsOver(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-process")
-	r := newRunner(t, f, "")
-	r.Dispatcher = &infraTestDispatcher{}
-	if err := r.writeProbeHold(probeHoldFile{Failures: 5, Until: now().Add(-48 * time.Hour),
-		ArmedAt: now().Add(-50 * time.Hour), LastFailureAt: now().Add(-48 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	stageProbeFailure(t, r, 1)
-	if err := r.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	h, err := r.readProbeHold()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.Failures != 1 || !h.ArmedAt.IsZero() {
-		t.Fatalf("a stale streak must restart at one, unarmed; got %+v", h)
+// An unarmed streak nobody refreshed is not "two in a row": a fresh failure
+// starts over at one. An armed hold never goes stale that way — resetting it on
+// a failure would open the gate to a burst into the still-failing probe.
+func TestStaleProbeStreak(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		prev         probeHoldFile
+		wantFailures int
+		wantArmed    bool
+	}{
+		{"stale unarmed streak starts over",
+			probeHoldFile{Failures: 1, LastFailureAt: now().Add(-48 * time.Hour)}, 1, false},
+		{"stale armed hold stays armed",
+			probeHoldFile{Failures: 5, Until: now().Add(-48 * time.Hour), ArmedAt: now().Add(-50 * time.Hour),
+				LastFailureAt: now().Add(-48 * time.Hour)}, 6, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.add(1, "guettli", "open", "loop/plan-in-process")
+			r := newRunner(t, f, "")
+			r.Dispatcher = &infraTestDispatcher{}
+			if err := r.writeProbeHold(tc.prev); err != nil {
+				t.Fatal(err)
+			}
+			stageProbeFailure(t, r, 1)
+			if err := r.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			h, err := r.readProbeHold()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Failures != tc.wantFailures || h.ArmedAt.IsZero() == tc.wantArmed {
+				t.Fatalf("got %+v, want failures=%d armed=%v", h, tc.wantFailures, tc.wantArmed)
+			}
+		})
 	}
 }
 
@@ -303,7 +315,8 @@ func TestProbesPassed(t *testing.T) {
 		{"agent failure", agent.Result{ErrorKind: "api_error", ErrorMessage: "boom"}, true},
 		{"session setup after the probes", agent.Result{ErrorKind: agent.EnsureSessionErrorKind, ErrorMessage: "x"}, true},
 		{"probe failure", agent.Result{ErrorKind: capabilityProbeErrorKind, ErrorMessage: "x"}, false},
-		// The generic checks run before the probes, so this proves nothing.
+		// The worker stages this kind before and after the probes, so it
+		// cannot say whether they ran.
 		{"generic preflight failure", agent.Result{ErrorKind: workerPreflightErrorKind, ErrorMessage: "x"}, false},
 		{"empty result", agent.Result{}, false},
 	} {

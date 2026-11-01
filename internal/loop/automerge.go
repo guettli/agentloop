@@ -638,6 +638,11 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 			"agentloop: %s on PR #%d; per-issue start rate-limit exhausted.",
 			spec.budgetLabel, pr.Number))
 	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		return nil // parked on a failing capability probe (issue #1481)
+	}
 
 	// The clone may have been cleaned up by the OutputLabel transition;
 	// rebuild it from the shared cache before resuming. The PR's resolved
