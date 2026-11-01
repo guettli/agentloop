@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -226,5 +227,46 @@ func TestCheckRepoWriteAccessCachedTransientNotCached(t *testing.T) {
 	}
 	if under.checkAccessCalls != 3 {
 		t.Fatalf("transient errors must not be cached; underlying calls = %d, want 3", under.checkAccessCalls)
+	}
+}
+
+// rejectingTracker is a countingTracker that reports a 401 seen since the
+// last preflight, the way Client.TakeAuthRejected does.
+type rejectingTracker struct {
+	*countingTracker
+	rejected bool
+}
+
+func (r *rejectingTracker) TakeAuthRejected() bool {
+	was := r.rejected
+	r.rejected = false
+	return was
+}
+
+// TestCheckRepoWriteAccessCachedBypassedAfter401 covers the 2026-10-31 outage:
+// the token died while a success verdict was cached, and every tick failed on
+// a generic 401 for 4.5h before the preflight re-probed and raised the
+// forge-auth alert. A 401 on any call must make the next preflight re-probe.
+func TestCheckRepoWriteAccessCachedBypassedAfter401(t *testing.T) {
+	_, _, m := cachedTestClient(t)
+	under := &rejectingTracker{countingTracker: newCountingTracker()}
+	c := NewCachedClient(under, m)
+	if err := c.CheckRepoWriteAccess(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckRepoWriteAccess(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if under.checkAccessCalls != 1 {
+		t.Fatalf("success verdict should be cached; underlying calls = %d, want 1", under.checkAccessCalls)
+	}
+
+	under.rejected = true
+	under.checkAccessErr = fmt.Errorf("get repo: %w", ErrForgeAuth)
+	if authFail, _ := IsAuthFailure(c.CheckRepoWriteAccess(context.Background())); !authFail {
+		t.Fatal("a 401 since the last preflight must re-probe and surface the auth failure")
+	}
+	if under.checkAccessCalls != 2 {
+		t.Fatalf("underlying calls = %d, want 2", under.checkAccessCalls)
 	}
 }
