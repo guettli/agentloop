@@ -5587,7 +5587,17 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 
 	prNewComments, prMaxID := filterNewFeedbackComments(prComments, prLastID, r.loginAllowed)
 	issueNewComments, issueMaxID := filterNewFeedbackComments(issueComments, issueLastID, r.loginAllowed)
-	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
+	// Submitted reviews and inline review comments are neither PR nor issue
+	// comments on the forge, so a "Request changes" review never reached the
+	// agent through the two lists above (issue #1432).
+	var reviews prReviewFeedback
+	if pr != nil {
+		reviews, err = r.pollPRReviews(ctx, st, pr.Number)
+		if err != nil {
+			return err
+		}
+	}
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 {
 		return nil
 	}
 	// Check the per-issue PR-feedback budget.
@@ -5664,7 +5674,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 	currRun := filepath.Base(runDir)
 
-	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments)
+	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments, reviews.fresh)
 	promptPath, err := writeRunPrompt(runDir, body, issue)
 	if err != nil {
 		return err
@@ -5710,6 +5720,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 	if err := st.Set(issueFeedbackLastIDKey, strconv.FormatInt(issueMaxID, 10)); err != nil {
 		return err
+	}
+	if reviews.hasListing {
+		if err := st.Set(prReviewLastIDKey, strconv.FormatInt(reviews.reviewMax, 10)); err != nil {
+			return err
+		}
+		if err := st.Set(prReviewCommentLastIDKey, strconv.FormatInt(reviews.commentMax, 10)); err != nil {
+			return err
+		}
 	}
 	next := count + 1
 	if err := st.Set(prFeedbackAttemptsKey, strconv.Itoa(next)); err != nil {
@@ -5779,7 +5797,7 @@ func filterNewFeedbackComments(comments []forges.Comment, lastID int64, allowed 
 // "on the issue") so the agent can tell where the maintainer left each note.
 // pr may be nil — plan prompts no longer have a PR, so only issue comments
 // are forwarded.
-func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComments []forges.Comment) string {
+func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComments []forges.Comment, reviews []tracker.ReviewFeedback) string {
 	var sb strings.Builder
 	prSourceLabel := "the pull request"
 	if p.UpdateIssueBody {
@@ -5798,7 +5816,7 @@ func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComm
 			pr.HTMLURL, pr.Head)
 	}
 	i := 0
-	total := len(prComments) + len(issueComments)
+	total := len(prComments) + len(issueComments) + len(reviews)
 	for _, c := range prComments {
 		i++
 		fmt.Fprintf(&sb, "### Comment %d by @%s (on %s)\n\n%s\n", i, c.Author.Login, prSourceLabel, c.Body)
@@ -5813,6 +5831,7 @@ func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComm
 			sb.WriteString("\n")
 		}
 	}
+	writeReviewFeedbackBody(&sb, reviews, i, total)
 	return sb.String()
 }
 

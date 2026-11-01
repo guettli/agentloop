@@ -494,6 +494,9 @@ type Client struct {
 	// Client is answered 401, and cleared by TakeAuthRejected. nil for Clients
 	// built by-field in tests.
 	authRejected *atomic.Bool
+
+	// reviews caches the conditional-request state of ListPRReviewFeedback.
+	reviews reviewCache
 }
 
 // TakeAuthRejected reports whether any request through this Client was
