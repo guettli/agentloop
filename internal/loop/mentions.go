@@ -215,6 +215,11 @@ func (r *Runner) handleBodyMention(ctx context.Context, issue forges.Issue, botL
 	if strings.TrimSpace(stored) == current {
 		return nil // already handled this body
 	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		return nil // parked on a failing capability probe; answer once it resumes
+	}
 	synthetic := forges.Comment{
 		ID:      0, // body mentions have no real ID; not used with lastID tracking
 		Body:    body,
@@ -273,6 +278,14 @@ func (r *Runner) actOnNewMentions(ctx context.Context, n int, surface string, is
 		if maxID > lastID {
 			return st.Set(mentionLastIDKey, strconv.FormatInt(maxID, 10))
 		}
+		return nil
+	}
+	// While the loop is parked on a failing capability probe the answer run
+	// would only fail that probe. Return before the cursor advances, so the
+	// mention is answered once the loop resumes (issue #1481).
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
 		return nil
 	}
 	// Sort by ID ascending so we act on the oldest first; a slice returned

@@ -98,3 +98,24 @@ groups:
             escalated. Fix the reviewing agent (its credentials, its model id, or
             the prompt's tool:) — the lane releases itself once a review run
             starts. Coding is unaffected.
+
+      # Probe down: the whole loop is paused because the repo's capability probe
+      # (preflightCommands) failed on consecutive runs. Like the reviewer hold it
+      # escalates nothing — the probe is the same for every issue, so one fault
+      # is raised once instead of as one NeedSupervisor per issue (#1481) — which
+      # makes this gauge the ONLY signal. It releases itself once a run passes
+      # the probes (re-probed every 30 minutes).
+      - alert: AgentloopProbeDown
+        expr: agentloop_probe_hold > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "loop {{ $labels.loop }} is paused — its capability probe keeps failing"
+          description: >-
+            No worker is dispatched on loop {{ $labels.loop }}: the repo's
+            capability probe (preflightCommands) failed on consecutive runs, so
+            the loop parked instead of escalating each issue. Issues wait at
+            their input labels and nothing is escalated. Fix the environment the
+            probe checks (or the probe itself) — the loop resumes on its own once
+            a run passes the probes.

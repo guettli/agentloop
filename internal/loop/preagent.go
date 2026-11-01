@@ -14,6 +14,12 @@ const (
 	// unchanged by the generalisation below.
 	reasonPreflight = "preflight"
 
+	// reasonCapabilityProbe is one of the repo's own capability probes
+	// (Config.PreflightCommands) failing in the worker preflight. Split from
+	// reasonPreflight because it is deterministic per loop: the same probes run
+	// for every issue, so it arms the loop-wide probe hold (issue #1481).
+	reasonCapabilityProbe = "capability-probe"
+
 	// reasonSessionSetup is `acpx <agent> sessions ensure` failing or exceeding
 	// agent.ensureSessionTimeout — the model binds at session creation, so a
 	// cold container or a provider retry loop happens inside that bound.
@@ -38,6 +44,8 @@ func preAgentFailureReason(res agent.Result) string {
 	switch res.ErrorKind {
 	case workerPreflightErrorKind:
 		return reasonPreflight
+	case capabilityProbeErrorKind:
+		return reasonCapabilityProbe
 	case agent.EnsureSessionErrorKind:
 		return reasonSessionSetup
 	case agent.WorkspaceSetupErrorKind:
@@ -55,7 +63,7 @@ func preAgentFailureReason(res agent.Result) string {
 // looking at the cluster for a fault that was in the session setup.
 func infraNoteSubject(sf agent.StartFailure) string {
 	switch sf.Reason {
-	case reasonSessionSetup, reasonWorkspaceSetup, reasonQueueDirPreflight:
+	case reasonSessionSetup, reasonWorkspaceSetup, reasonQueueDirPreflight, reasonCapabilityProbe:
 		return "the run failed before the agent started"
 	}
 	return "worker Pod failed to start"
