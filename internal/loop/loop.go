@@ -2753,12 +2753,28 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// and releases a parked loop (issue #1481). Logged, not returned, for the
 	// same reason; the backstop re-probes anyway.
 	if probesPassed(res) {
-		if relErr := r.releaseProbeHold(ctx); relErr != nil {
+		if relErr := r.releaseProbeHold(ctx, issue.Number); relErr != nil {
 			slog.ErrorContext(ctx, "releasing the probe hold failed", "component", "loop",
 				"loop", r.Repo.Name, "issue", issue.Number, "err", relErr)
 		}
 	}
 	if !res.Success {
+		// A failing capability probe fails every issue of the loop the same way,
+		// so from the second failure in a row it parks the loop instead of
+		// spending each issue's infra budget and escalating it (issue #1481).
+		// Routed first: the message quotes the probe's own output, which can
+		// read like an auth or quota error ("401 Unauthorized" from a registry
+		// login) and must not arm the Claude auth hold or a quota cooldown.
+		if preAgentFailureReason(res) == reasonCapabilityProbe {
+			runBranch, runErrorKind = "probe", capabilityProbeErrorKind
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			held, err := r.handleProbeFailure(ctx, p, issue, res, runDir)
+			if err != nil || held {
+				return err
+			}
+			sf := agent.StartFailure{Reason: reasonCapabilityProbe, Message: failNote(res) + stderrTail(runDir)}
+			return r.handleInfraFailure(ctx, p, issue, sf, lock.Info{}, runDir)
+		}
 		// A reviewing agent that could not start at all is a fleet-level fault,
 		// not this issue's failure: every other issue reaching review will fail
 		// the same way. Park the review lane and raise one escalation naming the
@@ -2874,19 +2890,6 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
-		// A failing capability probe fails every issue of the loop the same way,
-		// so from the second failure in a row it parks the loop instead of
-		// spending each issue's infra budget and escalating it (issue #1481).
-		if preAgentFailureReason(res) == reasonCapabilityProbe {
-			held, err := r.handleProbeFailure(ctx, p, issue, res, runDir)
-			if err != nil {
-				return err
-			}
-			if held {
-				runBranch, runErrorKind = "probe-hold", capabilityProbeErrorKind
-				return nil
-			}
-		}
 		// A run that failed before the agent was prompted is an infrastructure
 		// failure, not an agent crash, so it is routed to the infra handler
 		// instead of the restart budget (issue #1366):
@@ -5568,6 +5571,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
 		return nil
 	}
+	// A loop parked on a failing capability probe would only fail this relaunch
+	// on the same probe. Wait without advancing the feedback cursors, so the
+	// comments are forwarded once the loop resumes (issue #1481).
+	if held, err := r.probeHoldGates(); err != nil {
+		return err
+	} else if held {
+		return nil
+	}
 
 	// Check the per-issue PR-feedback budget.
 	count, err := readPRFeedbackCount(st)
@@ -6537,7 +6548,10 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	if err != nil {
 		return false, "", false, err
 	}
-	if r.now().Before(cd.Until) {
+	// A parked probe whose backstop elapsed admits exactly one re-probe: the
+	// first issue that is otherwise eligible claims it below (issue #1481).
+	reprobe := cd.Reason == cooldownReasonProbeDown && cd.probeReprobeDue
+	if r.now().Before(cd.Until) && !reprobe {
 		return false, cooldownSkipReason(cd), true, nil
 	}
 	// Honour the per-issue infra-retry backoff window: an issue that just hit
@@ -6561,6 +6575,11 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	}
 	if !ok {
 		return false, "per-issue rate limit reached", false, nil
+	}
+	if reprobe {
+		if err := r.claimProbeReprobe(); err != nil {
+			return false, "", false, err
+		}
 	}
 	return true, "", false, nil
 }
@@ -7226,6 +7245,11 @@ type cooldownFile struct {
 	Until  time.Time `json:"until"`
 	Reason string    `json:"reason,omitempty"`
 
+	// probeReprobeDue marks the synthetic probe-hold cooldown whose backstop
+	// elapsed: dispatch stays gated, except for the single re-probe eligible()
+	// hands out. Never persisted (cooldown.json never holds a probe hold).
+	probeReprobeDue bool
+
 	// Creds fingerprints the Claude OAuth token that was on disk when an
 	// auth hold was recorded (see setAuthCooldown). The hold releases when
 	// the fingerprint changes, which is the only reliable evidence that
@@ -7523,7 +7547,7 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	cd, err := r.readCooldown()
 	if err != nil {
 		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
-		return waitStateCooldown{}
+		cd = cooldownFile{}
 	}
 	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
 		cd = cooldownFile{}

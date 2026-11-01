@@ -43,6 +43,13 @@ const probeHoldThreshold = 2
 // reviewerHoldBackstop and authHoldBackstop.
 const probeHoldBackstop = 30 * time.Minute
 
+// probeHoldStaleAfter ends a streak nobody refreshed. An armed hold re-probes
+// every backstop, so its LastFailureAt never gets this old while the fault
+// persists; an older record only means nothing ran since, and a fresh failure
+// must start a new streak — and a new, announced episode — instead of re-arming
+// a park someone may have fixed days ago.
+const probeHoldStaleAfter = 2 * probeHoldBackstop
+
 // probeHoldNotifiedKey is the per-issue meta key recording which probe-hold
 // episode this issue has already been told about — reviewerHoldNotifiedKey's
 // idempotency rule (#799), applied to this hold. The value is probeHoldEpisodeKey,
@@ -72,6 +79,11 @@ type probeHoldFile struct {
 	// ArmedAt is when the current episode was armed, preserved across re-arms;
 	// zero until the hold arms for the first time.
 	ArmedAt time.Time `json:"armedAt,omitzero"`
+
+	// LastFailureAt is when the latest probe failure was recorded. Only a run
+	// dispatched after it can release the hold: a run that started before the
+	// environment broke passed its probes back then, which says nothing now.
+	LastFailureAt time.Time `json:"lastFailureAt,omitzero"`
 }
 
 func (r *Runner) probeHoldPath() string {
@@ -104,32 +116,65 @@ func (r *Runner) writeProbeHold(h probeHoldFile) error {
 	return os.WriteFile(r.probeHoldPath(), data, 0o644)
 }
 
-// activeProbeHold returns the hold when it is armed and its backstop has not
-// elapsed. An elapsed hold reads as inactive WITHOUT clearing the file, so the
-// re-probe's failure is recognised as the same episode and stays silent.
+// activeProbeHold returns the hold when it is armed. An armed hold stays in
+// effect after its backstop elapses — that only makes one re-probe due (see
+// probeHoldCooldown) — until a run passes the probes and releases it.
 func (r *Runner) activeProbeHold() (probeHoldFile, bool, error) {
 	h, err := r.readProbeHold()
 	if err != nil {
 		return probeHoldFile{}, false, err
 	}
-	if h.Until.IsZero() || !r.now().Before(h.Until) {
-		return h, false, nil
-	}
-	return h, true, nil
+	return h, !h.ArmedAt.IsZero(), nil
 }
 
-// probeHoldCooldown is the active hold as the synthetic cooldown getCooldownFile
+// probeHoldCooldown is the armed hold as the synthetic cooldown getCooldownFile
 // merges in, or the zero value. Expressing the park as a cooldown makes every
 // path that already waits out a cooldown before dispatching a worker — start's
 // eligibility, the CI-fix and conflict-fix relaunches, the restart retry — wait
 // it out too, without a second gate at each of them. Every one of those runs
 // would execute the same probes and fail the same way.
+//
+// Once the backstop elapses the cooldown stays in force (Until is pushed a
+// backstop ahead) but is marked probeReprobeDue: eligible() then admits a
+// single issue and claims the slot, so a re-probe costs one worker rather than
+// a burst of Concurrency fresh runs plus every pending CI-fix and conflict-fix
+// relaunch spending its budget on the same failing probe.
 func (r *Runner) probeHoldCooldown() (cooldownFile, error) {
-	h, active, err := r.activeProbeHold()
-	if err != nil || !active {
+	h, armed, err := r.activeProbeHold()
+	if err != nil || !armed {
 		return cooldownFile{}, err
 	}
-	return cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}, nil
+	if r.now().Before(h.Until) {
+		return cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}, nil
+	}
+	return cooldownFile{Until: r.now().Add(probeHoldBackstop), Reason: cooldownReasonProbeDown,
+		Detail: h.Detail, probeReprobeDue: true}, nil
+}
+
+// probeHoldGates reports whether the armed hold must stop a dispatch path that
+// does not go through the cooldown (PR-feedback relaunches, mention answers).
+// Such a path just waits: what it would have acted on is still there next tick.
+func (r *Runner) probeHoldGates() (bool, error) {
+	_, armed, err := r.activeProbeHold()
+	return armed, err
+}
+
+// claimProbeReprobe hands out the single re-probe of an elapsed hold by moving
+// its backstop forward, so every further eligibility check sees an active hold
+// again. If the claiming issue is not dispatched after all (the lane is full),
+// the next re-probe simply comes one backstop later.
+func (r *Runner) claimProbeReprobe() error {
+	h, err := r.readProbeHold()
+	if err != nil {
+		return err
+	}
+	h.Until = r.now().Add(probeHoldBackstop)
+	if err := r.writeProbeHold(h); err != nil {
+		return err
+	}
+	slog.InfoContext(context.Background(), "loop parked on a failing capability probe; dispatching one re-probe",
+		"component", "loop", "loop", r.Repo.Name, "cause", h.Detail)
+	return nil
 }
 
 // handleProbeFailure routes a run whose worker failed one of the repo's
@@ -147,13 +192,17 @@ func (r *Runner) handleProbeFailure(ctx context.Context, p *config.Prompt, issue
 	if err != nil {
 		return false, err
 	}
+	if !prev.LastFailureAt.IsZero() && r.now().Sub(prev.LastFailureAt) > probeHoldStaleAfter {
+		prev = probeHoldFile{}
+	}
 	detail := holdDetail(res.ErrorMessage)
 	episode := reviewerHoldEpisode(detail)
 	h := probeHoldFile{
-		Failures:  prev.Failures + 1,
-		Detail:    detail,
-		Signature: episode,
-		ArmedAt:   prev.ArmedAt,
+		Failures:      prev.Failures + 1,
+		Detail:        detail,
+		Signature:     episode,
+		ArmedAt:       prev.ArmedAt,
+		LastFailureAt: r.now(),
 	}
 	if h.Failures < probeHoldThreshold {
 		return false, r.writeProbeHold(h)
@@ -236,10 +285,12 @@ func (r *Runner) announceProbeHold(ctx context.Context, h probeHoldFile) {
 }
 
 // probesPassed reports whether a finished run proves the repo's capability
-// probes pass. The probes run last in the worker preflight, so any run that
-// failed past the preflight — or succeeded — passed them. A run that produced
-// nothing, or failed the worker's own generic checks before the probes ran, is
-// no evidence either way.
+// probes pass. The probes run last in workerPreflight, so any run that failed
+// in the agent's own work — or succeeded — passed them. A run that produced
+// nothing is no evidence either way, and neither is worker_preflight_failed: the
+// worker stages that kind both for checks before the probes and for steps after
+// them (restoring the credential, the run inputs, the env), so it cannot say
+// whether the probes ran.
 func probesPassed(res agent.Result) bool {
 	switch res.ErrorKind {
 	case capabilityProbeErrorKind, workerPreflightErrorKind:
@@ -248,15 +299,29 @@ func probesPassed(res agent.Result) bool {
 	return res.Success || !resIsEmpty(res)
 }
 
-// releaseProbeHold removes the streak/park after a run passed the probes. The
-// per-issue episode keys can stay: a later park has a new ArmedAt and so a new
-// probeHoldEpisodeKey. A no-op when no record exists, which is the normal case.
-func (r *Runner) releaseProbeHold(ctx context.Context) error {
+// releaseProbeHold removes the streak/park after issue n's run passed the
+// probes — provided that run was dispatched after the latest recorded failure.
+// The per-issue episode keys can stay: a later park has a new ArmedAt and so a
+// new probeHoldEpisodeKey. A no-op when no record exists, the normal case.
+func (r *Runner) releaseProbeHold(ctx context.Context, n int) error {
 	h, err := r.readProbeHold()
 	if err != nil {
 		return err
 	}
-	if h.Failures == 0 && h.Until.IsZero() {
+	if h.Failures == 0 {
+		return nil
+	}
+	started, ok, err := r.store(n).LatestRunStart()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("issue %d finished a run but has no run directory to date it", n)
+	}
+	if started.Before(h.LastFailureAt) {
+		slog.InfoContext(ctx, "run passed the capability probe before the latest probe failure; not releasing",
+			"component", "loop", "loop", r.Repo.Name, "issue", n,
+			"runStart", started.UTC().Format(time.RFC3339), "lastFailure", h.LastFailureAt.UTC().Format(time.RFC3339))
 		return nil
 	}
 	if err := os.Remove(r.probeHoldPath()); err != nil && !errors.Is(err, os.ErrNotExist) {

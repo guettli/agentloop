@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -157,27 +158,138 @@ func TestProbeHoldReArmIsSilent(t *testing.T) {
 	}
 }
 
-// A run that gets past the probes ends the streak and releases a park. Any
-// later failure then starts from one again: per-issue retry, no park.
+// A run that gets past the probes releases the park through finishOne — but only
+// when it was dispatched after the latest probe failure. A run that started
+// before the environment broke passed its probes back then, which says nothing
+// about now (it would otherwise un-park the loop into a still-broken
+// environment and re-announce the fault as a new episode).
 func TestRunPastTheProbesReleasesTheHold(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lastFailure time.Time
+		wantRelease bool
+	}{
+		{"run dispatched after the last failure", now().Add(-2 * time.Minute), true},
+		{"run dispatched before the last failure", now(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.add(1, "guettli", "open", "loop/plan-in-process")
+			r := newRunner(t, f, "")
+			r.Dispatcher = &infraTestDispatcher{}
+			if err := r.writeProbeHold(probeHoldFile{Failures: 3, Until: now().Add(time.Hour),
+				ArmedAt: now().Add(-time.Hour), LastFailureAt: tc.lastFailure}); err != nil {
+				t.Fatal(err)
+			}
+			// A session-setup failure happens after the worker preflight, so the
+			// probes passed (the run itself is dated now()-1m).
+			stageSessionSetupFailure(t, r, 1)
+			if err := r.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			h, err := r.readProbeHold()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if released := h.Failures == 0; released != tc.wantRelease {
+				t.Fatalf("released = %v, want %v (record %+v)", released, tc.wantRelease, h)
+			}
+		})
+	}
+}
+
+// After the backstop elapses exactly one issue may re-probe; everything else
+// stays gated, so a re-probe costs one worker rather than a burst.
+func TestElapsedProbeHoldAdmitsASingleReprobe(t *testing.T) {
 	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	f.add(2, "guettli", "open", "loop/plan")
 	r := newRunner(t, f, "")
-	ctx := context.Background()
-	if err := r.writeProbeHold(probeHoldFile{Failures: 3, Until: now().Add(time.Hour), ArmedAt: now()}); err != nil {
+	if err := r.writeProbeHold(probeHoldFile{Failures: 2, Until: now().Add(-time.Minute),
+		ArmedAt: now().Add(-time.Hour), LastFailureAt: now().Add(-31 * time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	// A run that failed in the agent's own work passed the probes.
-	if !probesPassed(agent.Result{ErrorKind: "api_error", ErrorMessage: "overloaded"}) {
-		t.Fatal("a run that failed after the preflight must count as passing the probes")
+	// Paths outside start() stay gated while the re-probe is due.
+	if until, err := r.getCooldown(); err != nil || !now().Before(until) {
+		t.Fatalf("an elapsed hold must keep gating relaunches, getCooldown = %v err=%v", until, err)
 	}
-	if err := r.releaseProbeHold(ctx); err != nil {
+	ok1, _, _, err := r.eligible(*f.issues[1])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if h, err := r.readProbeHold(); err != nil || h.Failures != 0 || !h.Until.IsZero() {
-		t.Fatalf("release must remove the record, got %+v err=%v", h, err)
+	ok2, reason, loopLevel, err := r.eligible(*f.issues[2])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cd, err := r.getCooldownFile(); err != nil || !cd.Until.IsZero() {
-		t.Fatalf("a released hold must not gate dispatch, got %+v err=%v", cd, err)
+	if !ok1 {
+		t.Fatal("the first eligible issue must get the re-probe")
+	}
+	if ok2 || !loopLevel || !strings.Contains(reason, "capability probe") {
+		t.Fatalf("the second issue must stay parked, got (%v, %q, loopLevel=%v)", ok2, reason, loopLevel)
+	}
+}
+
+// The probe's output is quoted into the failure message, so a probe that prints
+// "401 Unauthorized" (a registry login, `gh auth status`) must still take the
+// probe route — never arm the fleet-wide Claude auth hold.
+func TestProbeFailureWithAuthLikeOutputDoesNotArmTheAuthHold(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{}
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("worker preflight: capability probe \"docker login ghcr.io\" failed: exit status 1\n" +
+		"Error response from daemon: 401 Unauthorized: authentication_failed: invalid token")
+	if err := agent.WritePreflightFailure(runDir, capabilityProbeErrorKind, cause); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if cd, err := r.readCooldown(); err != nil || !cd.Until.IsZero() {
+		t.Fatalf("a probe failure must not arm a cooldown, got %+v err=%v", cd, err)
+	}
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); !ok || v != "1" {
+		t.Fatalf("the first probe failure must take the infra retry, infra-retries = (%q, %v)", v, ok)
+	}
+	if h, err := r.readProbeHold(); err != nil || h.Failures != 1 {
+		t.Fatalf("the failure must count toward the probe streak, got %+v err=%v", h, err)
+	}
+}
+
+// A streak nobody refreshed for a long time is not the same fault any more: a
+// fresh failure starts over instead of re-arming the old park silently.
+func TestStaleProbeStreakStartsOver(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{}
+	if err := r.writeProbeHold(probeHoldFile{Failures: 5, Until: now().Add(-48 * time.Hour),
+		ArmedAt: now().Add(-50 * time.Hour), LastFailureAt: now().Add(-48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	stageProbeFailure(t, r, 1)
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	h, err := r.readProbeHold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Failures != 1 || !h.ArmedAt.IsZero() {
+		t.Fatalf("a stale streak must restart at one, unarmed; got %+v", h)
 	}
 }
 
