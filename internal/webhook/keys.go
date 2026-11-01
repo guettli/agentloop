@@ -227,7 +227,7 @@ func githubKeys(name string, body []byte, resolve PRResolver) []forgemirror.Reso
 			}
 			return []forgemirror.ResourceKey{forgemirror.CommentsKey(kind, e.Issue.Number)}
 		}
-	case "pull_request":
+	case "pull_request", "pull_request_review", "pull_request_review_comment":
 		if e.PullRequest != nil && e.PullRequest.Number > 0 {
 			return []forgemirror.ResourceKey{forgemirror.PRKey(e.PullRequest.Number)}
 		}
@@ -488,7 +488,7 @@ func githubHint(name string, body []byte, resolve PRResolver) (Hint, bool) {
 			return Hint{PR: e.Issue.Number}, true
 		}
 		return Hint{Issue: e.Issue.Number}, true
-	case "pull_request":
+	case "pull_request", "pull_request_review", "pull_request_review_comment":
 		if e.PullRequest == nil || e.PullRequest.Number <= 0 {
 			return Hint{}, false
 		}

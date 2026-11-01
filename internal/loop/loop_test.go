@@ -117,6 +117,9 @@ type fakeTracker struct {
 	// prComments maps a PR number to the list of comments on that PR.
 	// Tests populate this to simulate new review feedback.
 	prComments map[int][]forges.Comment
+	// prReviews maps a PR number to its submitted reviews and inline review
+	// comments (ListPRReviewFeedback).
+	prReviews map[int][]tracker.ReviewFeedback
 
 	// prDetails maps a PR number to the auto-merge view of that PR. Tests
 	// populate this to drive pollAutoMerge.
@@ -356,6 +359,7 @@ func newFake() *fakeTracker {
 		mergedPRsByPrefix:      map[string]*tracker.PR{},
 		ciStatus:               map[string]string{},
 		prComments:             map[int][]forges.Comment{},
+		prReviews:              map[int][]tracker.ReviewFeedback{},
 		prDetails:              map[int]*tracker.PRDetail{},
 		nextIssueNumber:        1000,
 		prsByNumber:            map[int]*fakePR{},
@@ -502,6 +506,10 @@ func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*t
 func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
 	f.findMergedPRCalls++
 	return f.mergedPRsByPrefix[prefix], nil
+}
+
+func (f *fakeTracker) ListPRReviewFeedback(_ context.Context, prNumber int) ([]tracker.ReviewFeedback, error) {
+	return append([]tracker.ReviewFeedback(nil), f.prReviews[prNumber]...), nil
 }
 
 func (f *fakeTracker) ListPRComments(_ context.Context, prNumber int) ([]forges.Comment, error) {
@@ -5836,7 +5844,7 @@ func TestBuildPRFeedbackBodyPlanWording(t *testing.T) {
 	planP.UpdateIssueBody = true
 	body := buildPRFeedbackBody(planP, nil, nil, []forges.Comment{
 		{ID: 1, Author: forges.User{Login: "guettli"}, Body: "Step 3 needs clarification"},
-	})
+	}, nil)
 	for _, want := range []string{"managed block", "Do not push", "Step 3 needs clarification", "(on the issue)"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("plan-feedback body missing %q, got:\n%s", want, body)
@@ -5857,6 +5865,7 @@ func TestBuildPRFeedbackBodyLabelsBothSources(t *testing.T) {
 	body := buildPRFeedbackBody(codeP, pr,
 		[]forges.Comment{{ID: 1, Author: forges.User{Login: "guettli"}, Body: "rename foo to bar"}},
 		[]forges.Comment{{ID: 2, Author: forges.User{Login: "guettli"}, Body: "also add docs"}},
+		nil,
 	)
 	for _, want := range []string{
 		"### Comment 1 by @guettli (on the pull request)",

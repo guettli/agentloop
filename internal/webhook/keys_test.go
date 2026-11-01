@@ -34,6 +34,7 @@ func TestResourceKeysGitHub(t *testing.T) {
 		{"issue comment", evt(GitHub, "issue_comment"), `{"issue":{"number":142}}`, []string{"issues/142/comments"}},
 		{"pr comment", evt(GitHub, "issue_comment"), `{"issue":{"number":77,"pull_request":{}}}`, []string{"pulls/77/comments"}},
 		{"pull_request", evt(GitHub, "pull_request"), `{"pull_request":{"number":77,"head":{"sha":"abc123","ref":"feature"}}}`, []string{"pulls/77"}},
+		{"pull_request_review", evt(GitHub, "pull_request_review"), `{"pull_request":{"number":77}}`, []string{"pulls/77"}},
 		{"check_run", evt(GitHub, "check_run"), `{"check_run":{"head_sha":"abc123"}}`, []string{"pulls/77/ci"}},
 		{"workflow_run", evt(GitHub, "workflow_run"), `{"workflow_run":{"head_sha":"abc123","head_branch":"feature"}}`, []string{"pulls/77/ci"}},
 		{"status matched", evt(GitHub, "status"), `{"sha":"abc123","branches":[{"name":"feature"}]}`, []string{"pulls/77/ci"}},
@@ -476,6 +477,18 @@ func TestWebhookHint(t *testing.T) {
 			name:   "github pull_request",
 			ev:     evt(GitHub, "pull_request"),
 			body:   `{"pull_request":{"number":77,"head":{"sha":"abc","ref":"f"}}}`,
+			wantOK: true, wantPR: 77,
+		},
+		{
+			name:   "github pull_request_review (issue #1432)",
+			ev:     evt(GitHub, "pull_request_review"),
+			body:   `{"action":"submitted","review":{"id":1},"pull_request":{"number":77}}`,
+			wantOK: true, wantPR: 77,
+		},
+		{
+			name:   "github pull_request_review_comment (issue #1432)",
+			ev:     evt(GitHub, "pull_request_review_comment"),
+			body:   `{"action":"created","comment":{"id":1},"pull_request":{"number":77}}`,
 			wantOK: true, wantPR: 77,
 		},
 		{
