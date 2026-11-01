@@ -5335,10 +5335,13 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI failed on PR #%d; per-issue start rate-limit exhausted.", pr.Number))
 	}
-	if held, err := r.probeGate(); err != nil {
+	// Skip the clone work while a probe hold's backstop runs. The re-probe is
+	// claimed further down, after the conflict hand-off: relaunchSession does
+	// its own probeGate, and claiming here first would burn the slot (#1481).
+	if running, err := r.probeBackstopRunning(); err != nil {
 		return err
-	} else if held {
-		return nil // parked on a failing capability probe (issue #1481)
+	} else if running {
+		return nil
 	}
 
 	// Refresh the PR branch before resuming so the CI-fix agent sees any
@@ -5375,6 +5378,11 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		}
 		// Transient — leave attempts/counters alone and retry next tick.
 		return nil
+	}
+	if held, err := r.probeGate(); err != nil {
+		return err
+	} else if held {
+		return nil // parked on a failing capability probe (issue #1481)
 	}
 
 	prevRun := latestRunName(st)

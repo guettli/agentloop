@@ -360,3 +360,27 @@ func TestCorruptProbeHoldIsAnError(t *testing.T) {
 		t.Errorf("error must name the file, got %v", err)
 	}
 }
+
+// The early, non-claiming check a lane uses to skip preparation must not take
+// the re-probe: relaunchForCIFix checks it before handing a conflicting branch
+// to relaunchSession, which claims for itself — a claim before the hand-off
+// burned the slot every backstop for a CI-fix-only loop.
+func TestProbeBackstopRunningDoesNotClaim(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	if err := r.writeProbeHold(probeHoldFile{Failures: 2, Until: now().Add(-time.Minute),
+		ArmedAt: now().Add(-time.Hour), LastFailureAt: now().Add(-31 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if running, err := r.probeBackstopRunning(); err != nil || running {
+			t.Fatalf("an elapsed backstop is not running, got running=%v err=%v", running, err)
+		}
+	}
+	if held, err := r.probeGate(); err != nil || held {
+		t.Fatalf("the re-probe must still be available after the early checks, held=%v err=%v", held, err)
+	}
+	if running, err := r.probeBackstopRunning(); err != nil || !running {
+		t.Fatalf("after the claim the backstop runs again, got running=%v err=%v", running, err)
+	}
+}

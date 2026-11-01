@@ -139,6 +139,14 @@ func (r *Runner) probeHoldCooldown() (cooldownFile, error) {
 	return cooldownFile{Until: h.Until, Reason: cooldownReasonProbeDown, Detail: h.Detail}, nil
 }
 
+// probeBackstopRunning reports whether an armed hold's backstop still runs, for
+// a lane that wants to skip expensive preparation early without claiming the
+// re-probe (it calls probeGate right before it dispatches).
+func (r *Runner) probeBackstopRunning() (bool, error) {
+	h, armed, err := r.activeProbeHold()
+	return armed && r.now().Before(h.Until), err
+}
+
 // probeGate is called by every lane immediately before it dispatches a worker
 // (after its own budget, rate-limit and dependency checks), and reports whether
 // the dispatch must wait. Every lane would run the same failing probes:
