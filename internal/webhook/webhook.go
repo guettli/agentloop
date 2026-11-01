@@ -83,6 +83,12 @@ var relevantEvents = map[string]bool{
 	"note":          true, // GitLab Note Hook (canonical)
 	"merge_request": true, // GitLab MR Hook (canonical)
 	"pipeline":      true, // GitLab Pipeline Hook (canonical)
+
+	// GH: a submitted review and an inline review comment. Neither is an
+	// issue_comment, so without these a "Request changes" review woke nothing
+	// (issue #1432).
+	"pull_request_review":         true,
+	"pull_request_review_comment": true,
 }
 
 // Event is the result of classifying an incoming webhook request.

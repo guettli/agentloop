@@ -24,8 +24,13 @@ import (
 // state transition (a firehose on active repos), and a webhook only triggers a
 // tick that re-reads the real CI status anyway. Dropping the redundant families
 // cut the bulk of webhook-driven tick wakes that were exhausting the REST quota.
+//
+// pull_request_review and pull_request_review_comment wake the PR-feedback
+// poll when a reviewer submits a review or an inline comment, neither of which
+// is an issue_comment (issue #1432).
 var webhookEventsGitHub = []string{
-	"issues", "issue_comment", "pull_request", "check_suite", "status",
+	"issues", "issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment",
+	"check_suite", "status",
 }
 
 // pushEvent is appended to either base set when the loop enables
