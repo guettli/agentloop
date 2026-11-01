@@ -31,3 +31,9 @@
 # has been built, and explains all of the above in place.
 /internal/webui/spa/dist/*
 !/internal/webui/spa/dist/README.md
+
+# Claude Code session-local state: agent worktrees are full git checkouts, so
+# `git add -A` would commit them as embedded repositories (#1472), and
+# settings.local.json holds one operator's permissions.
+/.claude/worktrees/
+/.claude/settings.local.json
