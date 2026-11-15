@@ -1,11 +1,11 @@
 package loop
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -195,6 +195,10 @@ func (r *Runner) devcontainerRef(ctx context.Context) (agent.DevcontainerRef, er
 	return agent.DevcontainerRef{Key: key, Commit: sha}, nil
 }
 
+// parentPathRE matches a ".." path segment: "..", "../x", "./..", "a/../b"
+// — but not the dots of "Installing...".
+var parentPathRE = regexp.MustCompile(`(^|["/\\\s])\.\.($|["/\\])`)
+
 // devcontainerKeyAt is the git tree SHA of .devcontainer/ at sha: it changes
 // exactly when a file in it changes. When the build can depend on files
 // outside the directory, the key is the whole repo tree instead and changes
@@ -224,7 +228,7 @@ func devcontainerKeyAt(ctx context.Context, dir, sha string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if tooLarge || bytes.Contains(content, []byte("..")) {
+		if tooLarge || parentPathRE.Match(content) {
 			reachesOut = true
 			break
 		}

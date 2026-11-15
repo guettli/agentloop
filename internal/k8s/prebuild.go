@@ -83,6 +83,7 @@ type Prebuilds struct {
 	mu        sync.Mutex
 	statePath string
 	ready     map[string]string    // loop/key -> image (repo@digest)
+	previous  map[string]string    // loop/base -> newest image of any week
 	verified  map[string]time.Time // loop/key -> last registry check of the image
 	latest    map[string]string    // loop -> image last handed to a worker
 	checked   map[string]time.Time // loop/key -> last Job lookup
@@ -94,12 +95,21 @@ type Prebuilds struct {
 	registry *registryClient
 }
 
+// prebuildState is the state file: the images per loop/key, and per
+// loop/base (key without the week) the newest one, which workers keep using
+// while the next week's image is built.
+type prebuildState struct {
+	Images   map[string]string `json:"images"`
+	Previous map[string]string `json:"previous,omitempty"`
+}
+
 // NewPrebuilds returns a Prebuilds that keeps its images in statePath ("":
 // memory only). A missing or unreadable file starts empty.
 func NewPrebuilds(statePath string) *Prebuilds {
 	p := &Prebuilds{
 		statePath: statePath,
 		ready:     map[string]string{},
+		previous:  map[string]string{},
 		verified:  map[string]time.Time{},
 		latest:    map[string]string{},
 		checked:   map[string]time.Time{},
@@ -109,11 +119,14 @@ func NewPrebuilds(statePath string) *Prebuilds {
 	}
 	if statePath != "" {
 		if data, err := os.ReadFile(statePath); err == nil {
-			var state struct {
-				Images map[string]string `json:"images"`
-			}
-			if json.Unmarshal(data, &state) == nil && state.Images != nil {
-				p.ready = state.Images
+			var state prebuildState
+			if json.Unmarshal(data, &state) == nil {
+				if state.Images != nil {
+					p.ready = state.Images
+				}
+				if state.Previous != nil {
+					p.previous = state.Previous
+				}
 			}
 		}
 	}
@@ -125,9 +138,7 @@ func (p *Prebuilds) save() error {
 	if p.statePath == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(struct {
-		Images map[string]string `json:"images"`
-	}{p.ready}, "", "  ")
+	data, err := json.MarshalIndent(prebuildState{Images: p.ready, Previous: p.previous}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -180,18 +191,21 @@ func (d *JobDispatcher) UseDevcontainer(ctx context.Context, ref agent.Devcontai
 
 var _ agent.DevcontainerPreparer = (*JobDispatcher)(nil)
 
-// prebuildKey is the full key of the loop's devcontainer image: the content
-// key, every dispatcher setting that changes what envbuilder produces
-// (including the template's own ENVBUILDER_* and KANIKO_* env), and the ISO
-// week of now.
-func (d *JobDispatcher) prebuildKey(contentKey string, now time.Time) string {
-	year, week := now.UTC().ISOWeek()
-	parts := []string{
-		contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage,
-		fmt.Sprintf("week %d-%02d", year, week),
-	}
+// prebuildBase is the week-independent part of the loop's image key: the
+// content key and every dispatcher setting that changes what envbuilder
+// produces (including the template's own ENVBUILDER_* and KANIKO_* env).
+func (d *JobDispatcher) prebuildBase(contentKey string) string {
+	parts := []string{contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage}
 	parts = append(parts, templateBuildEnv(d.Template)...)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(sum[:])[:20]
+}
+
+// prebuildKey is the full key of the loop's devcontainer image: the base and
+// the ISO week of now, so base images and features are refreshed weekly.
+func (d *JobDispatcher) prebuildKey(contentKey string, now time.Time) string {
+	year, week := now.UTC().ISOWeek()
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\nweek %d-%02d", d.prebuildBase(contentKey), year, week)))
 	return hex.EncodeToString(sum[:])[:20]
 }
 
@@ -259,12 +273,14 @@ func prebuildLabels(loop, key string) map[string]string {
 	}
 }
 
-// resolve returns the prebuilt image of ref, or "" while there is none,
-// starting or collecting the prebuild Job on the way.
+// resolve returns the prebuilt image of ref, starting or collecting the
+// prebuild Job on the way. While the current key has no image, it returns the
+// newest image of the same base (last week's), or "".
 func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.DevcontainerRef) (string, error) {
 	now := p.now()
 	key := d.prebuildKey(ref.Key, now)
 	id := d.LoopName + "/" + key
+	baseID := d.LoopName + "/" + d.prebuildBase(ref.Key)
 	repo := d.envbuilderCacheRepo()
 
 	p.mu.Lock()
@@ -284,9 +300,13 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 	}
 
 	p.mu.Lock()
+	fallback := p.previous[baseID]
+	if fallback != "" {
+		p.latest[d.LoopName] = fallback
+	}
 	if last, ok := p.checked[id]; ok && now.Sub(last) < prebuildRecheck {
 		p.mu.Unlock()
-		return "", nil
+		return fallback, nil
 	}
 	p.checked[id] = now
 	p.mu.Unlock()
@@ -294,38 +314,79 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 	name := PrebuildJobName(d.LoopName, key)
 	job, err := d.Client.GetJob(ctx, d.Namespace, name)
 	if IsNotFound(err) {
-		return "", p.startPrebuild(ctx, d, id, name, key, ref)
+		if busy, err := d.otherPrebuildRunning(ctx, key); err != nil || busy {
+			// One prebuild per loop at a time: an older key's build finishes
+			// (or is cleared) first, so a burst of commits does not start a
+			// burst of builds.
+			return fallback, err
+		}
+		p.startPrebuild(ctx, d, id, name, key, ref)
+		return fallback, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("get prebuild Job %s: %w", name, err)
+		return fallback, fmt.Errorf("get prebuild Job %s: %w", name, err)
 	}
-	if job.Metadata.Labels[prebuildKeyLabel] != key {
+	if job.Metadata.Labels[prebuildKeyLabel] != key || job.Metadata.Labels[prebuildLoopLabel] != labelSafe(d.LoopName) {
 		// Not ours (a name clash): leave it alone, build with envbuilder.
-		return "", fmt.Errorf("Job %s exists but is labelled for key %q, not %q", name, job.Metadata.Labels[prebuildKeyLabel], key)
+		return fallback, fmt.Errorf("Job %s exists but belongs to another loop or key", name)
 	}
 	switch prebuildOutcome(job.Status) {
 	case "Complete":
-		reg, err := p.registryFor(ctx, d)
-		if err == nil {
-			image, err = d.collectPrebuild(ctx, reg, name, repo, prebuildTag(d.LoopName, key))
+		image, permanent, err := p.collect(ctx, d, name, repo, prebuildTag(d.LoopName, key))
+		if err != nil && !permanent {
+			// The build is done; a transient error reading or tagging it is
+			// retried next lookup, the Job kept.
+			return fallback, err
 		}
 		d.deletePrebuildJob(ctx, name)
 		if err != nil {
 			p.noteFailure(ctx, d, id, name, err)
-			return "", nil
+			return fallback, nil
 		}
 		slog.InfoContext(ctx, "prebuilt devcontainer image ready",
 			"component", "k8s", "loop", d.LoopName, "job", name, "image", image)
-		return p.markReady(d.LoopName, id, image), nil
+		return p.markReady(d.LoopName, id, baseID, image), nil
 	case "Failed":
 		p.noteFailure(ctx, d, id, name, nil)
 		if p.retryDue(id) {
 			d.deletePrebuildJob(ctx, name)
 		}
-		return "", nil
+		return fallback, nil
 	default:
-		return "", nil // still building
+		return fallback, nil // still building
 	}
+}
+
+// otherPrebuildRunning reports whether a prebuild Job of this loop for
+// another key is still running. Finished ones for other keys are deleted:
+// nothing collects them, their key is no longer current.
+func (d *JobDispatcher) otherPrebuildRunning(ctx context.Context, key string) (bool, error) {
+	jobs, err := d.Client.ListJobs(ctx, d.Namespace, prebuildLoopLabel+"="+labelSafe(d.LoopName))
+	if err != nil {
+		return false, fmt.Errorf("list prebuild Jobs: %w", err)
+	}
+	busy := false
+	for _, j := range jobs {
+		if j.Metadata.Labels[prebuildKeyLabel] == key {
+			continue
+		}
+		if prebuildOutcome(j.Status) == "" {
+			busy = true
+			continue
+		}
+		d.deletePrebuildJob(ctx, j.Metadata.Name)
+	}
+	return busy, nil
+}
+
+// collect reads and tags a finished prebuild. permanent marks an error that
+// another try would not fix (the log names no image).
+func (p *Prebuilds) collect(ctx context.Context, d *JobDispatcher, name, repo, tag string) (string, bool, error) {
+	reg, err := p.registryFor(ctx, d)
+	if err != nil {
+		return "", false, err
+	}
+	return d.collectPrebuild(ctx, reg, name, repo, tag)
 }
 
 // stillThere reports whether image is still in the registry, recording the
@@ -350,6 +411,11 @@ func (p *Prebuilds) stillThere(ctx context.Context, d *JobDispatcher, id, repo, 
 	}
 	delete(p.ready, id)
 	delete(p.verified, id)
+	for k, v := range p.previous {
+		if v == image {
+			delete(p.previous, k)
+		}
+	}
 	if p.latest[d.LoopName] == image {
 		delete(p.latest, d.LoopName)
 	}
@@ -359,10 +425,11 @@ func (p *Prebuilds) stillThere(ctx context.Context, d *JobDispatcher, id, repo, 
 	return false
 }
 
-func (p *Prebuilds) markReady(loop, id, image string) string {
+func (p *Prebuilds) markReady(loop, id, baseID, image string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ready[id] = image
+	p.previous[baseID] = image
 	p.verified[id] = p.now()
 	p.latest[loop] = image
 	delete(p.failedAt, id)
@@ -393,24 +460,30 @@ func (p *Prebuilds) retryDue(id string) bool {
 }
 
 // startPrebuild creates the prebuild Job unless a failure's backoff is still
-// running.
-func (p *Prebuilds) startPrebuild(ctx context.Context, d *JobDispatcher, id, name, key string, ref agent.DevcontainerRef) error {
+// running. A Job that cannot be created (quota, admission) is a failure of
+// its own, with the same backoff.
+func (p *Prebuilds) startPrebuild(ctx context.Context, d *JobDispatcher, id, name, key string, ref agent.DevcontainerRef) {
 	if !p.retryDue(id) {
-		return nil
+		return
 	}
 	job, err := d.buildPrebuildJob(ctx, name, key, ref)
-	if err != nil {
-		return err
+	if err == nil {
+		if err = d.Client.CreateJob(ctx, d.Namespace, job); IsConflict(err) {
+			err = nil
+		}
 	}
-	if err := d.Client.CreateJob(ctx, d.Namespace, job); err != nil && !IsConflict(err) {
-		return fmt.Errorf("create prebuild Job %s: %w", name, err)
+	if err != nil {
+		p.mu.Lock()
+		delete(p.failedAt, id) // a new failure, counted and logged afresh
+		p.mu.Unlock()
+		p.noteFailure(ctx, d, id, name, fmt.Errorf("create prebuild Job: %w", err))
+		return
 	}
 	p.mu.Lock()
 	delete(p.failedAt, id)
 	p.mu.Unlock()
 	slog.InfoContext(ctx, "started devcontainer prebuild",
 		"component", "k8s", "loop", d.LoopName, "job", name, "commit", ref.Commit)
-	return nil
 }
 
 // noteFailure records a failed prebuild of id, logging it once per failure.
@@ -451,16 +524,21 @@ func prebuildOutcome(s JobStatus) string {
 }
 
 // collectPrebuild reads the digest from the finished Job's probe log and tags
-// it (for garbage-collection protection only).
-func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient, name, repo, tag string) (string, error) {
+// it (for garbage-collection protection only). permanent is true when the
+// logs were read (or are gone) and name no image.
+func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient, name, repo, tag string) (image string, permanent bool, err error) {
 	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, name)
 	if err != nil {
-		return "", fmt.Errorf("list Pods of prebuild Job %s: %w", name, err)
+		return "", false, fmt.Errorf("list Pods of prebuild Job %s: %w", name, err)
 	}
 	var digest string
+	var logErr error
 	for _, pod := range pods {
 		log, err := d.Client.GetPodLog(ctx, d.Namespace, pod.Metadata.Name, probeContainer, 50, 64<<10)
 		if err != nil {
+			if !IsNotFound(err) {
+				logErr = err
+			}
 			continue
 		}
 		if digest, err = parseCachedImage(log, repo); err == nil {
@@ -468,12 +546,15 @@ func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient
 		}
 	}
 	if digest == "" {
-		return "", fmt.Errorf("prebuild Job %s succeeded but no Pod log names an image in %s", name, repo)
+		if logErr != nil {
+			return "", false, fmt.Errorf("read probe log of prebuild Job %s: %w", name, logErr)
+		}
+		return "", true, fmt.Errorf("prebuild Job %s succeeded but no Pod log names an image in %s", name, repo)
 	}
 	if err := reg.Tag(ctx, repo, digest, tag); err != nil {
-		return "", fmt.Errorf("tag prebuilt image: %w", err)
+		return "", false, fmt.Errorf("tag prebuilt image: %w", err)
 	}
-	return repo + "@" + digest, nil
+	return repo + "@" + digest, false, nil
 }
 
 var digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)

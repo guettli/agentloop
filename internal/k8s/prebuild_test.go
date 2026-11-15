@@ -244,9 +244,11 @@ func (f *fakeRegistry) handler(t *testing.T, repoPath string) http.Handler {
 type fakePrebuildAPI struct {
 	mu       sync.Mutex
 	job      *Job
+	others   []Job // other prebuild Jobs of the loop (ListJobs)
 	created  int
 	deleted  int
 	podLog   string
+	logErr   int // HTTP status for the log request instead of podLog
 	requests []string
 }
 
@@ -260,6 +262,19 @@ func (f *fakePrebuildAPI) handler() http.Handler {
 			_, _ = w.Write([]byte(`{"kind":"Status","code":404}`))
 		}
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs"):
+			items := append([]Job{}, f.others...)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/") && f.job == nil:
+			for i, o := range f.others {
+				if strings.HasSuffix(r.URL.Path, "/jobs/"+o.Metadata.Name) {
+					f.others = append(f.others[:i], f.others[i+1:]...)
+					f.deleted++
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+			}
+			notFound()
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/jobs"):
 			var j Job
 			_ = json.NewDecoder(r.Body).Decode(&j)
@@ -284,6 +299,11 @@ func (f *fakePrebuildAPI) handler() http.Handler {
 		case strings.HasSuffix(r.URL.Path, "/pods/prebuild-pod/log"):
 			if r.URL.Query().Get("container") != probeContainer {
 				notFound()
+				return
+			}
+			if f.logErr != 0 {
+				w.WriteHeader(f.logErr)
+				_, _ = w.Write([]byte(`{"kind":"Status"}`))
 				return
 			}
 			_, _ = w.Write([]byte(f.podLog))
@@ -583,5 +603,103 @@ func TestNewRegistryClientDecodesDockerConfig(t *testing.T) {
 	}
 	if reg.auths["registry.example:5000"] != "agentloop:pw" || reg.auths["ghcr.io"] != "u:p" {
 		t.Fatalf("auths = %v", reg.auths)
+	}
+}
+
+func prebuildFixture(t *testing.T, podLog string) (*fakeRegistry, *fakePrebuildAPI, *Prebuilds, *time.Time, func() *JobDispatcher, string) {
+	t.Helper()
+	reg := &fakeRegistry{manifests: map[string][]byte{testDigest: []byte(`{"schemaVersion":2}`)}}
+	regSrv := httptest.NewTLSServer(reg.handler(t, "agentloop-devcontainer"))
+	t.Cleanup(regSrv.Close)
+	host := strings.TrimPrefix(regSrv.URL, "https://")
+	repo := host + "/agentloop-devcontainer"
+	api := &fakePrebuildAPI{podLog: strings.ReplaceAll(podLog, "REPO", repo)}
+	apiSrv := httptest.NewServer(api.handler())
+	t.Cleanup(apiSrv.Close)
+	clock := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC) // a Sunday
+	p := NewPrebuilds("")
+	p.registry = &registryClient{HTTP: regSrv.Client(), auths: map[string]string{host: "agentloop:pw"}}
+	p.now = func() time.Time { return clock }
+	newDispatcher := func() *JobDispatcher {
+		return &JobDispatcher{
+			Client: newTestClient(t, apiSrv.URL), Namespace: "agentloop", LoopName: "acme",
+			Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+			Devcontainer: true, EnvbuilderCacheRepo: repo, Prebuilds: p,
+		}
+	}
+	return reg, api, p, &clock, newDispatcher, repo
+}
+
+// TestPrebuildTransientCollectError: a failed log read after a successful
+// build keeps the Job and retries; it is no build failure.
+func TestPrebuildTransientCollectError(t *testing.T) {
+	_, api, p, clock, newDispatcher, repo := prebuildFixture(t, cachedImagePrefix+"REPO@"+testDigest+"\n")
+	ctx := context.Background()
+	ref := agent.DevcontainerRef{Key: "k"}
+	newDispatcher().UseDevcontainer(ctx, ref)
+	api.setOutcome("Complete")
+	api.logErr = http.StatusInternalServerError
+	*clock = clock.Add(prebuildRecheck)
+	d := newDispatcher()
+	d.UseDevcontainer(ctx, ref)
+	if d.prebuiltImage != "" || api.deleted != 0 || len(p.failures) != 0 {
+		t.Fatalf("transient error: image %q deleted %d failures %v; want the Job kept, no failure", d.prebuiltImage, api.deleted, p.failures)
+	}
+	api.logErr = 0
+	*clock = clock.Add(prebuildRecheck)
+	d = newDispatcher()
+	d.UseDevcontainer(ctx, ref)
+	if d.prebuiltImage != repo+"@"+testDigest {
+		t.Fatalf("retry after the transient error: image %q", d.prebuiltImage)
+	}
+}
+
+// TestPrebuildWeekRollover: in a new week the loop keeps last week's image
+// while the new one builds, then switches.
+func TestPrebuildWeekRollover(t *testing.T) {
+	_, api, _, clock, newDispatcher, repo := prebuildFixture(t, cachedImagePrefix+"REPO@"+testDigest+"\n")
+	ctx := context.Background()
+	ref := agent.DevcontainerRef{Key: "k"}
+	newDispatcher().UseDevcontainer(ctx, ref)
+	api.setOutcome("Complete")
+	*clock = clock.Add(prebuildRecheck)
+	d := newDispatcher()
+	d.UseDevcontainer(ctx, ref)
+	want := repo + "@" + testDigest
+	if d.prebuiltImage != want {
+		t.Fatalf("week 1: image %q", d.prebuiltImage)
+	}
+	*clock = clock.Add(24 * time.Hour) // Monday: a new ISO week
+	d = newDispatcher()
+	d.UseDevcontainer(ctx, ref)
+	if d.prebuiltImage != want || api.created != 2 {
+		t.Fatalf("new week: image %q created %d; want last week's image and a new prebuild", d.prebuiltImage, api.created)
+	}
+	// A changed devcontainer does not inherit the old image.
+	d = newDispatcher()
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "changed"})
+	if d.prebuiltImage != "" {
+		t.Fatalf("changed devcontainer got the old image %q", d.prebuiltImage)
+	}
+}
+
+// TestPrebuildOnePerLoop: while another key's prebuild of the loop runs, no
+// second one starts; a finished one of another key is deleted.
+func TestPrebuildOnePerLoop(t *testing.T) {
+	_, api, _, clock, newDispatcher, _ := prebuildFixture(t, "")
+	ctx := context.Background()
+	running := Job{Metadata: ObjectMeta{Name: "agentloop-prebuild-old-acme", Labels: map[string]string{prebuildKeyLabel: "old", prebuildLoopLabel: "acme"}}}
+	api.others = []Job{running}
+	newDispatcher().UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if api.created != 0 {
+		t.Fatalf("started a second prebuild while another runs (created=%d)", api.created)
+	}
+	api.mu.Lock()
+	api.others[0].Status.Conditions = []JobCondition{{Type: "Complete", Status: "True"}}
+	api.mu.Unlock()
+	*clock = clock.Add(prebuildRecheck)
+	newDispatcher().UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if api.created != 1 || len(api.others) != 0 {
+		t.Fatalf("after the other finished: created %d, others %d; want one new and the old deleted", api.created, len(api.others))
 	}
 }

@@ -832,19 +832,22 @@ result (#1516, A3):
 1. Every tick, a devcontainer loop computes a key: the git tree SHA of
    `.devcontainer/` on the base branch, from the leader's clone cache. The key
    becomes the whole repo tree instead (and changes with every commit) when the
-   build may read files outside the directory: a JSON file in it contains `..`,
-   it holds a symlink, or a JSON file is too large to inspect.
+   build may read files outside the directory: a JSON file in it contains a
+   `..` path segment (`".."`, `"../x"`, `"./.."`), it holds a symlink, or a
+   JSON file is too large to inspect.
 2. The daemon adds the envbuilder image, the cache repo, the fallback image,
    the template's `ENVBUILDER_*` / `KANIKO_*` env and the ISO week. The week
    means base images and devcontainer features are refreshed weekly, as the
-   layer cache's 7-day expiry did before. For the first minutes of a week,
-   workers build with envbuilder again until the new prebuild is done.
+   layer cache's 7-day expiry did before. While the new week's image is being
+   built, workers keep running last week's image of the same devcontainer.
 3. If the daemon has an image for that key, the worker runs it by digest, with
    its embedded `/.envbuilder/bin/envbuilder` as entrypoint and the cache
    Secret as `imagePullSecret`. envbuilder finds its marker file, skips the
    build, and runs the lifecycle and init scripts as usual.
 4. If not, the daemon starts a Job `agentloop-prebuild-<key>-<loop>` and the
-   worker builds with envbuilder as before; nothing waits for a prebuild.
+   worker builds with envbuilder as before; nothing waits for a prebuild. Each
+   loop runs one prebuild at a time: while an older key's Job is still running,
+   the new one waits, and finished Jobs of old keys are deleted.
    - **The Job:** it clones exactly the keyed commit. Its `build` init container
      builds and pushes the image, then its `probe` container prints the image's
      digest (`ENVBUILDER_GET_CACHED_IMAGE`).
@@ -860,7 +863,9 @@ result (#1516, A3):
    run with ImagePullBackOff.
 6. A failed prebuild is logged once and kept, so you can read it. It is
    deleted and retried after an hour, doubling with each further failure up to
-   a day. A Job that succeeded but whose log names no image counts as failed.
+   a day. So does a Job that cannot be created, and a Job that succeeded but
+   whose log names no image. An error reading the log or setting the tag only
+   delays collecting by a minute.
 
 The prebuild Pod is the loop's devcontainer Pod with the same credential
 removal as an IDE workspace: no template Secrets, no convention Secrets, no

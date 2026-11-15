@@ -268,6 +268,11 @@ func TestDevcontainerKeyAt(t *testing.T) {
 	if err != nil || !strings.HasPrefix(k1, "devcontainer-tree:") {
 		t.Fatalf("key = %q, %v", k1, err)
 	}
+	cDots := commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}, "postCreateCommand": "echo Installing..."}`)
+	if k, _ := devcontainerKeyAt(ctx, dir, cDots); !strings.HasPrefix(k, "devcontainer-tree:") {
+		t.Errorf("an ellipsis in a command is no parent path: key = %q", k)
+	}
+	commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}}`)
 	c2 := commit("main.go", "package main\n")
 	if k2, _ := devcontainerKeyAt(ctx, dir, c2); k2 != k1 {
 		t.Errorf("a commit outside .devcontainer changed the key: %s -> %s", k1, k2)
