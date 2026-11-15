@@ -45,6 +45,9 @@ INF connected name=dagger-engine-… client-version=v1.0.0-beta.27 server-versio
 ```
 
 If those two versions differ, that is the bug, whatever the later error says.
+Compare the release part only — the engine reports a build-metadata suffix the
+CLI pin does not have, so `client-version=v1.0.0-beta.27` against
+`server-version=v1.0.0-beta.27+400b82d6` is a match, not a mismatch.
 
 Fix it by moving the *engine* to the pinned version in gitops, not by reverting
 `DAGGER_VERSION` — the pin is meant to track the engine, and reverting it just
