@@ -1,0 +1,168 @@
+package k8s
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+// SandboxTemplate API (kubernetes-sigs/agent-sandbox extensions).
+const (
+	sandboxTemplateAPIVersion = "extensions.agents.x-k8s.io/v1beta1"
+	sandboxTemplateKind       = "SandboxTemplate"
+	sandboxTemplatesPath      = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/%s/sandboxtemplates"
+)
+
+// WorkspaceTemplateName is the SandboxTemplate a loop's IDE workspaces are
+// claimed from. One per loop; the same name every time.
+func WorkspaceTemplateName(loopName string) string {
+	return SafeJobName("agentloop-workspace", loopName)
+}
+
+// sandboxTemplate is the subset of the SandboxTemplate object agentloop
+// writes. PodSpec stays a map, as everywhere in this package, so the
+// operator's template passes through without being re-modelled.
+type sandboxTemplate struct {
+	APIVersion string              `json:"apiVersion"`
+	Kind       string              `json:"kind"`
+	Metadata   ObjectMeta          `json:"metadata"`
+	Spec       sandboxTemplateSpec `json:"spec"`
+}
+
+type sandboxTemplateSpec struct {
+	PodTemplate             sandboxPodTemplate `json:"podTemplate"`
+	NetworkPolicyManagement string             `json:"networkPolicyManagement"`
+}
+
+type sandboxPodTemplate struct {
+	Metadata sandboxPodMetadata `json:"metadata"`
+	Spec     PodSpec            `json:"spec"`
+}
+
+type sandboxPodMetadata struct {
+	Labels map[string]string `json:"labels"`
+}
+
+// workspaceLabels mark agentloop's workspace templates and their Pods, the
+// counterpart of the agentloop-worker labels on worker Jobs.
+func workspaceLabels(loopName string) map[string]string {
+	return map[string]string{
+		"app.kubernetes.io/name":       "agentloop-workspace",
+		"app.kubernetes.io/managed-by": "agentloop",
+		"agentloop.io/loop":            loopName,
+	}
+}
+
+// buildWorkspaceTemplate returns the loop's SandboxTemplate: the workspace
+// PodSpec built from the dispatcher's podEnv, i.e. from the same template,
+// images, Secrets and devcontainer setting as its worker Jobs.
+//
+// networkPolicyManagement is Unmanaged on purpose. A Managed policy would be
+// created on the cluster the Sandbox object lives in, while Liqo runs the Pod
+// on a virtual node's cluster, where that policy is not enforced; network
+// policy for workspaces comes with the SSH gateway (#1516, phase B).
+func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTemplate, error) {
+	podSpec, err := buildWorkspacePodSpec(ctx, d.podEnv())
+	if err != nil {
+		return nil, err
+	}
+	labels := workspaceLabels(d.LoopName)
+	return &sandboxTemplate{
+		APIVersion: sandboxTemplateAPIVersion,
+		Kind:       sandboxTemplateKind,
+		Metadata:   ObjectMeta{Name: WorkspaceTemplateName(d.LoopName), Namespace: d.Namespace, Labels: labels},
+		Spec: sandboxTemplateSpec{
+			PodTemplate:             sandboxPodTemplate{Metadata: sandboxPodMetadata{Labels: labels}, Spec: podSpec},
+			NetworkPolicyManagement: "Unmanaged",
+		},
+	}, nil
+}
+
+// WorkspaceTemplates keeps every loop's SandboxTemplate in step with its
+// worker environment. Dispatchers are rebuilt every tick, so it outlives them
+// and remembers what it last wrote: an unchanged template costs no API call.
+// The memory is only an optimisation; after a restart each template is
+// written once more.
+type WorkspaceTemplates struct {
+	mu      sync.Mutex
+	applied map[string][sha256.Size]byte
+}
+
+// NewWorkspaceTemplates returns an empty WorkspaceTemplates.
+func NewWorkspaceTemplates() *WorkspaceTemplates {
+	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}}
+}
+
+// Ensure creates or updates d's loop's SandboxTemplate so it matches the
+// workspace PodSpec built from d. It needs the dispatcher fully configured
+// (GRPC included).
+func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error {
+	want, err := d.buildWorkspaceTemplate(ctx)
+	if err != nil {
+		return fmt.Errorf("k8s: build workspace template for loop %s: %w", d.LoopName, err)
+	}
+	body, err := json.Marshal(want)
+	if err != nil {
+		return fmt.Errorf("k8s: encode workspace template for loop %s: %w", d.LoopName, err)
+	}
+	sum := sha256.Sum256(body)
+	key := want.Metadata.Namespace + "/" + want.Metadata.Name
+
+	w.mu.Lock()
+	unchanged := w.applied[key] == sum
+	w.mu.Unlock()
+	if unchanged {
+		return nil
+	}
+
+	if err := applySandboxTemplate(ctx, d.Client, want); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.applied[key] = sum
+	w.mu.Unlock()
+	return nil
+}
+
+// applySandboxTemplate creates want, or updates the existing object to it.
+// agentloop owns the spec and its labels; everything else on the stored object
+// — annotations, finalizers, ownerReferences, labels others added, status — is
+// kept, so another controller adding a finalizer or annotation is not undone.
+// The PUT carries the stored resourceVersion, so a concurrent writer makes it
+// fail (and the next tick retry) rather than be overwritten silently.
+func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemplate) error {
+	collection := fmt.Sprintf(sandboxTemplatesPath, want.Metadata.Namespace)
+	path := collection + "/" + want.Metadata.Name
+
+	var existing map[string]any
+	err := client.do(ctx, http.MethodGet, path, nil, &existing)
+	if IsNotFound(err) {
+		if err := client.do(ctx, http.MethodPost, collection, want, nil); err != nil {
+			return fmt.Errorf("k8s: create SandboxTemplate %s: %w", path, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("k8s: get SandboxTemplate %s: %w", path, err)
+	}
+	meta, _ := existing["metadata"].(map[string]any)
+	if meta == nil {
+		return fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata", path)
+	}
+	labels, _ := meta["labels"].(map[string]any)
+	if labels == nil {
+		labels = map[string]any{}
+	}
+	for k, v := range want.Metadata.Labels {
+		labels[k] = v
+	}
+	meta["labels"] = labels
+	existing["spec"] = want.Spec
+	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
+		return fmt.Errorf("k8s: update SandboxTemplate %s: %w", path, err)
+	}
+	return nil
+}
