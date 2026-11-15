@@ -67,7 +67,7 @@ func workspaceTestTemplate() PodSpec {
 			"name":            "sidecar",
 			"image":           "registry.example/sidecar:1",
 			"env":             []any{map[string]any{"name": "SIDECAR_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-sidecar", "key": "k"}}}},
-			"securityContext": map[string]any{"privileged": true, "capabilities": map[string]any{"add": []any{"SYS_ADMIN"}, "drop": []any{"NET_RAW"}}},
+			"securityContext": map[string]any{"privileged": true, "capabilities": map[string]any{"add": []any{"SYS_ADMIN", "CHOWN", "cap_net_admin"}, "drop": []any{"ALL"}}},
 			"volumeDevices":   []any{map[string]any{"name": "disk", "devicePath": "/dev/xvda"}},
 			"volumeMounts":    []any{map[string]any{"name": "repo-data", "mountPath": "/repo-data"}},
 		}},
@@ -90,7 +90,7 @@ func workspaceTestTemplate() PodSpec {
 var templateSecretNames = []string{
 	"agentloop-secrets", "agentloop-otlp-jwt", "agentloop-sidecar", "agentloop-ssh", "serviceAccountToken", "$(OTLP_JWT)",
 	"agentloop-worker-env", "agentloop-worker-files", "agentloop-repo-acme-env", "agentloop-repo-acme-files",
-	"persistentVolumeClaim", "secrets-store.csi.k8s.io", "hostNetwork", "privileged", "SYS_ADMIN", "volumeDevices",
+	"persistentVolumeClaim", "secrets-store.csi.k8s.io", "hostNetwork", "privileged", "SYS_ADMIN", "cap_net_admin", "volumeDevices",
 }
 
 var workspaceTestGRPC = &GRPCWorkerConfig{
@@ -231,7 +231,7 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			if sc, ok := c["securityContext"].(map[string]any); ok {
 				delete(sc, "privileged")
 				if caps, ok := sc["capabilities"].(map[string]any); ok {
-					delete(caps, "add")
+					caps["add"] = []any{"CHOWN"} // runtime default: kept
 				}
 			}
 		}

@@ -88,8 +88,11 @@
             "name": "sidecar",
             "securityContext": {
               "capabilities": {
+                "add": [
+                  "CHOWN"
+                ],
                 "drop": [
-                  "NET_RAW"
+                  "ALL"
                 ]
               }
             },
