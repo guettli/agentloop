@@ -1,0 +1,182 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "labels": {
+      "agentloop.io/issue": "42",
+      "agentloop.io/kind": "issue",
+      "agentloop.io/loop": "acme",
+      "app.kubernetes.io/managed-by": "agentloop",
+      "app.kubernetes.io/name": "agentloop-worker"
+    },
+    "name": "agentloop-acme-issue-42-run-20260101t000000z",
+    "namespace": "agentloop"
+  },
+  "spec": {
+    "activeDeadlineSeconds": 2640,
+    "backoffLimit": 0,
+    "template": {
+      "metadata": {
+        "labels": {
+          "agentloop.io/issue": "42",
+          "agentloop.io/kind": "issue",
+          "agentloop.io/loop": "acme",
+          "app.kubernetes.io/managed-by": "agentloop",
+          "app.kubernetes.io/name": "agentloop-worker"
+        },
+        "name": "agentloop-acme-issue-42-run-20260101t000000z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "env": [
+              {
+                "name": "FROM_TEMPLATE",
+                "value": "1"
+              },
+              {
+                "name": "AGENTLOOP_ISSUE_NUMBER",
+                "value": "42"
+              },
+              {
+                "name": "AGENTLOOP_ISSUE_TITLE",
+                "value": "Fix the widget"
+              },
+              {
+                "name": "AGENTLOOP_ISSUE_URL",
+                "value": "https://forge.example/acme/acme/issues/42"
+              },
+              {
+                "name": "ENVBUILDER_WORKSPACE_FOLDER",
+                "value": "/data/agentloop/acme/issues/42"
+              },
+              {
+                "name": "ENVBUILDER_INIT_COMMAND",
+                "value": "/bin/sh"
+              },
+              {
+                "name": "ENVBUILDER_INIT_SCRIPT",
+                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42/run-20260101T000000Z/stderr' '--acpx-config' '$ROOT/acme/issues/42/run-20260101T000000Z/acpx-config'"
+              },
+              {
+                "name": "ENVBUILDER_FALLBACK_IMAGE",
+                "value": "ghcr.io/acme/dev:1"
+              },
+              {
+                "name": "ENVBUILDER_CACHE_REPO",
+                "value": "ghcr.io/guettlibot/agentloop-devcontainer-cache"
+              },
+              {
+                "name": "ENVBUILDER_PUSH_IMAGE",
+                "value": "true"
+              },
+              {
+                "name": "ENVBUILDER_EXIT_ON_PUSH_FAILURE",
+                "value": "true"
+              },
+              {
+                "name": "DOCKER_CONFIG",
+                "value": "/data/.docker"
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "agentloop-worker-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-issue-42-env",
+                  "optional": true
+                }
+              }
+            ],
+            "image": "ghcr.io/coder/envbuilder:1.3.0",
+            "name": "worker",
+            "securityContext": {
+              "runAsUser": 0
+            },
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              }
+            ]
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "ghcr"
+          }
+        ],
+        "initContainers": [
+          {
+            "command": [
+              "/bin/true"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "prep",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
+          },
+          {
+            "command": [
+              "sh",
+              "-c",
+              "mkdir -p '/data/.docker' \u0026\u0026 printf '%s' \"$DOCKERCONFIGJSON\" \u003e '/data/.docker'/config.json"
+            ],
+            "env": [
+              {
+                "name": "DOCKERCONFIGJSON",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "key": ".dockerconfigjson",
+                    "name": "ghcr-pull"
+                  }
+                }
+              }
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "envbuilder-docker-config",
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              }
+            ]
+          }
+        ],
+        "restartPolicy": "Never",
+        "securityContext": {
+          "fsGroup": 1000
+        },
+        "serviceAccountName": "agentloop-worker",
+        "volumes": [
+          {
+            "name": "data",
+            "persistentVolumeClaim": {
+              "claimName": "repo-data"
+            }
+          },
+          {
+            "configMap": {
+              "name": "agentloop-config"
+            },
+            "name": "ro-config"
+          }
+        ]
+      }
+    },
+    "ttlSecondsAfterFinished": 3600
+  },
+  "status": {}
+}
