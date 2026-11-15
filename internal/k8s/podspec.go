@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
@@ -38,9 +39,9 @@ type workerPodInput struct {
 	GRPC *GRPCWorkerConfig
 }
 
-// workerPodInput assembles the dispatcher's half of a workerPodInput; the
-// caller supplies the per-run fields.
-func (d *JobDispatcher) workerPodInput(acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) workerPodInput {
+// podInput assembles the dispatcher's half of a workerPodInput; the caller
+// supplies the per-run fields.
+func (d *JobDispatcher) podInput(acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) workerPodInput {
 	return workerPodInput{
 		Template:            d.Template,
 		LoopName:            d.LoopName,
@@ -62,14 +63,18 @@ func (d *JobDispatcher) workerPodInput(acpxConfigPath string, issue agent.Issue,
 // devcontainer), the caller's trace context, the "-env" Secrets as envFrom,
 // the "-files" Secrets as volumes (not in devcontainer mode) and, for a
 // PV-free worker, the termination grace period its wind-down snapshot needs.
-// The template is never mutated.
-func buildWorkerPodSpec(ctx context.Context, in workerPodInput) PodSpec {
-	var podSpec PodSpec
-	if in.Devcontainer {
-		podSpec = overlayDevcontainerWorker(ctx, in.Template, in.AgentloopBinary, in.EnvbuilderImage, in.WorkerImage, in.DefaultImage, in.EnvbuilderCacheRepo, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
-	} else {
-		podSpec = overlayWorkerCommand(in.Template, in.AgentloopBinary, in.WorkerImage, in.DefaultImage, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
+//
+// The template is shared by every run of a loop and is never mutated: it is
+// deep-copied first, and a template that cannot be copied fails the build
+// instead of being written into. The build makes no API calls; its only side
+// effects are reading the global OpenTelemetry propagator (traceparent) and
+// the warnings stripReadOnlyMountsForDevcontainer logs in devcontainer mode.
+func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error) {
+	template, err := deepCopyPodSpec(in.Template)
+	if err != nil {
+		return nil, fmt.Errorf("k8s: copy worker pod template: %w", err)
 	}
+	podSpec := overlayWorker(ctx, template, in)
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
@@ -99,5 +104,14 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) PodSpec {
 	if in.GRPC != nil {
 		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
 	}
-	return podSpec
+	return podSpec, nil
+}
+
+// overlayWorker lays the worker command over the (already copied) template:
+// coder/envbuilder in devcontainer mode, the agentloop binary otherwise.
+func overlayWorker(ctx context.Context, template PodSpec, in workerPodInput) PodSpec {
+	if in.Devcontainer {
+		return overlayDevcontainerWorker(ctx, template, in.AgentloopBinary, in.EnvbuilderImage, in.WorkerImage, in.DefaultImage, in.EnvbuilderCacheRepo, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
+	}
+	return overlayWorkerCommand(template, in.AgentloopBinary, in.WorkerImage, in.DefaultImage, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
 }

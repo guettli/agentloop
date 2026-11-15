@@ -309,13 +309,10 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, err
 	}
 
-	podSpec := buildWorkerPodSpec(ctx, d.workerPodInput(acpxConfigPath, issue, spec))
-	// buildWorkerPodSpec skips the "-files" Secret volumes in devcontainer mode
-	// (envbuilder can't temp-remount a read-only Secret volume), so such
-	// Secrets exist but are NOT delivered to this worker. Warn loudly rather
-	// than let the drop stay invisible and surface later as a confusing "file
-	// not found" inside the run (issue #1330). Move the keys to a -env Secret,
-	// or disable devcontainer mode for this loop.
+	podSpec, err := buildWorkerPodSpec(ctx, d.podInput(acpxConfigPath, issue, spec))
+	if err != nil {
+		return lock.Info{}, err
+	}
 	if d.Devcontainer {
 		d.warnUndeliveredFileSecrets(ctx, issue.Number)
 	}
@@ -368,7 +365,11 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 }
 
 // warnUndeliveredFileSecrets logs the "-files" Secrets a devcontainer worker
-// for this issue will not get. A probe failure is not fatal — the run can
+// for this issue will not get: buildWorkerPodSpec skips their volumes because
+// envbuilder can't temp-remount a read-only Secret volume. Warning loudly keeps
+// the drop from surfacing later as a confusing "file not found" inside the run
+// (issue #1330); the fix is moving the keys to a -env Secret, or disabling
+// devcontainer mode for the loop. A probe failure is not fatal — the run can
 // still start with its -env Secrets; it is only noted.
 func (d *JobDispatcher) warnUndeliveredFileSecrets(ctx context.Context, issueNumber int) {
 	present, err := presentFileSecrets(ctx, d.Client, d.Namespace, d.LoopName, issueNumber)
