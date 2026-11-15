@@ -78,6 +78,12 @@ type schedulerOpts struct {
 	RunStoreEndpoint string
 	RunStoreToken    string
 
+	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
+	// step with the loop's worker environment, so IDE workspaces run in the
+	// same environment as the agents (#1516, A2). Off unless the daemon's
+	// cluster has agent-sandbox installed.
+	WorkspaceTemplates bool
+
 	// ConfigDB is the v2 "config in the DB" store the tick reads its repo set
 	// from (issue #661). Required: the v1 file loader is gone (issue #687), so
 	// the daemon has no source of truth if this is nil.
@@ -221,6 +227,10 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		slog.InfoContext(ctx, "dispatch RBAC preflight ok",
 			"component", "scheduler", "namespace", client.Namespace)
 	}
+	var workspaces *k8s.WorkspaceTemplates
+	if opts.WorkspaceTemplates {
+		workspaces = k8s.NewWorkspaceTemplates()
+	}
 	return func(r *config.Repo) (agent.Dispatcher, error) {
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)
 		if err != nil {
@@ -237,6 +247,15 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
 			Token:            opts.RunStoreToken,
+		}
+		if workspaces != nil {
+			// A workspace template that cannot be written must not stop the
+			// loop's agents: log loudly and try again next tick (an unchanged,
+			// already-written template costs no API call).
+			if err := workspaces.Ensure(ctx, d); err != nil {
+				slog.ErrorContext(ctx, "could not update the loop's IDE workspace SandboxTemplate",
+					"component", "scheduler", "loop", r.Name, "template", k8s.WorkspaceTemplateName(r.Name), "err", err)
+			}
 		}
 		return d, nil
 	}, nil
