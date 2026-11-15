@@ -1115,6 +1115,13 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 // (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
 // untouched so the operator's PodSpec is the source of truth.
 func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+	return overlayPlain(base, workerImage, defaultImage, workerRun(binary, acpxConfigPath, issue, spec, grpc))
+}
+
+// overlayPlain lays run's main process over container[0] of the template: the
+// image (per-repo override, else the template's, else the daemon's), the
+// command line, and run's env. See overlayWorkerCommand.
+func overlayPlain(base PodSpec, workerImage, defaultImage string, run podRun) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -1141,8 +1148,8 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 	} else if img, _ := c0["image"].(string); img == "" && defaultImage != "" {
 		c0["image"] = defaultImage
 	}
-	c0["command"] = []string{binary}
-	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath, grpc)
+	c0["command"] = []string{run.Argv[0]}
+	c0["args"] = run.Argv[1:]
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
 	}
@@ -1162,12 +1169,8 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 		}
 	}
 	envs, _ := c0["env"].([]any)
-	extra := issueEnv(issue)
-	if grpc != nil {
-		extra = append(extra, runstoreEnv(grpc)...)
-	}
-	c0["env"] = append(envs, extra...)
-	ensurePrepDataDirs(clone, spec)
+	c0["env"] = append(envs, run.Env...)
+	ensurePrepDataDirs(clone, run.Spec)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
@@ -1201,6 +1204,13 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 // envbuilder-docker-config init container below) rather than a Secret file
 // mount, which envbuilder's temp-remount of "/" breaks on (#1187).
 func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+	return overlayDevcontainer(ctx, base, envbuilderImage, fallbackImage, defaultImage, cacheRepo, workerRun(binary, acpxConfigPath, issue, spec, grpc))
+}
+
+// overlayDevcontainer replaces container[0] with coder/envbuilder, which
+// builds the repo's devcontainer and then execs run's main process inside it.
+// See overlayDevcontainerWorker.
+func overlayDevcontainer(ctx context.Context, base PodSpec, envbuilderImage, fallbackImage, defaultImage, cacheRepo string, run podRun) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -1218,7 +1228,7 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	// untouched — and envbuilder rebuilds "/" and temp-remounts everything it
 	// finds, which fails on a read-only mount. Drop those too (#1405).
 	volumes, _ := clone["volumes"].([]any)
-	stripReadOnlyMountsForDevcontainer(ctx, c0, volumes, issue)
+	stripReadOnlyMountsForDevcontainer(ctx, c0, volumes, run.Issue)
 
 	// The image for the helper init containers below. The template may pin it;
 	// otherwise use the image this daemon runs (#476). The previous hardcoded
@@ -1243,15 +1253,12 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	if home != "" {
 		script.WriteString("export HOME=" + shellQuote(home) + "; ")
 	}
-	script.WriteString("exec " + shellJoin(append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...)))
+	script.WriteString("exec " + shellJoin(run.Argv))
 
 	envs, _ := c0["env"].([]any)
-	envs = append(envs, issueEnv(issue)...)
-	if grpc != nil {
-		envs = append(envs, runstoreEnv(grpc)...)
-	}
+	envs = append(envs, run.Env...)
 	envs = append(envs,
-		envVar("ENVBUILDER_WORKSPACE_FOLDER", spec.CloneDir),
+		envVar("ENVBUILDER_WORKSPACE_FOLDER", run.Spec.CloneDir),
 		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
 		envVar("ENVBUILDER_INIT_SCRIPT", script.String()),
 	)
@@ -1292,18 +1299,18 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
 	}
-	if grpc != nil {
+	if grpc := run.Clone; grpc != nil {
 		cloneCmd := fmt.Sprintf("git clone --branch %s -- %s %s",
 			shellQuote(grpc.HeadBranch),
 			shellQuote(grpc.RepoURL),
-			shellQuote(spec.CloneDir),
+			shellQuote(run.Spec.CloneDir),
 		)
 		if grpc.CredentialHelper != "" {
 			cloneCmd = fmt.Sprintf("git -c credential.helper= -c credential.helper=%s clone --branch %s -- %s %s",
 				shellQuote(grpc.CredentialHelper),
 				shellQuote(grpc.HeadBranch),
 				shellQuote(grpc.RepoURL),
-				shellQuote(spec.CloneDir),
+				shellQuote(run.Spec.CloneDir),
 			)
 		}
 		cloneImage := templateImage
@@ -1381,7 +1388,7 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 			}
 		}
 	}
-	ensurePrepDataDirs(clone, spec)
+	ensurePrepDataDirs(clone, run.Spec)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
