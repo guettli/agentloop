@@ -67,7 +67,7 @@ func workspaceTestTemplate() PodSpec {
 			"name":            "sidecar",
 			"image":           "registry.example/sidecar:1",
 			"env":             []any{map[string]any{"name": "SIDECAR_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-sidecar", "key": "k"}}}},
-			"securityContext": map[string]any{"privileged": true, "capabilities": map[string]any{"add": []any{"SYS_ADMIN"}, "drop": []any{"NET_RAW"}}},
+			"securityContext": map[string]any{"privileged": true, "capabilities": map[string]any{"add": []any{"SYS_ADMIN", "CHOWN", "cap_net_admin", "cap_setuid", "NET_RAW", "ALL", 7}, "drop": []any{"ALL"}}},
 			"volumeDevices":   []any{map[string]any{"name": "disk", "devicePath": "/dev/xvda"}},
 			"volumeMounts":    []any{map[string]any{"name": "repo-data", "mountPath": "/repo-data"}},
 		}},
@@ -90,7 +90,7 @@ func workspaceTestTemplate() PodSpec {
 var templateSecretNames = []string{
 	"agentloop-secrets", "agentloop-otlp-jwt", "agentloop-sidecar", "agentloop-ssh", "serviceAccountToken", "$(OTLP_JWT)",
 	"agentloop-worker-env", "agentloop-worker-files", "agentloop-repo-acme-env", "agentloop-repo-acme-files",
-	"persistentVolumeClaim", "secrets-store.csi.k8s.io", "hostNetwork", "privileged", "SYS_ADMIN", "volumeDevices",
+	"persistentVolumeClaim", "secrets-store.csi.k8s.io", "hostNetwork", "privileged", "SYS_ADMIN", "cap_net_admin", "NET_RAW", "volumeDevices",
 }
 
 var workspaceTestGRPC = &GRPCWorkerConfig{
@@ -231,7 +231,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			if sc, ok := c["securityContext"].(map[string]any); ok {
 				delete(sc, "privileged")
 				if caps, ok := sc["capabilities"].(map[string]any); ok {
-					delete(caps, "add")
+					// Only the sidecar adds capabilities; of its list, the
+					// runtime defaults survive in their original spelling.
+					caps["add"] = []any{"CHOWN", "cap_setuid"}
 				}
 			}
 		}
@@ -692,5 +694,32 @@ func TestWorkspaceTemplatesEnsureReportsAPIError(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("API calls = %d, want 2 (a failed write must not be cached)", calls)
+	}
+}
+
+// TestDropHostAccessKeepsDefaultCapabilities: added capabilities are filtered
+// to the PSS-baseline set, in containers and init containers alike, matching
+// with or without CAP_ and in any case; NET_RAW, ALL and non-strings go.
+func TestDropHostAccessKeepsDefaultCapabilities(t *testing.T) {
+	caps := func(add ...any) map[string]any {
+		return map[string]any{"securityContext": map[string]any{"capabilities": map[string]any{"add": add, "drop": []any{"ALL"}}}}
+	}
+	spec := PodSpec{
+		"initContainers": []any{caps("CHOWN"), caps("SYS_ADMIN", "NET_RAW", "ALL", 7)},
+		"containers":     []any{caps("cap_chown", "CAP_SETUID", "Kill", "cap_net_admin")},
+	}
+	dropHostAccess(spec)
+	got := func(key string, i int) any {
+		c := spec[key].([]any)[i].(map[string]any)
+		return c["securityContext"].(map[string]any)["capabilities"].(map[string]any)["add"]
+	}
+	if a := got("initContainers", 0); !reflect.DeepEqual(a, []any{"CHOWN"}) {
+		t.Errorf("init container 0 add = %v, want [CHOWN]", a)
+	}
+	if a := got("initContainers", 1); a != nil {
+		t.Errorf("init container 1 add = %v, want none (SYS_ADMIN, NET_RAW, ALL and a non-string all go)", a)
+	}
+	if a := got("containers", 0); !reflect.DeepEqual(a, []any{"cap_chown", "CAP_SETUID", "Kill"}) {
+		t.Errorf("container add = %v, want [cap_chown CAP_SETUID Kill]", a)
 	}
 }
