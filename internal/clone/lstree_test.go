@@ -105,3 +105,51 @@ func TestPathExistsAtRef(t *testing.T) {
 		t.Error("expected an error for an empty path")
 	}
 }
+
+func TestTreeAt(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo")
+	mustGit(t, "", "init", "-b", "main", dir)
+	write := func(f, content string) {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", f)
+	}
+	write(".devcontainer/devcontainer.json", "{}\n")
+	first, err := TreeAt(ctx, dir, "HEAD", ".devcontainer")
+	if err != nil || len(first) != 40 {
+		t.Fatalf("TreeAt = %q, %v", first, err)
+	}
+	root1, err := TreeAt(ctx, dir, "HEAD", "")
+	if err != nil || len(root1) != 40 || root1 == first {
+		t.Fatalf("root TreeAt = %q, %v", root1, err)
+	}
+
+	write("src/main.go", "package main\n")
+	if got, _ := TreeAt(ctx, dir, "HEAD", ".devcontainer"); got != first {
+		t.Errorf("a change outside .devcontainer changed its tree: %s -> %s", first, got)
+	}
+	if got, _ := TreeAt(ctx, dir, "HEAD", ""); got == root1 {
+		t.Error("the root tree did not change with a new file")
+	}
+	write(".devcontainer/Dockerfile", "FROM alpine\n")
+	if got, _ := TreeAt(ctx, dir, "HEAD", ".devcontainer"); got == first {
+		t.Error("a change inside .devcontainer kept its tree")
+	}
+
+	if got, err := TreeAt(ctx, dir, "HEAD", "nope"); err != nil || got != "" {
+		t.Errorf("missing dir: %q, %v; want \"\", nil", got, err)
+	}
+	if got, err := TreeAt(ctx, dir, "HEAD", "src/main.go"); err != nil || got != "" {
+		t.Errorf("a file is not a tree: %q, %v", got, err)
+	}
+	if _, err := TreeAt(ctx, dir, "deadbeef", ".devcontainer"); err == nil {
+		t.Error("expected an error for an unresolvable ref")
+	}
+}

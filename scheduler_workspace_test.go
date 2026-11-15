@@ -131,3 +131,35 @@ func TestSchedulerFactoryToleratesWorkspaceTemplateFailure(t *testing.T) {
 		t.Fatalf("expected the factory to try the SandboxTemplate, got %v", calls)
 	}
 }
+
+// TestSchedulerFactoryWiresPrebuild: --devcontainer-prebuild gives every
+// dispatcher the same Prebuilds, and the cache repo and Secret flags reach
+// each dispatcher (#1516, A3).
+func TestSchedulerFactoryWiresPrebuild(t *testing.T) {
+	_, client := newFakeDaemon(t, http.StatusOK)
+	factory, err := schedulerDispatcherFactory(context.Background(), client, schedulerOpts{
+		JobTemplate:           "agentloop-job-template",
+		WorkerBinary:          "/agentloop-bin/agentloop",
+		DevcontainerPrebuild:  true,
+		EnvbuilderCacheRepo:   "registry.example:5000/agentloop-devcontainer",
+		EnvbuilderCacheSecret: "agentloop-zot-push",
+	})
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+	var first *k8s.Prebuilds
+	for _, name := range []string{"acme", "other"} {
+		d, err := factory(minimalRepo(name))
+		if err != nil {
+			t.Fatalf("build dispatcher: %v", err)
+		}
+		jd := d.(*k8s.JobDispatcher)
+		if jd.EnvbuilderCacheRepo != "registry.example:5000/agentloop-devcontainer" || jd.EnvbuilderCacheSecret != "agentloop-zot-push" {
+			t.Errorf("%s: cache repo %q secret %q", name, jd.EnvbuilderCacheRepo, jd.EnvbuilderCacheSecret)
+		}
+		if jd.Prebuilds == nil || (first != nil && jd.Prebuilds != first) {
+			t.Errorf("%s: Prebuilds %p, want one shared instance", name, jd.Prebuilds)
+		}
+		first = jd.Prebuilds
+	}
+}
