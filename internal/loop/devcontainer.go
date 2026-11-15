@@ -1,11 +1,14 @@
 package loop
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
 
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/meta"
@@ -143,4 +146,69 @@ func (r *Runner) devcontainerInGit(ctx context.Context) (bool, error) {
 // sibling of IssuesDir so its key files are never mistaken for an issue dir.
 func (r *Runner) repoMetaStore() *meta.Store {
 	return meta.New(filepath.Join(filepath.Dir(r.IssuesDir), "repo-meta"))
+}
+
+// devcontainerDir is the directory envbuilder builds the environment from.
+const devcontainerDir = ".devcontainer"
+
+// prepareDevcontainer hands a devcontainer-mode loop's dispatcher the content
+// key of the base branch's devcontainer, so its workers run the matching
+// prebuilt image, or start one being built (#1516 A3). A key that cannot be
+// computed is passed as "", which keeps the envbuilder build; it never fails
+// the tick.
+func (r *Runner) prepareDevcontainer(ctx context.Context) {
+	if !r.Repo.Config.Devcontainer {
+		return
+	}
+	p, ok := r.dispatcher().(agent.DevcontainerPreparer)
+	if !ok {
+		return
+	}
+	key, err := r.devcontainerKey(ctx)
+	if err != nil {
+		slog.DebugContext(ctx, "devcontainer key unknown; workers build with envbuilder",
+			"component", "loop", "loop", r.Repo.Name, "err", err)
+		key = ""
+	}
+	p.UseDevcontainer(ctx, key)
+}
+
+// devcontainerKey is the git tree SHA of .devcontainer/ at the head of the
+// base branch: it changes exactly when a file in it changes. A
+// devcontainer.json that reaches outside the directory ("..", e.g. a build
+// context of the repo root) makes the build depend on the whole repo, so then
+// the key is the root tree and changes with every commit. "" (no error)
+// means there is no .devcontainer/.
+func (r *Runner) devcontainerKey(ctx context.Context) (string, error) {
+	if r.DevcontainerKey != nil {
+		return r.DevcontainerKey(ctx)
+	}
+	if err := r.ensureCloneCache(ctx); err != nil {
+		return "", err
+	}
+	dir := r.cloneCacheDir()
+	sha, err := clone.ResolveRef(ctx, dir, "origin/"+r.Repo.Config.HeadBranch)
+	if err != nil {
+		return "", err
+	}
+	return devcontainerKeyAt(ctx, dir, sha)
+}
+
+// devcontainerKeyAt is devcontainerKey for the commit sha in the clone dir.
+func devcontainerKeyAt(ctx context.Context, dir, sha string) (string, error) {
+	tree, err := clone.TreeAt(ctx, dir, sha, devcontainerDir)
+	if err != nil || tree == "" {
+		return "", err
+	}
+	config, _, err := clone.FileContentAt(ctx, dir, sha, devcontainerConfigPath)
+	if err != nil {
+		return "", err
+	}
+	if bytes.Contains(config, []byte(`".."`)) || bytes.Contains(config, []byte(`"../`)) {
+		if tree, err = clone.TreeAt(ctx, dir, sha, ""); err != nil {
+			return "", err
+		}
+		return "repo-tree:" + tree, nil
+	}
+	return "devcontainer-tree:" + tree, nil
 }

@@ -149,3 +149,13 @@ type StartFailure struct {
 	// existing infra-retry path handles it.
 	Timeout bool
 }
+
+// DevcontainerPreparer is implemented by dispatchers that can run a
+// devcontainer-mode worker from a prebuilt image (#1516 A3). The loop calls
+// UseDevcontainer once per tick, before it starts runs, with a content key of
+// the repo's devcontainer on the base branch (git tree of .devcontainer/), or
+// "" when it could not tell. The dispatcher then uses the matching prebuilt
+// image, if one exists, and otherwise builds as before.
+type DevcontainerPreparer interface {
+	UseDevcontainer(ctx context.Context, treeKey string)
+}

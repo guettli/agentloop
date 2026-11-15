@@ -31,6 +31,12 @@ type podEnv struct {
 	// envbuilder image and layer-cache repo used in devcontainer mode.
 	EnvbuilderImage     string
 	EnvbuilderCacheRepo string
+	// EnvbuilderCacheSecret is the dockerconfigjson Secret for the layer
+	// cache; empty means ghcr-pull.
+	EnvbuilderCacheSecret string
+	// PrebuiltImage, when set in devcontainer mode, is a prebuilt image of the
+	// loop's devcontainer, run instead of building it (prebuild.go).
+	PrebuiltImage string
 	// GRPC, when non-nil, makes worker Pods PV-free (RunStore over gRPC) and
 	// tells devcontainer Pods how to clone the repo.
 	GRPC *GRPCWorkerConfig
@@ -39,15 +45,17 @@ type podEnv struct {
 // podEnv is the loop-wide environment of this dispatcher's Pods.
 func (d *JobDispatcher) podEnv() podEnv {
 	return podEnv{
-		Template:            d.Template,
-		LoopName:            d.LoopName,
-		AgentloopBinary:     d.AgentloopBinary,
-		WorkerImage:         d.WorkerImage,
-		DefaultImage:        d.DefaultImage,
-		Devcontainer:        d.Devcontainer,
-		EnvbuilderImage:     d.envbuilderImage(),
-		EnvbuilderCacheRepo: d.envbuilderCacheRepo(),
-		GRPC:                d.GRPC,
+		Template:              d.Template,
+		LoopName:              d.LoopName,
+		AgentloopBinary:       d.AgentloopBinary,
+		WorkerImage:           d.WorkerImage,
+		DefaultImage:          d.DefaultImage,
+		Devcontainer:          d.Devcontainer,
+		EnvbuilderImage:       d.envbuilderImage(),
+		EnvbuilderCacheRepo:   d.envbuilderCacheRepo(),
+		EnvbuilderCacheSecret: d.EnvbuilderCacheSecret,
+		PrebuiltImage:         d.prebuiltImage,
+		GRPC:                  d.GRPC,
 	}
 }
 
@@ -84,11 +92,16 @@ const (
 	// workspaceSecrets: agentloop-workspace-*, agentloop-repo-<loop>-workspace-*
 	// (see workspaceSecretLevels).
 	workspaceSecrets
+	// noConventionSecrets: none (the devcontainer prebuild Job).
+	noConventionSecrets
 )
 
 func (a secretAudience) levels(loopName string, issueNumber int, suffix string) []secretLevel {
-	if a == workspaceSecrets {
+	switch a {
+	case workspaceSecrets:
 		return workspaceSecretLevels(loopName, suffix)
+	case noConventionSecrets:
+		return nil
 	}
 	return conventionLevels(loopName, issueNumber, suffix)
 }
@@ -392,9 +405,21 @@ func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) 
 // in devcontainer mode, the plain main process otherwise.
 func overlayRun(ctx context.Context, template PodSpec, env podEnv, run podRun) PodSpec {
 	if env.Devcontainer {
-		return overlayDevcontainer(ctx, template, env.EnvbuilderImage, env.WorkerImage, env.DefaultImage, env.EnvbuilderCacheRepo, run)
+		return overlayDevcontainer(ctx, template, env.devcontainerImages(), run)
 	}
 	return overlayPlain(template, env.WorkerImage, env.DefaultImage, run)
+}
+
+// devcontainerImages are env's images for overlayDevcontainer.
+func (env podEnv) devcontainerImages() devcontainerImages {
+	return devcontainerImages{
+		Envbuilder:  env.EnvbuilderImage,
+		Fallback:    env.WorkerImage,
+		Default:     env.DefaultImage,
+		CacheRepo:   env.EnvbuilderCacheRepo,
+		CacheSecret: env.EnvbuilderCacheSecret,
+		Prebuilt:    env.PrebuiltImage,
+	}
 }
 
 // workerPodInput is everything that determines a worker Pod's spec: the loop's

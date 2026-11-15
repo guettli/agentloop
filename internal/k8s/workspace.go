@@ -58,14 +58,21 @@ func workspaceLabels(loopName string) map[string]string {
 
 // buildWorkspaceTemplate returns the loop's SandboxTemplate: the workspace
 // PodSpec built from the dispatcher's podEnv, i.e. from the same template,
-// images, Secrets and devcontainer setting as its worker Jobs.
+// images, Secrets and devcontainer setting as its worker Jobs — including the
+// prebuilt devcontainer image, once there is one.
 //
 // networkPolicyManagement is Unmanaged on purpose. A Managed policy would be
 // created on the cluster the Sandbox object lives in, while Liqo runs the Pod
 // on a virtual node's cluster, where that policy is not enforced; network
 // policy for workspaces comes with the SSH gateway (#1516, phase B).
 func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTemplate, error) {
-	podSpec, err := buildWorkspacePodSpec(ctx, d.podEnv())
+	env := d.podEnv()
+	if env.PrebuiltImage == "" && env.Devcontainer {
+		// The template is written before the tick's UseDevcontainer; take the
+		// image the loop's workers last ran (#1516 A3).
+		env.PrebuiltImage = d.Prebuilds.Latest(d.LoopName)
+	}
+	podSpec, err := buildWorkspacePodSpec(ctx, env)
 	if err != nil {
 		return nil, err
 	}

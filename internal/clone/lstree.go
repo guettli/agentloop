@@ -70,3 +70,26 @@ func PathExistsAtRef(ctx context.Context, dir, sha, path string) (bool, error) {
 	}
 	return len(strings.TrimSpace(string(out))) > 0, nil
 }
+
+// TreeAt returns the git tree SHA of the directory path at the commit-ish sha
+// ("" for the root tree), or "" with a nil error when path is not a directory
+// there. A non-zero git exit other than "not found" surfaces as an error.
+func TreeAt(ctx context.Context, dir, sha, path string) (string, error) {
+	if sha == "" {
+		return "", fmt.Errorf("clone.TreeAt: empty sha")
+	}
+	if path == "" {
+		out, err := gitOutputCmd(ctx, dir, "rev-parse", "--verify", sha+"^{tree}")
+		return strings.TrimSpace(out), err
+	}
+	out, err := gitOutputCmd(ctx, dir, "ls-tree", "-d", sha, "--", path)
+	if err != nil {
+		return "", err
+	}
+	// "<mode> tree <sha>\t<path>"
+	fields := strings.Fields(out)
+	if len(fields) < 3 || fields[1] != "tree" {
+		return "", nil
+	}
+	return fields[2], nil
+}
