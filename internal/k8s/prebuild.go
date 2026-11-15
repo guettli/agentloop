@@ -626,7 +626,7 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	if err != nil {
 		return nil, err
 	}
-	if err := splitBuildAndProbe(spec); err != nil {
+	if err := splitBuildAndProbe(spec, env.AgentloopBinary); err != nil {
 		return nil, err
 	}
 	spec["restartPolicy"] = "Never"
@@ -651,7 +651,11 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 // containers with one "probe": the same envbuilder with the same options plus
 // ENVBUILDER_GET_CACHED_IMAGE, which prints the pushed image instead of
 // building. Template sidecars are dropped; they would keep the Job running.
-func splitBuildAndProbe(spec PodSpec) error {
+//
+// The build container runs envbuilder under `agentloop envbuilder-build`
+// (from binary, the injected agentloop), which ends the step successfully
+// when envbuilder hangs after a successful push; see package envbuilderrun.
+func splitBuildAndProbe(spec PodSpec, binary string) error {
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
 		return fmt.Errorf("k8s: prebuild Pod has no container")
@@ -665,6 +669,15 @@ func splitBuildAndProbe(spec PodSpec) error {
 		return err
 	}
 	build["name"] = "build"
+	if binary != "" {
+		argv := stringSlice(build["command"])
+		if len(argv) == 0 {
+			argv = []string{prebuiltEnvbuilderBinary}
+		}
+		argv = append(argv, stringSlice(build["args"])...)
+		build["command"] = append([]string{binary, "envbuilder-build", "--"}, argv...)
+		delete(build, "args")
+	}
 	probe, err := deepCopyPodSpec(c0)
 	if err != nil {
 		return err
@@ -684,5 +697,23 @@ func splitBuildAndProbe(spec PodSpec) error {
 	initContainers, _ := spec["initContainers"].([]any)
 	spec["initContainers"] = append(initContainers, build)
 	spec["containers"] = []any{probe}
+	return nil
+}
+
+// stringSlice reads a container's command or args, which is []string when
+// built in Go and []any when decoded from a template.
+func stringSlice(v any) []string {
+	switch v := v.(type) {
+	case []string:
+		return append([]string(nil), v...)
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, e := range v {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +135,13 @@ func TestPrebuildJobShape(t *testing.T) {
 	if build["name"] != "build" || build["image"] != DefaultEnvbuilderImage {
 		t.Fatalf("last init container = %v %v, want build with envbuilder", build["name"], build["image"])
 	}
+	wantCmd := []string{"/agentloop-bin/agentloop", "envbuilder-build", "--", prebuiltEnvbuilderBinary}
+	if got := stringSlice(build["command"]); !slices.Equal(got, wantCmd) {
+		t.Errorf("build command = %q, want %q (envbuilder under the post-push hang guard)", got, wantCmd)
+	}
+	if mounts, _ := json.Marshal(build["volumeMounts"]); !strings.Contains(string(mounts), `"mountPath":"/agentloop-bin"`) {
+		t.Errorf("build container does not mount the injected binary: %s", mounts)
+	}
 	bn := envNames(build)
 	if bn["ENVBUILDER_PUSH_IMAGE"] != "true" || bn["ENVBUILDER_CACHE_REPO"] != d.EnvbuilderCacheRepo || bn["ENVBUILDER_INIT_SCRIPT"] == "" {
 		t.Errorf("build env = %v", bn)
@@ -143,6 +151,9 @@ func TestPrebuildJobShape(t *testing.T) {
 		t.Fatalf("containers = %d, want only the probe (sidecars would keep the Job running)", len(containers))
 	}
 	probe := containers[0].(map[string]any)
+	if _, ok := probe["command"]; ok {
+		t.Errorf("probe command = %v, want the envbuilder entrypoint", probe["command"])
+	}
 	pn := envNames(probe)
 	if probe["name"] != probeContainer || pn["ENVBUILDER_GET_CACHED_IMAGE"] != "true" || pn["ENVBUILDER_CACHE_REPO"] != d.EnvbuilderCacheRepo {
 		t.Errorf("probe = %v env %v", probe["name"], pn)

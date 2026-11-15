@@ -126,6 +126,7 @@ func newRootCmd() *cobra.Command {
 		newRepoCmd(),
 		newRetroCmd(),
 		newTriageCmd(),
+		newEnvbuilderBuildCmd(),
 	)
 	return cmd
 }
