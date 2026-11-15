@@ -735,30 +735,62 @@ three that bite most often:
 
 With `--workspace-templates` the daemon keeps one
 [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
-`SandboxTemplate` per loop, named `agentloop-workspace-<loop>`, in its own
-namespace. Its Pod is built by the same code as the loop's worker Pods, from
-the same Job-template ConfigMap, images, devcontainer setting and `-env` /
-`-files` Secrets. A developer workspace claimed from it therefore runs in the
-same environment as the agents working on that repo's issues (#1516).
+`SandboxTemplate` per loop, named `agentloop-workspace-<loop>`, in the
+daemon's namespace. Its Pod is built by the same code as the loop's worker
+Pods, from the same Job-template ConfigMap, images, devcontainer setting and
+the loop's `-env` / `-files` Secrets. A developer workspace claimed from it
+therefore runs in the same environment as the agents working on that repo's
+issues (#1516).
 
 The workspace Pod differs from a worker Pod in exactly these fields, and a test
 (`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
 
-- the main process is `sleep infinity` instead of `agentloop run-issue …`
-  (in devcontainer mode, the envbuilder init script);
-- no `AGENTLOOP_ISSUE_*` and no `RUNSTORE_*` env vars, and no issue-level
-  Secrets. The RunStore token never reaches the container a developer gets a
-  shell in. In devcontainer mode the `clone-repo` init container keeps it, to
-  clone the repo envbuilder builds from;
-- no worker `terminationGracePeriodSeconds`; paths under `/data/workspace`.
+- **The main process** is `sleep infinity` instead of `agentloop run-issue …`
+  (in devcontainer mode, the envbuilder init script). `restartPolicy` is
+  `Always`.
+- **Nothing that belongs to one agent run:** no `AGENTLOOP_ISSUE_*` env vars,
+  no issue-level Secrets, no worker `terminationGracePeriodSeconds`. Paths are
+  under `/data/workspace`.
+- **No fleet credentials.** A developer gets a shell here, and the template is
+  stored long-lived, so `TestWorkspaceCarriesNoFleetCredentials` checks all of
+  the following in every mode:
+  - The RunStore endpoint and token are left out everywhere, including the
+    `clone-repo` init container.
+  - Every Secret the Job template references itself on the main container
+    (`envFrom` secretRefs, `valueFrom.secretKeyRef`) is dropped. In
+    production that is `agentloop-secrets`, which holds the forge tokens and
+    the SOPS age key. The workspace keeps the loop's `agentloop-worker-env` and
+    `agentloop-repo-<loop>-env`, so put what a workspace may see there.
+  - No ServiceAccount token is mounted (`automountServiceAccountToken: false`).
+    The loop's ServiceAccount can read Secrets and create Jobs.
+  - hostPath volumes become `emptyDir`s of the same name. A developer then
+    cannot write into a cache (GOCACHE, npm) that agents on the node build from.
+  - No envbuilder layer cache: neither its push credential nor its env vars.
+    A pushed layer would reach every agent build. Workspace builds are
+    therefore cold until the image is prebuilt (#1516, A3).
 
-`networkPolicyManagement` is `Unmanaged`: a policy would be created where the
-Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster, where
-it would not be enforced.
+Limits of this first step:
 
-The template is written when it changes. An unchanged one costs no API call,
-and after a daemon restart each template is written once more. A failed write
-is logged as an error every tick and does not stop the loop's agents.
+- **No checkout in plain mode.** `/data/workspace` exists but is empty;
+  cloning into a workspace comes with workspaces in the web UI (#1516, B1).
+- **Public repos only in devcontainer mode.** The `clone-repo` init container
+  has no RunStore token, so its credential helper cannot authenticate.
+- `networkPolicyManagement` is `Unmanaged`. A policy would be created where
+  the Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster,
+  where it would not be enforced.
+
+**When the template is written.** Only when what agentloop would write
+changes; an unchanged template costs no API call. After a daemon restart each
+template is written once more.
+
+- An update replaces the spec and agentloop's labels. It keeps annotations,
+  finalizers, ownerReferences and labels that others set.
+- A template deleted or edited by hand is repaired on the next restart or the
+  next change of the loop's environment, not before. A removed loop's
+  template is not deleted.
+- A failed write is logged as an error every tick and does not stop the
+  loop's agents.
+
 Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC for
 `sandboxtemplates.extensions.agents.x-k8s.io` (get, create, update) in its
 namespace.
