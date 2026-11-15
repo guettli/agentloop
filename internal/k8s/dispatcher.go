@@ -309,54 +309,12 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, err
 	}
 
-	var podSpec PodSpec
+	podSpec, err := buildWorkerPodSpec(ctx, d.podInput(acpxConfigPath, issue, spec))
+	if err != nil {
+		return lock.Info{}, err
+	}
 	if d.Devcontainer {
-		podSpec = overlayDevcontainerWorker(ctx, d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.DefaultImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
-	} else {
-		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, d.DefaultImage, acpxConfigPath, issue, spec, d.GRPC)
-	}
-	// Hand the worker Pod the current trace so its spans hang under this tick's
-	// rather than starting a trace of their own. See traceparent.go.
-	podSpec = injectTraceparent(ctx, podSpec)
-	// Hand the worker the optional instance/repo/issue "-env" Secrets as env
-	// vars (envFrom) so operator-managed secrets reach the worker (and the
-	// agent) without any secret value passing through the config DB or the
-	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
-	podSpec = injectSecretEnvFrom(podSpec, d.LoopName, issue.Number)
-	// Mount the separate "-files" Secrets as files under
-	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
-	// client cert, …). The "-files" family is never envFrom-ed, so such a value
-	// never also surfaces as an env var the redact allowlist cannot scrub
-	// (issue #1185). NOT in devcontainer mode: envbuilder rebuilds "/" and
-	// temp-remounts every existing mount, which fails on read-only Secret
-	// volumes ("temp remount: … permission denied"). Devcontainer workers still
-	// get their "-env" Secrets above; file-shaped secrets there need envbuilder
-	// ignore-path support (follow-up).
-	if !d.Devcontainer {
-		podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)
-	} else if present, err := presentFileSecrets(ctx, d.Client, d.Namespace, d.LoopName, issue.Number); err != nil {
-		// A probe failure is not fatal — the run can still start with its
-		// -env Secrets; just note we could not check.
-		slog.WarnContext(ctx, "could not check for -files Secrets skipped in devcontainer mode",
-			"component", "dispatcher", "loop", d.LoopName, "issue", issue.Number, "err", err)
-	} else if len(present) > 0 {
-		// injectSecretVolume was skipped (envbuilder can't temp-remount a
-		// read-only Secret volume), so these -files Secrets exist but are NOT
-		// delivered to this devcontainer worker. Warn loudly rather than let
-		// the drop stay invisible and surface later as a confusing "file not
-		// found" inside the run (issue #1330). Move the keys to a -env Secret,
-		// or disable devcontainer mode for this loop.
-		slog.WarnContext(ctx, "-files Secret(s) exist but are NOT delivered to a devcontainer worker (injectSecretVolume is skipped); move the keys to a -env Secret or disable devcontainer mode — issue #1330",
-			"component", "dispatcher", "loop", d.LoopName, "issue", issue.Number, "secrets", present)
-	}
-	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
-	// environment before the wall (issue #1200). Set
-	// terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack —
-	// the default 30s is eaten by acpx's own 25s shutdownGrace. WatchdogGrace
-	// carries the matching term into the deadline below, so the hard wall lands
-	// strictly after the wind-down + grace, never during them.
-	if d.GRPC != nil {
-		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
+		d.warnUndeliveredFileSecrets(ctx, issue.Number)
 	}
 	// The Job's hard deadline is the agent's own budget plus the very same
 	// startup and wind-down allowance the leader's watchdog grants
@@ -404,6 +362,27 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// hash.
 	slog.InfoContext(ctx, "dispatched worker job", "component", "k8s", "job", jobName, "loop", d.LoopName, "issue", issue.Number)
 	return lock.Info{Match: jobName}, nil
+}
+
+// warnUndeliveredFileSecrets logs the "-files" Secrets a devcontainer worker
+// for this issue will not get: buildWorkerPodSpec skips their volumes because
+// envbuilder can't temp-remount a read-only Secret volume. Warning loudly keeps
+// the drop from surfacing later as a confusing "file not found" inside the run
+// (issue #1330); the fix is moving the keys to a -env Secret, or disabling
+// devcontainer mode for the loop. A probe failure is not fatal — the run can
+// still start with its -env Secrets; it is only noted.
+func (d *JobDispatcher) warnUndeliveredFileSecrets(ctx context.Context, issueNumber int) {
+	present, err := presentFileSecrets(ctx, d.Client, d.Namespace, d.LoopName, issueNumber)
+	if err != nil {
+		slog.WarnContext(ctx, "could not check for -files Secrets skipped in devcontainer mode",
+			"component", "dispatcher", "loop", d.LoopName, "issue", issueNumber, "err", err)
+		return
+	}
+	if len(present) == 0 {
+		return
+	}
+	slog.WarnContext(ctx, "-files Secret(s) exist but are NOT delivered to a devcontainer worker (injectSecretVolume is skipped); move the keys to a -env Secret or disable devcontainer mode — issue #1330",
+		"component", "dispatcher", "loop", d.LoopName, "issue", issueNumber, "secrets", present)
 }
 
 // Live reports whether the Job recorded in info is still running. A short
