@@ -46,6 +46,12 @@ INF connected name=dagger-engine-… client-version=v1.0.0-beta.27 server-versio
 
 If those two versions differ, that is the bug, whatever the later error says.
 
+Fix it by moving the *engine* to the pinned version in gitops, not by reverting
+`DAGGER_VERSION` — the pin is meant to track the engine, and reverting it just
+re-opens the same gap from the other side. #1518 was resolved that way: the tc
+engine went to `v1.0.0-beta.27+400b82d6`, which matches the `1.0.0-beta.27` CLI
+pin, and CI went green with the pin untouched.
+
 Locally you run against your own engine, which the CLI provisions at its own
 matching version, so this only bites in CI.
 

@@ -19,6 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Must equal the engine version running on tc -- bump the engine in gitops
+  # first, this second, never the other way round. A mismatch does not fail as
+  # a version problem; see the `dagger check` step below and docs/dagger.md.
   DAGGER_VERSION: "1.0.0-beta.27"
 
 jobs:
