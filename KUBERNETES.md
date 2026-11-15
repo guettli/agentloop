@@ -766,8 +766,10 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
     leader's `repo-data`) or a network share does not reach the shell. In
     production that is `agentloop-secrets` (forge tokens, the SOPS age key)
     and `OTLP_JWT`.
-  - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged`, added
-    capabilities and `volumeDevices` are removed.
+  - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged` and
+    `volumeDevices` are removed, and so are added capabilities outside the
+    Pod Security Standards baseline set (`CHOWN`, `SETUID`, … are kept;
+    `SYS_ADMIN`, `NET_ADMIN`, `NET_RAW` go).
   - Workspaces get **their own** convention Secrets, never the workers'. The
     worker levels hold agent credentials (model API keys, a loop's
     kubeconfig, mail passwords). Put what a workspace may see in these
@@ -784,8 +786,9 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
   - hostPath volumes become `emptyDir`s of the same name. A developer then
     cannot write into a cache (GOCACHE, npm) that agents on the node build from.
   - No envbuilder layer cache: neither its push credential nor its env vars.
-    A pushed layer would reach every agent build. Workspace builds are
-    therefore cold until the image is prebuilt (#1516, A3).
+    A pushed layer would reach every agent build. With
+    `--devcontainer-prebuild` the workspace runs the loop's prebuilt image
+    instead (next section), which needs no credential at all.
 
 Limits of this first step:
 
@@ -816,6 +819,91 @@ template is written once more.
 Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC for
 `sandboxtemplates.extensions.agents.x-k8s.io` (get, create, update) in its
 namespace.
+
+### Prebuilt devcontainer images
+
+In devcontainer mode a worker normally runs coder/envbuilder, which builds the
+repo's `.devcontainer/` into the container before the agent starts. That takes
+minutes on every run, layer cache or not (about 3 minutes for sharedinbox on
+vps). With `--devcontainer-prebuild` the daemon builds each loop's
+devcontainer once and runs workers, and the IDE workspace template, from the
+result (#1516, A3):
+
+1. Every tick, a devcontainer loop computes a key: the git tree SHA of
+   `.devcontainer/` on the base branch, from the leader's clone cache. The key
+   becomes the whole repo tree instead (and changes with every commit) when the
+   build may read files outside the directory: a JSON file in it contains a
+   `..` path segment (`".."`, `"../x"`, `"./.."`), it holds a symlink, or a
+   JSON file is too large to inspect.
+2. The daemon adds the envbuilder image, the cache repo, the fallback image,
+   the template's `ENVBUILDER_*` / `KANIKO_*` env and the ISO week. The week
+   means base images and devcontainer features are refreshed weekly, as the
+   layer cache's 7-day expiry did before. While the new week's image is being
+   built, workers keep running last week's image of the same devcontainer.
+3. If the daemon has an image for that key, the worker runs it by digest, with
+   its embedded `/.envbuilder/bin/envbuilder` as entrypoint and the cache
+   Secret as `imagePullSecret`. envbuilder finds its marker file, skips the
+   build, and runs the lifecycle and init scripts as usual.
+4. If not, the daemon starts a Job `agentloop-prebuild-<key>-<loop>` and the
+   worker builds with envbuilder as before; nothing waits for a prebuild. Each
+   loop runs one prebuild at a time: while an older key's Job is still running,
+   the new one waits, and finished Jobs of old keys are deleted.
+   - **The Job:** it clones exactly the keyed commit. Its `build` init container
+     builds and pushes the image, then its `probe` container prints the image's
+     digest (`ENVBUILDER_GET_CACHED_IMAGE`).
+   - **When it finishes:** the daemon reads that line from the Pod log (only an
+     image in the cache repo is accepted) and records the digest in
+     `<data dir>/prebuilt-devcontainer-images.json`. That record is what the
+     daemon trusts. It also tags the digest `prebuilt-<loop>-<key>`, but only
+     so a registry's garbage collector leaves the image alone (envbuilder
+     pushes untagged). The tag is never read back, because every
+     devcontainer worker holds the push credential and could move it.
+5. Every 10 minutes the daemon checks that a recorded image is still in the
+   registry. A deleted image is dropped and rebuilt instead of failing every
+   run with ImagePullBackOff.
+6. A failed prebuild is logged once and kept, so you can read it. It is
+   deleted and retried after an hour, doubling with each further failure up to
+   a day. So does a Job that cannot be created, and a Job that succeeded but
+   whose log names no image. An error reading the log or setting the tag only
+   delays collecting by a minute.
+
+The prebuild Pod is the loop's devcontainer Pod with the same credential
+removal as an IDE workspace: no template Secrets, no convention Secrets, no
+host access, no ServiceAccount token. It keeps the layer-cache credential,
+since pushing is its job, and only its `clone-repo` init container gets the
+RunStore token, to clone private repos. Repo code runs in it (Dockerfile `RUN`
+steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
+that needs a Secret fails the prebuild, and workers then keep building with
+envbuilder.
+
+Flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--devcontainer-prebuild` | turn the above on |
+| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) for envbuilder's layer cache and the prebuilt images; default `ghcr.io/guettlibot/agentloop-devcontainer-cache` |
+| `--envbuilder-cache-secret` | `kubernetes.io/dockerconfigjson` Secret that may push to that repo; default `ghcr-pull` |
+
+On the guettli fleet the nodes pull `ghcr.io` through a zot mirror that does
+not serve private ghcr repos. The cache repo is therefore a private repo in
+that zot (`registry.wg.thomas-guettler.de:5000/agentloop-devcontainer`), with
+its own push user in the `agentloop-zot-push` Secret.
+
+The daemon needs `get` on the cache Secret, `pods/log`, and `create`, `get`
+and `delete` on Jobs; the vps Role already grants these.
+
+Limits:
+
+- All loops share one cache repo and one push credential, and every
+  devcontainer worker has that credential on `/data`. Code running in one loop
+  could therefore push poisoned layers into the shared layer cache that
+  another loop's build later uses. This was already true before prebuilds.
+  Per-loop (later: per-customer) repos and credentials fix it.
+- A worker runs the image of the base branch's devcontainer. A branch that
+  changes `.devcontainer/` is not built from that change; workers already
+  start from the base branch.
+- Old `prebuilt-*` tags are never deleted.
+- The workspace template picks up a new image one tick after the workers do.
 
 ## Other Kubernetes distributions
 
@@ -883,6 +971,7 @@ backstop rather than the clock everything runs on:
    several `MODIFIED` frames a Job emits so each completion wakes at most once.
    This is what takes repo-chat latency from ~10 min of tick lag down to
    seconds plus the agent's own runtime.
+
 
 ### The webhook secret, end to end
 

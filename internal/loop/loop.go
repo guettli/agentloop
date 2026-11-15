@@ -173,6 +173,12 @@ type Runner struct {
 	// hermetic.
 	DevcontainerInGit func(ctx context.Context) (bool, error)
 
+	// DevcontainerRef returns the base branch's devcontainer ref, for
+	// prebuilt devcontainer images (#1516 A3). nil means the real
+	// clone-cache-backed implementation (devcontainerRef); tests inject a
+	// canned ref.
+	DevcontainerRef func(ctx context.Context) (agent.DevcontainerRef, error)
+
 	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
 	// repo-triggered job config. attempt distinguishes retry re-dispatches
 	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
@@ -648,6 +654,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.adoptWorkers(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("adopt workers: %w", err))
 	}
+	// Point devcontainer workers at the prebuilt image of the base branch's
+	// .devcontainer before anything below starts a run (#1516 A3).
+	r.prepareDevcontainer(ctx)
 	// Enforce loop/* label uniqueness before any prompt-level work. An issue
 	// carrying more than one loop/* label is usually ambiguous (trackers have
 	// no mutually-exclusive label groups), so quarantine it to NeedSupervisor.

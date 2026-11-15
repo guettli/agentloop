@@ -149,3 +149,24 @@ type StartFailure struct {
 	// existing infra-retry path handles it.
 	Timeout bool
 }
+
+// DevcontainerRef identifies the devcontainer a loop's workers start from:
+// Key is a content key (the git tree of .devcontainer/, or of the repo when
+// the devcontainer reaches outside it), Commit the base-branch commit it was
+// computed at.
+type DevcontainerRef struct {
+	Key    string
+	Commit string
+}
+
+// DevcontainerPreparer is implemented by dispatchers that can run a
+// devcontainer-mode worker from a prebuilt image (#1516 A3). When
+// WantsDevcontainerRef is true, the loop calls UseDevcontainer once per tick,
+// before it starts runs, with the base branch's DevcontainerRef, or the zero
+// ref when it could not tell. The dispatcher then uses the matching prebuilt
+// image, if one exists, and otherwise builds as before. WantsDevcontainerRef
+// false (prebuilds off) spares the loop computing the ref.
+type DevcontainerPreparer interface {
+	WantsDevcontainerRef() bool
+	UseDevcontainer(ctx context.Context, ref DevcontainerRef)
+}

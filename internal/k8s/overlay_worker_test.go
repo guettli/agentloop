@@ -16,5 +16,6 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 // overlayDevcontainerWorker is the devcontainer worker overlay for one agent
 // run, the test counterpart of overlayWorkerCommand.
 func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
-	return overlayDevcontainer(ctx, base, envbuilderImage, fallbackImage, defaultImage, cacheRepo, workerRun(binary, acpxConfigPath, issue, spec, grpc))
+	img := devcontainerImages{Envbuilder: envbuilderImage, Fallback: fallbackImage, Default: defaultImage, CacheRepo: cacheRepo}
+	return overlayDevcontainer(ctx, base, img, workerRun(binary, acpxConfigPath, issue, spec, grpc))
 }
