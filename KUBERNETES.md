@@ -731,6 +731,38 @@ three that bite most often:
   account is logged in" one-liner under "Agent authentication" below; every
   worker inherits that account.
 
+### IDE workspace templates
+
+With `--workspace-templates` the daemon keeps one
+[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
+`SandboxTemplate` per loop, named `agentloop-workspace-<loop>`, in its own
+namespace. Its Pod is built by the same code as the loop's worker Pods, from
+the same Job-template ConfigMap, images, devcontainer setting and `-env` /
+`-files` Secrets. A developer workspace claimed from it therefore runs in the
+same environment as the agents working on that repo's issues (#1516).
+
+The workspace Pod differs from a worker Pod in exactly these fields, and a test
+(`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
+
+- the main process is `sleep infinity` instead of `agentloop run-issue …`
+  (in devcontainer mode, the envbuilder init script);
+- no `AGENTLOOP_ISSUE_*` and no `RUNSTORE_*` env vars, and no issue-level
+  Secrets. The RunStore token never reaches the container a developer gets a
+  shell in. In devcontainer mode the `clone-repo` init container keeps it, to
+  clone the repo envbuilder builds from;
+- no worker `terminationGracePeriodSeconds`; paths under `/data/workspace`.
+
+`networkPolicyManagement` is `Unmanaged`: a policy would be created where the
+Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster, where
+it would not be enforced.
+
+The template is written when it changes. An unchanged one costs no API call,
+and after a daemon restart each template is written once more. A failed write
+is logged as an error every tick and does not stop the loop's agents.
+Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC for
+`sandboxtemplates.extensions.agents.x-k8s.io` (get, create, update) in its
+namespace.
+
 ## Other Kubernetes distributions
 
 The manifest above is plain Kubernetes. Only two things differ between
