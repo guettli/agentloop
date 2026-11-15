@@ -83,24 +83,28 @@ func conventionLevels(loopName string, issueNumber int, suffix string) []secretL
 	return levels
 }
 
-// fileSecretLevels returns the "-files" family levels — mounted as files only.
 // workspaceSecretLevels are the Secrets an IDE workspace of the loop gets,
 // separate from the worker levels on purpose: those hold agent credentials
 // (model API keys, a loop's kubeconfig, mail passwords, …) that operators put
 // there for agents, not for a developer shell. Instance and repo level only —
 // a workspace belongs to no issue:
 //
-//	agentloop-workspace-<suffix>               every loop's workspaces
-//	agentloop-repo-<loop>-workspace-<suffix>   this loop's workspaces
+//	agentloop-workspace-<suffix>             every loop's workspaces
+//	agentloop-workspace-repo-<loop>-<suffix> this loop's workspaces
+//
+// Every name starts with agentloop-workspace-, which no worker level does
+// (they start with agentloop-worker- or agentloop-repo-), so no loop name can
+// make a workspace level collide with a worker one.
 func workspaceSecretLevels(loopName, suffix string) []secretLevel {
 	levels := []secretLevel{{name: "agentloop-workspace-" + suffix, dir: "instance"}}
 	loop := dns1123(loopName)
 	if loop == "" {
 		return levels
 	}
-	return append(levels, secretLevel{name: "agentloop-repo-" + loop + "-workspace-" + suffix, dir: "repo"})
+	return append(levels, secretLevel{name: "agentloop-workspace-repo-" + loop + "-" + suffix, dir: "repo"})
 }
 
+// fileSecretLevels returns the "-files" family levels — mounted as files only.
 func fileSecretLevels(loopName string, issueNumber int) []secretLevel {
 	return conventionLevels(loopName, issueNumber, fileSuffix)
 }

@@ -25,6 +25,7 @@ func workspaceTestTemplate() PodSpec {
 	return PodSpec{
 		"restartPolicy":      "Never",
 		"serviceAccountName": "agentloop",
+		"hostNetwork":        true,
 		"securityContext":    map[string]any{"runAsUser": float64(1000), "fsGroup": float64(1000)},
 		"imagePullSecrets":   []any{map[string]any{"name": "registry-pull"}},
 		"tolerations":        []any{map[string]any{"key": "virtual-node.liqo.io/not-allowed", "operator": "Exists", "effect": "NoExecute"}},
@@ -63,9 +64,12 @@ func workspaceTestTemplate() PodSpec {
 			},
 		}, map[string]any{
 			// A sidecar shares localhost and volumes with the shell.
-			"name":  "sidecar",
-			"image": "registry.example/sidecar:1",
-			"env":   []any{map[string]any{"name": "SIDECAR_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-sidecar", "key": "k"}}}},
+			"name":            "sidecar",
+			"image":           "registry.example/sidecar:1",
+			"env":             []any{map[string]any{"name": "SIDECAR_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-sidecar", "key": "k"}}}},
+			"securityContext": map[string]any{"privileged": true, "capabilities": map[string]any{"add": []any{"SYS_ADMIN"}, "drop": []any{"NET_RAW"}}},
+			"volumeDevices":   []any{map[string]any{"name": "disk", "devicePath": "/dev/xvda"}},
+			"volumeMounts":    []any{map[string]any{"name": "repo-data", "mountPath": "/repo-data"}},
 		}},
 		"volumes": []any{
 			map[string]any{"name": "data", "emptyDir": map[string]any{}},
@@ -73,6 +77,10 @@ func workspaceTestTemplate() PodSpec {
 			map[string]any{"name": "cache", "hostPath": map[string]any{"path": "/var/cache/agentloop", "type": "DirectoryOrCreate"}},
 			map[string]any{"name": "ssh", "secret": map[string]any{"secretName": "agentloop-ssh"}},
 			map[string]any{"name": "token", "projected": map[string]any{"sources": []any{map[string]any{"serviceAccountToken": map[string]any{"path": "token"}}}}},
+			map[string]any{"name": "repo-data", "persistentVolumeClaim": map[string]any{"claimName": "repo-data"}},
+			map[string]any{"name": "vault", "csi": map[string]any{"driver": "secrets-store.csi.k8s.io"}},
+			map[string]any{"name": "disk", "persistentVolumeClaim": map[string]any{"claimName": "block"}},
+			map[string]any{"name": "cfg", "configMap": map[string]any{"name": "agentloop-worker-config"}},
 		},
 	}
 }
@@ -82,6 +90,7 @@ func workspaceTestTemplate() PodSpec {
 var templateSecretNames = []string{
 	"agentloop-secrets", "agentloop-otlp-jwt", "agentloop-sidecar", "agentloop-ssh", "serviceAccountToken", "$(OTLP_JWT)",
 	"agentloop-worker-env", "agentloop-worker-files", "agentloop-repo-acme-env", "agentloop-repo-acme-files",
+	"persistentVolumeClaim", "secrets-store.csi.k8s.io", "hostNetwork", "privileged", "SYS_ADMIN", "volumeDevices",
 }
 
 var workspaceTestGRPC = &GRPCWorkerConfig{
@@ -158,17 +167,16 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	var vols []any
 	for _, raw := range spec["volumes"].([]any) {
 		v := raw.(map[string]any)
-		if v["projected"] != nil {
+		convention := v["secret"] != nil && strings.HasPrefix(v["name"].(string), "agentloop-secret-")
+		allowed := v["emptyDir"] != nil || v["configMap"] != nil || v["image"] != nil
+		if !convention && !allowed {
 			templateVolumes[v["name"].(string)] = true
-			continue
-		}
-		if v["secret"] != nil && !strings.HasPrefix(v["name"].(string), "agentloop-secret-") {
-			templateVolumes[v["name"].(string)] = true // the template's own, not a convention -files level
 			continue
 		}
 		vols = append(vols, v)
 	}
 	spec["volumes"] = vols
+	delete(spec, "hostNetwork")
 	for _, key := range []string{"initContainers", "containers"} {
 		for i, raw := range spec[key].([]any) {
 			c := raw.(map[string]any)
@@ -218,6 +226,13 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 					kept = append(kept, r)
 				}
 				c["volumeMounts"] = kept
+			}
+			delete(c, "volumeDevices")
+			if sc, ok := c["securityContext"].(map[string]any); ok {
+				delete(sc, "privileged")
+				if caps, ok := sc["capabilities"].(map[string]any); ok {
+					delete(caps, "add")
+				}
 			}
 		}
 	}
@@ -281,12 +296,7 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	// issue level goes. ConfigMap refs stay.
 	asWorkspaceLevel := func(name string) string {
 		name = strings.Replace(name, "agentloop-worker-", "agentloop-workspace-", 1)
-		for _, suffix := range []string{"-env", "-files"} {
-			if strings.HasPrefix(name, "agentloop-repo-acme-") && strings.HasSuffix(name, suffix) && !strings.Contains(name, "-workspace-") {
-				name = strings.TrimSuffix(name, suffix) + "-workspace" + suffix
-			}
-		}
-		return name
+		return strings.Replace(name, "agentloop-repo-acme-", "agentloop-workspace-repo-acme-", 1)
 	}
 	var envFrom []any
 	for _, raw := range c0["envFrom"].([]any) {

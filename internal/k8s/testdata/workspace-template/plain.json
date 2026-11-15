@@ -49,7 +49,7 @@
               },
               {
                 "secretRef": {
-                  "name": "agentloop-repo-acme-workspace-env",
+                  "name": "agentloop-workspace-repo-acme-env",
                   "optional": true
                 }
               }
@@ -85,7 +85,15 @@
           {
             "env": null,
             "image": "registry.example/sidecar:1",
-            "name": "sidecar"
+            "name": "sidecar",
+            "securityContext": {
+              "capabilities": {
+                "drop": [
+                  "NET_RAW"
+                ]
+              }
+            },
+            "volumeMounts": null
           }
         ],
         "imagePullSecrets": [
@@ -157,6 +165,12 @@
             "name": "cache"
           },
           {
+            "configMap": {
+              "name": "agentloop-worker-config"
+            },
+            "name": "cfg"
+          },
+          {
             "name": "agentloop-secret-instance",
             "secret": {
               "optional": true,
@@ -167,7 +181,7 @@
             "name": "agentloop-secret-repo",
             "secret": {
               "optional": true,
-              "secretName": "agentloop-repo-acme-workspace-files"
+              "secretName": "agentloop-workspace-repo-acme-files"
             }
           }
         ]

@@ -146,7 +146,9 @@ func workspaceRun(env podEnv) podRun {
 //     container and init container (sidecars share localhost and volumes with
 //     the shell): envFrom secretRefs, env valueFrom.secretKeyRef, env values
 //     built from those via $(VAR), and secret / projected / csi volumes with
-//     their mounts. In production that is agentloop-secrets — forge tokens,
+//     their mounts — in fact every volume not on workspaceVolumeKinds, so a
+//     PVC (e.g. the leader's repo-data) or a network share does not reach the
+//     shell either. In production that is agentloop-secrets — forge tokens,
 //     the SOPS age key, the token encryption key — and OTLP_JWT. The workspace
 //     gets its own convention Secrets instead (workspaceSecretLevels), which
 //     buildPodSpec adds after this.
@@ -155,24 +157,30 @@ func workspaceRun(env podEnv) podRun {
 //     the same node build from.
 //   - No envbuilder layer cache: its push credential would land on the
 //     workspace's /data, and a pushed layer would reach every agent build.
+//   - No host access: hostNetwork/hostPID/hostIPC, privileged containers,
+//     added capabilities and raw block devices are removed.
 func workspaceEnv(env podEnv) (podEnv, error) {
 	template, err := deepCopyPodSpec(env.Template)
 	if err != nil {
 		return podEnv{}, fmt.Errorf("k8s: copy pod template: %w", err)
 	}
-	dropTemplateSecrets(template)
 	isolateHostPathVolumes(template)
+	dropTemplateSecrets(template)
+	dropHostAccess(template)
 	env.Template = template
 	env.EnvbuilderCacheRepo = ""
 	return env, nil
 }
 
-// credentialVolumeKinds are the volume sources that put Secret (or
-// ServiceAccount token) material into a Pod.
-var credentialVolumeKinds = []string{"secret", "projected", "csi"}
+// workspaceVolumeKinds are the volume sources a workspace may keep from the
+// template: Pod-local scratch, plain config, Pod metadata and images. Every
+// other source — secret, projected (SA tokens), csi (secret stores), PVCs,
+// network shares, … — is dropped with its mounts. hostPath is rewritten to
+// emptyDir before this check (isolateHostPathVolumes).
+var workspaceVolumeKinds = []string{"emptyDir", "configMap", "downwardAPI", "image", "ephemeral"}
 
 // dropTemplateSecrets removes every Secret reference the template itself
-// makes: secret / projected / csi volumes (and every mount of them), and in
+// makes: every volume not on workspaceVolumeKinds (and its mounts), and in
 // each container and init container the envFrom secretRefs, the env vars read
 // via valueFrom.secretKeyRef and the env vars whose value interpolates one of
 // those via $(NAME). Plain env values and ConfigMap refs stay.
@@ -182,7 +190,7 @@ func dropTemplateSecrets(spec PodSpec) {
 	var keptVolumes []any
 	for _, raw := range volumes {
 		v, _ := raw.(map[string]any)
-		if isCredentialVolume(v) {
+		if !isWorkspaceVolume(v) {
 			dropped[fmt.Sprint(v["name"])] = true
 			continue
 		}
@@ -201,13 +209,42 @@ func dropTemplateSecrets(spec PodSpec) {
 	}
 }
 
-func isCredentialVolume(v map[string]any) bool {
-	for _, kind := range credentialVolumeKinds {
+func isWorkspaceVolume(v map[string]any) bool {
+	for _, kind := range workspaceVolumeKinds {
 		if v[kind] != nil {
 			return true
 		}
 	}
 	return false
+}
+
+// dropHostAccess removes what reaches the node from inside the Pod: host
+// namespaces at Pod level and, in every container and init container,
+// privileged mode, added capabilities and raw block devices. A devcontainer
+// workspace's envbuilder still runs as root (overlayDevcontainer sets that
+// after this), as a worker's does, but unprivileged.
+func dropHostAccess(spec PodSpec) {
+	for _, key := range []string{"hostNetwork", "hostPID", "hostIPC"} {
+		delete(spec, key)
+	}
+	for _, key := range []string{"initContainers", "containers"} {
+		list, _ := spec[key].([]any)
+		for _, raw := range list {
+			c, _ := raw.(map[string]any)
+			if c == nil {
+				continue
+			}
+			delete(c, "volumeDevices")
+			sc, _ := c["securityContext"].(map[string]any)
+			if sc == nil {
+				continue
+			}
+			delete(sc, "privileged")
+			if caps, _ := sc["capabilities"].(map[string]any); caps != nil {
+				delete(caps, "add")
+			}
+		}
+	}
 }
 
 // dropContainerSecrets is dropTemplateSecrets for one container; droppedVolumes

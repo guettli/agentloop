@@ -760,9 +760,14 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
     container and init container, because sidecars share localhost and
     volumes with the shell. That covers `envFrom` secretRefs,
     `valueFrom.secretKeyRef`, env values that interpolate those via
-    `$(VAR)`, and secret / projected / csi volumes together with their
-    mounts. In production that is `agentloop-secrets` (forge tokens, the SOPS
-    age key) and `OTLP_JWT`.
+    `$(VAR)`, and every template volume except `emptyDir`, `configMap`,
+    `downwardAPI`, `image` and `ephemeral`, together with its mounts. So a
+    Secret, a projected SA token, a CSI secret store, a PVC (for example the
+    leader's `repo-data`) or a network share does not reach the shell. In
+    production that is `agentloop-secrets` (forge tokens, the SOPS age key)
+    and `OTLP_JWT`.
+  - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged`, added
+    capabilities and `volumeDevices` are removed.
   - Workspaces get **their own** convention Secrets, never the workers'. The
     worker levels hold agent credentials (model API keys, a loop's
     kubeconfig, mail passwords). Put what a workspace may see in these
@@ -771,9 +776,9 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
     | Secret | Delivered as | Scope |
     | --- | --- | --- |
     | `agentloop-workspace-env` | env vars (envFrom) | every loop's workspaces |
-    | `agentloop-repo-<loop>-workspace-env` | env vars (envFrom) | this loop's workspaces |
+    | `agentloop-workspace-repo-<loop>-env` | env vars (envFrom) | this loop's workspaces |
     | `agentloop-workspace-files` | files under `/run/agentloop/secrets/instance/` | every loop (plain mode) |
-    | `agentloop-repo-<loop>-workspace-files` | files under `/run/agentloop/secrets/repo/` | this loop (plain mode) |
+    | `agentloop-workspace-repo-<loop>-files` | files under `/run/agentloop/secrets/repo/` | this loop (plain mode) |
   - No ServiceAccount token is mounted (`automountServiceAccountToken: false`).
     The loop's ServiceAccount can read Secrets and create Jobs.
   - hostPath volumes become `emptyDir`s of the same name. A developer then
@@ -788,6 +793,10 @@ Limits of this first step:
   cloning into a workspace comes with workspaces in the web UI (#1516, B1).
 - **Public repos only in devcontainer mode.** The `clone-repo` init container
   has no RunStore token, so its credential helper cannot authenticate.
+- **Template init containers run without the template's Secrets.** An init
+  container that needs them, like the `doctor` check in
+  `contrib/k8s/agentloop.yaml`, fails in a workspace, and the workspace does
+  not start. The vps template has no such init container.
 - `networkPolicyManagement` is `Unmanaged`. A policy would be created where
   the Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster,
   where it would not be enforced.
