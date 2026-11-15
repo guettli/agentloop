@@ -31,6 +31,14 @@ func workspaceTestTemplate() PodSpec {
 		"initContainers": []any{
 			map[string]any{"name": "inject-agentloop", "command": []any{"cp", "/usr/local/bin/agentloop", "/agentloop-bin/"}},
 			map[string]any{"name": "prep-data", "command": []any{"/bin/true"}},
+			// An init container with the fleet Secret, sharing /data with the
+			// shell (the contrib template's doctor init does this).
+			map[string]any{
+				"name":         "doctor",
+				"command":      []any{"/agentloop-bin/agentloop", "doctor"},
+				"envFrom":      []any{map[string]any{"secretRef": map[string]any{"name": "agentloop-secrets"}}},
+				"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}},
+			},
 		},
 		"containers": []any{map[string]any{
 			"name": "worker",
@@ -44,24 +52,37 @@ func workspaceTestTemplate() PodSpec {
 			"env": []any{
 				map[string]any{"name": "HOME", "value": "/data/home"},
 				map[string]any{"name": "OTLP_JWT", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-otlp-jwt", "key": "OTLP_JWT"}}},
+				map[string]any{"name": "OTEL_EXPORTER_OTLP_HEADERS", "value": "Authorization=Bearer $(OTLP_JWT)"},
 			},
 			"volumeMounts": []any{
 				map[string]any{"name": "data", "mountPath": "/data"},
 				map[string]any{"name": "bin", "mountPath": "/agentloop-bin"},
 				map[string]any{"name": "cache", "mountPath": "/cache"},
+				map[string]any{"name": "ssh", "mountPath": "/data/home/.ssh", "readOnly": true},
+				map[string]any{"name": "token", "mountPath": "/var/run/token", "readOnly": true},
 			},
+		}, map[string]any{
+			// A sidecar shares localhost and volumes with the shell.
+			"name":  "sidecar",
+			"image": "registry.example/sidecar:1",
+			"env":   []any{map[string]any{"name": "SIDECAR_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-sidecar", "key": "k"}}}},
 		}},
 		"volumes": []any{
 			map[string]any{"name": "data", "emptyDir": map[string]any{}},
 			map[string]any{"name": "bin", "emptyDir": map[string]any{}},
 			map[string]any{"name": "cache", "hostPath": map[string]any{"path": "/var/cache/agentloop", "type": "DirectoryOrCreate"}},
+			map[string]any{"name": "ssh", "secret": map[string]any{"secretName": "agentloop-ssh"}},
+			map[string]any{"name": "token", "projected": map[string]any{"sources": []any{map[string]any{"serviceAccountToken": map[string]any{"path": "token"}}}}},
 		},
 	}
 }
 
-// templateSecretNames are the Secrets the test template references itself;
-// none of them may appear anywhere in a workspace.
-var templateSecretNames = []string{"agentloop-secrets", "agentloop-otlp-jwt"}
+// templateSecretNames are the Secrets the test template references itself,
+// plus the worker convention Secrets; none may appear anywhere in a workspace.
+var templateSecretNames = []string{
+	"agentloop-secrets", "agentloop-otlp-jwt", "agentloop-sidecar", "agentloop-ssh", "serviceAccountToken", "$(OTLP_JWT)",
+	"agentloop-worker-env", "agentloop-worker-files", "agentloop-repo-acme-env", "agentloop-repo-acme-files",
+}
 
 var workspaceTestGRPC = &GRPCWorkerConfig{
 	RepoURL:          "https://forge.example/acme/acme.git",
@@ -131,16 +152,77 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			spec["volumes"].([]any)[i] = map[string]any{"name": v["name"], "emptyDir": map[string]any{}}
 		}
 	}
-	containers := spec["containers"].([]any)
-	c0 := containers[0].(map[string]any)
-	var plainEnv []any
-	for _, raw := range c0["env"].([]any) {
-		if from, _ := raw.(map[string]any)["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+	// The template's own Secret refs, in every container and init container,
+	// and its secret/projected volumes with their mounts.
+	templateVolumes := map[string]bool{}
+	var vols []any
+	for _, raw := range spec["volumes"].([]any) {
+		v := raw.(map[string]any)
+		if v["projected"] != nil {
+			templateVolumes[v["name"].(string)] = true
 			continue
 		}
-		plainEnv = append(plainEnv, raw)
+		if v["secret"] != nil && !strings.HasPrefix(v["name"].(string), "agentloop-secret-") {
+			templateVolumes[v["name"].(string)] = true // the template's own, not a convention -files level
+			continue
+		}
+		vols = append(vols, v)
 	}
-	c0["env"] = plainEnv
+	spec["volumes"] = vols
+	for _, key := range []string{"initContainers", "containers"} {
+		for i, raw := range spec[key].([]any) {
+			c := raw.(map[string]any)
+			if c["name"] == "worker" && key == "containers" && i == 0 {
+				// container[0]'s convention envFrom refs are handled below.
+				var kept []any
+				for _, r := range c["envFrom"].([]any) {
+					ref, _ := r.(map[string]any)["secretRef"].(map[string]any)
+					if ref != nil && ref["name"] == "agentloop-secrets" {
+						continue
+					}
+					kept = append(kept, r)
+				}
+				c["envFrom"] = kept
+			} else if ef, ok := c["envFrom"].([]any); ok {
+				var kept []any
+				for _, r := range ef {
+					if r.(map[string]any)["secretRef"] == nil {
+						kept = append(kept, r)
+					}
+				}
+				c["envFrom"] = kept
+				if len(kept) == 0 {
+					delete(c, "envFrom")
+				}
+			}
+			if envs, ok := c["env"].([]any); ok {
+				var kept []any
+				for _, r := range envs {
+					e := r.(map[string]any)
+					if from, _ := e["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+						continue
+					}
+					if v, _ := e["value"].(string); strings.Contains(v, "$(OTLP_JWT)") {
+						continue
+					}
+					kept = append(kept, r)
+				}
+				c["env"] = kept
+			}
+			if mounts, ok := c["volumeMounts"].([]any); ok {
+				var kept []any
+				for _, r := range mounts {
+					if templateVolumes[r.(map[string]any)["name"].(string)] {
+						continue
+					}
+					kept = append(kept, r)
+				}
+				c["volumeMounts"] = kept
+			}
+		}
+	}
+	containers := spec["containers"].([]any)
+	c0 := containers[0].(map[string]any)
 	var initContainers []any
 	for _, raw := range spec["initContainers"].([]any) {
 		ic := raw.(map[string]any)
@@ -195,18 +277,34 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	}
 
 	issueLevel := func(name string) bool { return strings.Contains(name, "-issue-42-") }
-	// The loop's convention "-env" Secrets stay (minus the issue level); the
-	// template's own Secret refs go; ConfigMap refs stay.
-	conventionEnv := func(name string) bool { return strings.HasSuffix(name, "-env") }
+	// The worker convention Secrets become the workspace's own levels, and the
+	// issue level goes. ConfigMap refs stay.
+	asWorkspaceLevel := func(name string) string {
+		name = strings.Replace(name, "agentloop-worker-", "agentloop-workspace-", 1)
+		for _, suffix := range []string{"-env", "-files"} {
+			if strings.HasPrefix(name, "agentloop-repo-acme-") && strings.HasSuffix(name, suffix) && !strings.Contains(name, "-workspace-") {
+				name = strings.TrimSuffix(name, suffix) + "-workspace" + suffix
+			}
+		}
+		return name
+	}
 	var envFrom []any
 	for _, raw := range c0["envFrom"].([]any) {
 		ref, _ := raw.(map[string]any)["secretRef"].(map[string]any)
-		if ref != nil && (issueLevel(ref["name"].(string)) || !conventionEnv(ref["name"].(string))) {
+		if ref != nil && issueLevel(ref["name"].(string)) {
 			continue
+		}
+		if ref != nil {
+			ref["name"] = asWorkspaceLevel(ref["name"].(string))
 		}
 		envFrom = append(envFrom, raw)
 	}
 	c0["envFrom"] = envFrom
+	for _, raw := range spec["volumes"].([]any) {
+		if sec, ok := raw.(map[string]any)["secret"].(map[string]any); ok {
+			sec["secretName"] = asWorkspaceLevel(sec["secretName"].(string))
+		}
+	}
 	issueVolumes := map[string]bool{}
 	var volumes []any
 	for _, raw := range spec["volumes"].([]any) {

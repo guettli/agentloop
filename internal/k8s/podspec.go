@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
@@ -69,6 +70,27 @@ type podRun struct {
 	// CloneEnv is the clone init container's env. A worker's carries the
 	// RunStore endpoint and token its credential helper needs.
 	CloneEnv []any
+	// Secrets selects which convention Secrets the Pod gets.
+	Secrets secretAudience
+}
+
+// secretAudience selects the convention "-env" / "-files" Secrets of a Pod.
+type secretAudience int
+
+const (
+	// workerSecrets: agentloop-worker-*, agentloop-repo-<loop>-*, and the
+	// issue level (see conventionLevels).
+	workerSecrets secretAudience = iota
+	// workspaceSecrets: agentloop-workspace-*, agentloop-repo-<loop>-workspace-*
+	// (see workspaceSecretLevels).
+	workspaceSecrets
+)
+
+func (a secretAudience) levels(loopName string, issueNumber int, suffix string) []secretLevel {
+	if a == workspaceSecrets {
+		return workspaceSecretLevels(loopName, suffix)
+	}
+	return conventionLevels(loopName, issueNumber, suffix)
 }
 
 // workerRun is an agent run on an issue: `agentloop run-issue …` with the
@@ -87,6 +109,7 @@ func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.Star
 		Spec:     spec,
 		Clone:    grpc,
 		CloneEnv: cloneEnv,
+		Secrets:  workerSecrets,
 	}
 }
 
@@ -108,22 +131,25 @@ func workspaceArgv() []string { return []string{"sleep", "infinity"} }
 // cannot authenticate, so that clone works for public repos only.
 func workspaceRun(env podEnv) podRun {
 	return podRun{
-		Argv:  workspaceArgv(),
-		Spec:  agent.StartSpec{CloneDir: workspaceCloneDir},
-		Clone: env.GRPC,
+		Argv:    workspaceArgv(),
+		Spec:    agent.StartSpec{CloneDir: workspaceCloneDir},
+		Clone:   env.GRPC,
+		Secrets: workspaceSecrets,
 	}
 }
 
 // workspaceEnv derives a workspace's podEnv from the loop's: the same
-// environment, minus what lets a developer shell reach the fleet's
-// credentials or tamper with what agents run.
+// environment, minus what lets a developer shell reach credentials that were
+// put there for agents, or tamper with what agents run.
 //
-//   - The template's own Secret references on containers[0] (envFrom
-//     secretRefs, env valueFrom.secretKeyRef) are dropped. In production that
-//     is agentloop-secrets — forge tokens, the SOPS age key, the token
-//     encryption key — which the agents need and a workspace must not see. The
-//     workspace still gets the loop's "-env" Secrets (instance and repo level),
-//     which buildPodSpec adds after this.
+//   - Every Secret the template itself references is dropped, from every
+//     container and init container (sidecars share localhost and volumes with
+//     the shell): envFrom secretRefs, env valueFrom.secretKeyRef, env values
+//     built from those via $(VAR), and secret / projected / csi volumes with
+//     their mounts. In production that is agentloop-secrets — forge tokens,
+//     the SOPS age key, the token encryption key — and OTLP_JWT. The workspace
+//     gets its own convention Secrets instead (workspaceSecretLevels), which
+//     buildPodSpec adds after this.
 //   - hostPath volumes become emptyDirs of the same name: the mounts stay valid,
 //     but a developer cannot write into a cache (GOCACHE, npm) that agents on
 //     the same node build from.
@@ -134,27 +160,60 @@ func workspaceEnv(env podEnv) (podEnv, error) {
 	if err != nil {
 		return podEnv{}, fmt.Errorf("k8s: copy pod template: %w", err)
 	}
-	dropTemplateSecretsFromMainContainer(template)
+	dropTemplateSecrets(template)
 	isolateHostPathVolumes(template)
 	env.Template = template
 	env.EnvbuilderCacheRepo = ""
 	return env, nil
 }
 
-// dropTemplateSecretsFromMainContainer removes every Secret reference the
-// template itself put on containers[0]: secretRef entries in envFrom and env
-// vars read via valueFrom.secretKeyRef. Plain env values and ConfigMap refs
-// stay.
-func dropTemplateSecretsFromMainContainer(spec PodSpec) {
-	containers, _ := spec["containers"].([]any)
-	if len(containers) == 0 {
-		return
+// credentialVolumeKinds are the volume sources that put Secret (or
+// ServiceAccount token) material into a Pod.
+var credentialVolumeKinds = []string{"secret", "projected", "csi"}
+
+// dropTemplateSecrets removes every Secret reference the template itself
+// makes: secret / projected / csi volumes (and every mount of them), and in
+// each container and init container the envFrom secretRefs, the env vars read
+// via valueFrom.secretKeyRef and the env vars whose value interpolates one of
+// those via $(NAME). Plain env values and ConfigMap refs stay.
+func dropTemplateSecrets(spec PodSpec) {
+	dropped := map[string]bool{}
+	volumes, _ := spec["volumes"].([]any)
+	var keptVolumes []any
+	for _, raw := range volumes {
+		v, _ := raw.(map[string]any)
+		if isCredentialVolume(v) {
+			dropped[fmt.Sprint(v["name"])] = true
+			continue
+		}
+		keptVolumes = append(keptVolumes, raw)
 	}
-	c0, _ := containers[0].(map[string]any)
-	if c0 == nil {
-		return
+	if volumes != nil {
+		spec["volumes"] = keptVolumes
 	}
-	if envFrom, ok := c0["envFrom"].([]any); ok {
+	for _, key := range []string{"initContainers", "containers"} {
+		list, _ := spec[key].([]any)
+		for _, raw := range list {
+			if c, _ := raw.(map[string]any); c != nil {
+				dropContainerSecrets(c, dropped)
+			}
+		}
+	}
+}
+
+func isCredentialVolume(v map[string]any) bool {
+	for _, kind := range credentialVolumeKinds {
+		if v[kind] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// dropContainerSecrets is dropTemplateSecrets for one container; droppedVolumes
+// names the volumes whose mounts must go too.
+func dropContainerSecrets(c map[string]any, droppedVolumes map[string]bool) {
+	if envFrom, ok := c["envFrom"].([]any); ok {
 		var kept []any
 		for _, raw := range envFrom {
 			if ref, _ := raw.(map[string]any); ref != nil && ref["secretRef"] != nil {
@@ -162,22 +221,50 @@ func dropTemplateSecretsFromMainContainer(spec PodSpec) {
 			}
 			kept = append(kept, raw)
 		}
-		c0["envFrom"] = kept
+		c["envFrom"] = kept
 		if len(kept) == 0 {
-			delete(c0, "envFrom")
+			delete(c, "envFrom")
 		}
 	}
-	if envs, ok := c0["env"].([]any); ok {
-		var kept []any
+	if envs, ok := c["env"].([]any); ok {
+		droppedVars := map[string]bool{}
 		for _, raw := range envs {
 			e, _ := raw.(map[string]any)
 			if from, _ := e["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+				droppedVars[fmt.Sprint(e["name"])] = true
+			}
+		}
+		var kept []any
+		for _, raw := range envs {
+			e, _ := raw.(map[string]any)
+			if droppedVars[fmt.Sprint(e["name"])] || interpolatesAny(fmt.Sprint(e["value"]), droppedVars) {
 				continue
 			}
 			kept = append(kept, raw)
 		}
-		c0["env"] = kept
+		c["env"] = kept
 	}
+	if mounts, ok := c["volumeMounts"].([]any); ok {
+		var kept []any
+		for _, raw := range mounts {
+			if m, _ := raw.(map[string]any); m != nil && droppedVolumes[fmt.Sprint(m["name"])] {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c["volumeMounts"] = kept
+	}
+}
+
+// interpolatesAny reports whether value references one of names via the
+// Kubernetes $(NAME) env interpolation.
+func interpolatesAny(value string, names map[string]bool) bool {
+	for name := range names {
+		if strings.Contains(value, "$("+name+")") {
+			return true
+		}
+	}
+	return false
 }
 
 // isolateHostPathVolumes replaces each hostPath volume with an emptyDir of the
@@ -208,11 +295,11 @@ func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) 
 		return nil, fmt.Errorf("k8s: copy pod template: %w", err)
 	}
 	podSpec := overlayRun(ctx, template, env, run)
-	// Hand the Pod the optional instance/repo(/issue) "-env" Secrets as env
+	// Hand the Pod its optional convention "-env" Secrets (run.Secrets) as env
 	// vars (envFrom) so operator-managed secrets reach the worker (and the
 	// agent) without any secret value passing through the config DB or the
 	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
-	podSpec = injectSecretEnvFrom(podSpec, env.LoopName, run.Issue.Number)
+	podSpec = injectSecretEnvFromLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, envSuffix))
 	// Mount the separate "-files" Secrets as files under
 	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
 	// client cert, …). The "-files" family is never envFrom-ed, so such a value
@@ -223,7 +310,7 @@ func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) 
 	// get their "-env" Secrets above; JobDispatcher.Start warns when "-files"
 	// Secrets exist that a devcontainer worker therefore does not get (#1330).
 	if !env.Devcontainer {
-		podSpec = injectSecretVolume(podSpec, env.LoopName, run.Issue.Number)
+		podSpec = injectSecretVolumeLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, fileSuffix))
 	}
 	return podSpec, nil
 }

@@ -43,13 +43,13 @@
               },
               {
                 "secretRef": {
-                  "name": "agentloop-worker-env",
+                  "name": "agentloop-workspace-env",
                   "optional": true
                 }
               },
               {
                 "secretRef": {
-                  "name": "agentloop-repo-acme-env",
+                  "name": "agentloop-repo-acme-workspace-env",
                   "optional": true
                 }
               }
@@ -81,6 +81,11 @@
                 "readOnly": true
               }
             ]
+          },
+          {
+            "env": null,
+            "image": "registry.example/sidecar:1",
+            "name": "sidecar"
           }
         ],
         "imagePullSecrets": [
@@ -108,6 +113,21 @@
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "prep-data",
             "terminationMessagePolicy": "FallbackToLogsOnError"
+          },
+          {
+            "command": [
+              "/agentloop-bin/agentloop",
+              "doctor"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "doctor",
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              }
+            ]
           }
         ],
         "restartPolicy": "Always",
@@ -140,14 +160,14 @@
             "name": "agentloop-secret-instance",
             "secret": {
               "optional": true,
-              "secretName": "agentloop-worker-files"
+              "secretName": "agentloop-workspace-files"
             }
           },
           {
             "name": "agentloop-secret-repo",
             "secret": {
               "optional": true,
-              "secretName": "agentloop-repo-acme-files"
+              "secretName": "agentloop-repo-acme-workspace-files"
             }
           }
         ]

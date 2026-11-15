@@ -83,12 +83,24 @@ func conventionLevels(loopName string, issueNumber int, suffix string) []secretL
 	return levels
 }
 
-// envSecretLevels returns the "-env" family levels — delivered via envFrom only.
-func envSecretLevels(loopName string, issueNumber int) []secretLevel {
-	return conventionLevels(loopName, issueNumber, envSuffix)
+// fileSecretLevels returns the "-files" family levels — mounted as files only.
+// workspaceSecretLevels are the Secrets an IDE workspace of the loop gets,
+// separate from the worker levels on purpose: those hold agent credentials
+// (model API keys, a loop's kubeconfig, mail passwords, …) that operators put
+// there for agents, not for a developer shell. Instance and repo level only —
+// a workspace belongs to no issue:
+//
+//	agentloop-workspace-<suffix>               every loop's workspaces
+//	agentloop-repo-<loop>-workspace-<suffix>   this loop's workspaces
+func workspaceSecretLevels(loopName, suffix string) []secretLevel {
+	levels := []secretLevel{{name: "agentloop-workspace-" + suffix, dir: "instance"}}
+	loop := dns1123(loopName)
+	if loop == "" {
+		return levels
+	}
+	return append(levels, secretLevel{name: "agentloop-repo-" + loop + "-workspace-" + suffix, dir: "repo"})
 }
 
-// fileSecretLevels returns the "-files" family levels — mounted as files only.
 func fileSecretLevels(loopName string, issueNumber int) []secretLevel {
 	return conventionLevels(loopName, issueNumber, fileSuffix)
 }
@@ -99,17 +111,7 @@ func legacySecretLevels(loopName string, issueNumber int) []secretLevel {
 	return conventionLevels(loopName, issueNumber, legacySuffix)
 }
 
-// secretNames returns just the ordered "-env" Secret names for a run.
-func secretNames(loopName string, issueNumber int) []string {
-	levels := envSecretLevels(loopName, issueNumber)
-	names := make([]string, len(levels))
-	for i, level := range levels {
-		names[i] = level.name
-	}
-	return names
-}
-
-// injectSecretEnvFrom appends the optional "-env" Secret envFrom refs to
+// injectSecretEnvFromLevels appends the optional "-env" Secret envFrom refs to
 // container[0] of the worker PodSpec, ordered instance → repo → issue.
 //
 // Kubernetes applies envFrom entries in order and lets a later entry override an
@@ -121,7 +123,10 @@ func secretNames(loopName string, issueNumber int) []string {
 // The refs are appended after any envFrom the operator already put in the
 // template, so a convention Secret also overrides a template-level envFrom on a
 // collision — again "more specific wins".
-func injectSecretEnvFrom(spec PodSpec, loopName string, issueNumber int) PodSpec {
+//
+// levels selects the Secrets: the worker levels (conventionLevels) or a
+// workspace's (workspaceSecretLevels).
+func injectSecretEnvFromLevels(spec PodSpec, levels []secretLevel) PodSpec {
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
 		return spec
@@ -132,8 +137,8 @@ func injectSecretEnvFrom(spec PodSpec, loopName string, issueNumber int) PodSpec
 	}
 
 	envFrom, _ := c0["envFrom"].([]any)
-	for _, name := range secretNames(loopName, issueNumber) {
-		envFrom = append(envFrom, secretRef(name))
+	for _, level := range levels {
+		envFrom = append(envFrom, secretRef(level.name))
 	}
 	c0["envFrom"] = envFrom
 
@@ -142,7 +147,7 @@ func injectSecretEnvFrom(spec PodSpec, loopName string, issueNumber int) PodSpec
 	return spec
 }
 
-// injectSecretVolume mounts the "-files" family Secrets as files on container[0]
+// injectSecretVolumeLevels mounts the "-files" family Secrets as files on container[0]
 // of the worker PodSpec, the file-shaped counterpart of injectSecretEnvFrom.
 // Each level is mounted read-only at secretMountBase/<level>/ (instance, repo,
 // issue), so a file key such as "kubeconfig" lands at a stable path regardless
@@ -159,7 +164,10 @@ func injectSecretEnvFrom(spec PodSpec, loopName string, issueNumber int) PodSpec
 // merged projected volume) keep the issue → repo → instance precedence explicit
 // and avoid the duplicate-key mount failure a projected volume hits when two
 // levels share a data key.
-func injectSecretVolume(spec PodSpec, loopName string, issueNumber int) PodSpec {
+//
+// levels selects the Secrets: the worker levels (conventionLevels) or a
+// workspace's (workspaceSecretLevels).
+func injectSecretVolumeLevels(spec PodSpec, levels []secretLevel) PodSpec {
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
 		return spec
@@ -171,7 +179,7 @@ func injectSecretVolume(spec PodSpec, loopName string, issueNumber int) PodSpec 
 
 	volumes, _ := spec["volumes"].([]any)
 	mounts, _ := c0["volumeMounts"].([]any)
-	for _, level := range fileSecretLevels(loopName, issueNumber) {
+	for _, level := range levels {
 		volName := "agentloop-secret-" + level.dir
 		volumes = append(volumes, secretVolume(volName, level.name))
 		mounts = append(mounts, map[string]any{

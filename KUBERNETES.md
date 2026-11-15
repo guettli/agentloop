@@ -756,11 +756,24 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
   the following in every mode:
   - The RunStore endpoint and token are left out everywhere, including the
     `clone-repo` init container.
-  - Every Secret the Job template references itself on the main container
-    (`envFrom` secretRefs, `valueFrom.secretKeyRef`) is dropped. In
-    production that is `agentloop-secrets`, which holds the forge tokens and
-    the SOPS age key. The workspace keeps the loop's `agentloop-worker-env` and
-    `agentloop-repo-<loop>-env`, so put what a workspace may see there.
+  - Every Secret the Job template references itself is dropped, from every
+    container and init container, because sidecars share localhost and
+    volumes with the shell. That covers `envFrom` secretRefs,
+    `valueFrom.secretKeyRef`, env values that interpolate those via
+    `$(VAR)`, and secret / projected / csi volumes together with their
+    mounts. In production that is `agentloop-secrets` (forge tokens, the SOPS
+    age key) and `OTLP_JWT`.
+  - Workspaces get **their own** convention Secrets, never the workers'. The
+    worker levels hold agent credentials (model API keys, a loop's
+    kubeconfig, mail passwords). Put what a workspace may see in these
+    Secrets; each one is optional:
+
+    | Secret | Delivered as | Scope |
+    | --- | --- | --- |
+    | `agentloop-workspace-env` | env vars (envFrom) | every loop's workspaces |
+    | `agentloop-repo-<loop>-workspace-env` | env vars (envFrom) | this loop's workspaces |
+    | `agentloop-workspace-files` | files under `/run/agentloop/secrets/instance/` | every loop (plain mode) |
+    | `agentloop-repo-<loop>-workspace-files` | files under `/run/agentloop/secrets/repo/` | this loop (plain mode) |
   - No ServiceAccount token is mounted (`automountServiceAccountToken: false`).
     The loop's ServiceAccount can read Secrets and create Jobs.
   - hostPath volumes become `emptyDir`s of the same name. A developer then
