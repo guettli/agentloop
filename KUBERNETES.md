@@ -731,6 +731,92 @@ three that bite most often:
   account is logged in" one-liner under "Agent authentication" below; every
   worker inherits that account.
 
+### IDE workspace templates
+
+With `--workspace-templates` the daemon keeps one
+[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
+`SandboxTemplate` per loop, named `agentloop-workspace-<loop>`, in the
+daemon's namespace. Its Pod is built by the same code as the loop's worker
+Pods, from the same Job-template ConfigMap, images, devcontainer setting and
+the loop's `-env` / `-files` Secrets. A developer workspace claimed from it
+therefore runs in the same environment as the agents working on that repo's
+issues (#1516).
+
+The workspace Pod differs from a worker Pod in exactly these fields, and a test
+(`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
+
+- **The main process** is `sleep infinity` instead of `agentloop run-issue …`
+  (in devcontainer mode, the envbuilder init script). `restartPolicy` is
+  `Always`.
+- **Nothing that belongs to one agent run:** no `AGENTLOOP_ISSUE_*` env vars,
+  no issue-level Secrets, no worker `terminationGracePeriodSeconds`. Paths are
+  under `/data/workspace`.
+- **No fleet credentials.** A developer gets a shell here, and the template is
+  stored long-lived, so `TestWorkspaceCarriesNoFleetCredentials` checks all of
+  the following in every mode:
+  - The RunStore endpoint and token are left out everywhere, including the
+    `clone-repo` init container.
+  - Every Secret the Job template references itself is dropped, from every
+    container and init container, because sidecars share localhost and
+    volumes with the shell. That covers `envFrom` secretRefs,
+    `valueFrom.secretKeyRef`, env values that interpolate those via
+    `$(VAR)`, and every template volume except `emptyDir`, `configMap`,
+    `downwardAPI`, `image` and `ephemeral`, together with its mounts. So a
+    Secret, a projected SA token, a CSI secret store, a PVC (for example the
+    leader's `repo-data`) or a network share does not reach the shell. In
+    production that is `agentloop-secrets` (forge tokens, the SOPS age key)
+    and `OTLP_JWT`.
+  - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged`, added
+    capabilities and `volumeDevices` are removed.
+  - Workspaces get **their own** convention Secrets, never the workers'. The
+    worker levels hold agent credentials (model API keys, a loop's
+    kubeconfig, mail passwords). Put what a workspace may see in these
+    Secrets; each one is optional:
+
+    | Secret | Delivered as | Scope |
+    | --- | --- | --- |
+    | `agentloop-workspace-env` | env vars (envFrom) | every loop's workspaces |
+    | `agentloop-workspace-repo-<loop>-env` | env vars (envFrom) | this loop's workspaces |
+    | `agentloop-workspace-files` | files under `/run/agentloop/secrets/instance/` | every loop (plain mode) |
+    | `agentloop-workspace-repo-<loop>-files` | files under `/run/agentloop/secrets/repo/` | this loop (plain mode) |
+  - No ServiceAccount token is mounted (`automountServiceAccountToken: false`).
+    The loop's ServiceAccount can read Secrets and create Jobs.
+  - hostPath volumes become `emptyDir`s of the same name. A developer then
+    cannot write into a cache (GOCACHE, npm) that agents on the node build from.
+  - No envbuilder layer cache: neither its push credential nor its env vars.
+    A pushed layer would reach every agent build. Workspace builds are
+    therefore cold until the image is prebuilt (#1516, A3).
+
+Limits of this first step:
+
+- **No checkout in plain mode.** `/data/workspace` exists but is empty;
+  cloning into a workspace comes with workspaces in the web UI (#1516, B1).
+- **Public repos only in devcontainer mode.** The `clone-repo` init container
+  has no RunStore token, so its credential helper cannot authenticate.
+- **Template init containers run without the template's Secrets.** An init
+  container that needs them, like the `doctor` check in
+  `contrib/k8s/agentloop.yaml`, fails in a workspace, and the workspace does
+  not start. The vps template has no such init container.
+- `networkPolicyManagement` is `Unmanaged`. A policy would be created where
+  the Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster,
+  where it would not be enforced.
+
+**When the template is written.** Only when what agentloop would write
+changes; an unchanged template costs no API call. After a daemon restart each
+template is written once more.
+
+- An update replaces the spec and agentloop's labels. It keeps annotations,
+  finalizers, ownerReferences and labels that others set.
+- A template deleted or edited by hand is repaired on the next restart or the
+  next change of the loop's environment, not before. A removed loop's
+  template is not deleted.
+- A failed write is logged as an error every tick and does not stop the
+  loop's agents.
+
+Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC for
+`sandboxtemplates.extensions.agents.x-k8s.io` (get, create, update) in its
+namespace.
+
 ## Other Kubernetes distributions
 
 The manifest above is plain Kubernetes. Only two things differ between

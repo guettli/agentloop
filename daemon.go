@@ -48,6 +48,7 @@ func newDaemonCmd() *cobra.Command {
 		webhookBaseURL string
 		runstoreAddr   string
 		debugAddr      string
+		workspaces     bool
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -511,6 +512,9 @@ func newDaemonCmd() *cobra.Command {
 				// (the same token the server above authenticates with).
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
 				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
+				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
+				// in step with its worker environment.
+				WorkspaceTemplates: workspaces,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
 			if err != nil {
@@ -569,6 +573,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on (PV-free workers dial it; issue #1089)")
+	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }

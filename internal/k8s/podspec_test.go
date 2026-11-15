@@ -51,16 +51,18 @@ func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
 				t.Fatal(err)
 			}
 			in := workerPodInput{
-				Template:            tmpl,
-				LoopName:            "acme",
-				AgentloopBinary:     "/usr/local/bin/agentloop",
-				Devcontainer:        m.devcontainer,
-				WorkerImage:         "ghcr.io/acme/dev:1",
-				EnvbuilderImage:     DefaultEnvbuilderImage,
-				EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
-				Issue:               agent.Issue{Number: 42},
-				Spec:                agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s"},
-				GRPC:                m.grpc,
+				podEnv: podEnv{
+					Template:            tmpl,
+					LoopName:            "acme",
+					AgentloopBinary:     "/usr/local/bin/agentloop",
+					Devcontainer:        m.devcontainer,
+					WorkerImage:         "ghcr.io/acme/dev:1",
+					EnvbuilderImage:     DefaultEnvbuilderImage,
+					EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
+					GRPC:                m.grpc,
+				},
+				Issue: agent.Issue{Number: 42},
+				Spec:  agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s"},
 			}
 			first, err := buildWorkerPodSpec(context.Background(), in)
 			if err != nil {
@@ -92,7 +94,7 @@ func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
 // deep-copied must fail the build rather than be written into.
 func TestBuildWorkerPodSpecRejectsUncopyableTemplate(t *testing.T) {
 	tmpl := PodSpec{"containers": []any{map[string]any{"name": "worker", "bad": make(chan int)}}}
-	if _, err := buildWorkerPodSpec(context.Background(), workerPodInput{Template: tmpl}); err == nil {
+	if _, err := buildWorkerPodSpec(context.Background(), workerPodInput{podEnv: podEnv{Template: tmpl}}); err == nil {
 		t.Fatal("expected an error for an un-JSON-able template, got nil")
 	}
 }

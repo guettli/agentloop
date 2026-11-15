@@ -3,21 +3,22 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/guettli/agentloop/internal/agent"
 )
 
-// workerPodInput is everything that determines a worker Pod's spec. It is the
-// single input of buildWorkerPodSpec, so the Pod a worker Job runs and (later)
-// the Pod a developer's IDE workspace runs can be derived from the same
-// description instead of two hand-maintained manifests (saas plan #1516,
-// step A1). It holds values only; building the spec makes no API calls.
-type workerPodInput struct {
+// podEnv is the environment a loop's Pods run in: everything that is the same
+// for an agent working on an issue and for a developer's IDE workspace of the
+// same repo. Worker Pods and workspace Pods are both built from one podEnv, so
+// the two cannot drift apart (saas plan #1516, steps A1/A2). It holds values
+// only; building a spec from it makes no API calls.
+type podEnv struct {
 	// Template is the operator's base PodSpec (Job-template ConfigMap).
 	Template PodSpec
 	// LoopName selects the per-repo Secrets the Pod gets.
 	LoopName string
-	// AgentloopBinary is argv[0] of the worker inside the image.
+	// AgentloopBinary is the agentloop binary inside the image.
 	AgentloopBinary string
 	// WorkerImage overrides container[0].image (plain mode) or is the
 	// envbuilder fallback image (devcontainer mode). Empty keeps the template's.
@@ -30,19 +31,14 @@ type workerPodInput struct {
 	// envbuilder image and layer-cache repo used in devcontainer mode.
 	EnvbuilderImage     string
 	EnvbuilderCacheRepo string
-	// ACPXConfigPath is where the staged acpx-config is, as the worker sees it.
-	ACPXConfigPath string
-	// Issue and Spec are the run the Pod executes.
-	Issue agent.Issue
-	Spec  agent.StartSpec
-	// GRPC, when non-nil, makes the Pod PV-free (RunStore over gRPC).
+	// GRPC, when non-nil, makes worker Pods PV-free (RunStore over gRPC) and
+	// tells devcontainer Pods how to clone the repo.
 	GRPC *GRPCWorkerConfig
 }
 
-// podInput assembles the dispatcher's half of a workerPodInput; the caller
-// supplies the per-run fields.
-func (d *JobDispatcher) podInput(acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) workerPodInput {
-	return workerPodInput{
+// podEnv is the loop-wide environment of this dispatcher's Pods.
+func (d *JobDispatcher) podEnv() podEnv {
+	return podEnv{
 		Template:            d.Template,
 		LoopName:            d.LoopName,
 		AgentloopBinary:     d.AgentloopBinary,
@@ -51,50 +47,347 @@ func (d *JobDispatcher) podInput(acpxConfigPath string, issue agent.Issue, spec 
 		Devcontainer:        d.Devcontainer,
 		EnvbuilderImage:     d.envbuilderImage(),
 		EnvbuilderCacheRepo: d.envbuilderCacheRepo(),
-		ACPXConfigPath:      acpxConfigPath,
-		Issue:               issue,
-		Spec:                spec,
 		GRPC:                d.GRPC,
 	}
 }
 
-// buildWorkerPodSpec returns the complete PodSpec of a worker Pod: the
-// operator's template overlaid with the worker command (plain or
-// devcontainer), the caller's trace context, the "-env" Secrets as envFrom,
-// the "-files" Secrets as volumes (not in devcontainer mode) and, for a
-// PV-free worker, the termination grace period its wind-down snapshot needs.
-//
-// The template is shared by every run of a loop and is never mutated: it is
-// deep-copied first, and a template that cannot be copied fails the build
-// instead of being written into. The build makes no API calls; its only side
-// effects are reading the global OpenTelemetry propagator (traceparent) and
-// the warnings stripReadOnlyMountsForDevcontainer logs in devcontainer mode.
-func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error) {
-	template, err := deepCopyPodSpec(in.Template)
-	if err != nil {
-		return nil, fmt.Errorf("k8s: copy worker pod template: %w", err)
+// podRun is what one Pod's main process does inside a podEnv: the part that
+// differs between an agent's run on an issue and an IDE workspace.
+type podRun struct {
+	// Argv is the main process of container[0].
+	Argv []string
+	// Env is appended to container[0]'s env (per-issue vars, RunStore access).
+	Env []any
+	// Issue selects the issue-level Secrets and labels log lines. The zero
+	// Issue (a workspace) gets only the instance- and repo-level Secrets.
+	Issue agent.Issue
+	// Spec carries the paths: CloneDir (devcontainer workspace folder, prep
+	// dir) and the prompt/output dirs the prep-data init creates.
+	Spec agent.StartSpec
+	// Clone, when non-nil, clones the repo into Spec.CloneDir in an init
+	// container (devcontainer mode: envbuilder needs the repo to build).
+	Clone *GRPCWorkerConfig
+	// CloneEnv is the clone init container's env. A worker's carries the
+	// RunStore endpoint and token its credential helper needs.
+	CloneEnv []any
+	// Secrets selects which convention Secrets the Pod gets.
+	Secrets secretAudience
+}
+
+// secretAudience selects the convention "-env" / "-files" Secrets of a Pod.
+type secretAudience int
+
+const (
+	// workerSecrets: agentloop-worker-*, agentloop-repo-<loop>-*, and the
+	// issue level (see conventionLevels).
+	workerSecrets secretAudience = iota
+	// workspaceSecrets: agentloop-workspace-*, agentloop-repo-<loop>-workspace-*
+	// (see workspaceSecretLevels).
+	workspaceSecrets
+)
+
+func (a secretAudience) levels(loopName string, issueNumber int, suffix string) []secretLevel {
+	if a == workspaceSecrets {
+		return workspaceSecretLevels(loopName, suffix)
 	}
-	podSpec := overlayWorker(ctx, template, in)
-	// Hand the worker Pod the current trace so its spans hang under this tick's
-	// rather than starting a trace of their own. See traceparent.go.
-	podSpec = injectTraceparent(ctx, podSpec)
-	// Hand the worker the optional instance/repo/issue "-env" Secrets as env
+	return conventionLevels(loopName, issueNumber, suffix)
+}
+
+// workerRun is an agent run on an issue: `agentloop run-issue …` with the
+// issue's env and, for a PV-free worker, the RunStore endpoint and token.
+func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) podRun {
+	env := issueEnv(issue)
+	var cloneEnv []any
+	if grpc != nil {
+		env = append(env, runstoreEnv(grpc)...)
+		cloneEnv = runstoreEnv(grpc)
+	}
+	return podRun{
+		Argv:     append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
+		Env:      env,
+		Issue:    issue,
+		Spec:     spec,
+		Clone:    grpc,
+		CloneEnv: cloneEnv,
+		Secrets:  workerSecrets,
+	}
+}
+
+// workspaceCloneDir is where a workspace Pod's repo checkout lives, on the
+// Pod's own /data volume.
+const workspaceCloneDir = "/data/workspace"
+
+// workspaceArgv keeps a workspace Pod's main container alive for a developer
+// to attach to. Its own sshd replaces it in step A4 of #1516.
+func workspaceArgv() []string { return []string{"sleep", "infinity"} }
+
+// workspaceRun is an IDE workspace of the loop's repo. It is the worker Pod
+// minus everything that belongs to one agent run: no run-issue command, no
+// issue env or issue-level Secrets, and no RunStore endpoint or token, neither
+// on the main container a developer has a shell in nor on the clone init
+// container (whose env would be stored verbatim in the long-lived template).
+// In devcontainer mode it keeps the clone init container, since envbuilder
+// builds the environment from the repo; without a token the credential helper
+// cannot authenticate, so that clone works for public repos only.
+func workspaceRun(env podEnv) podRun {
+	return podRun{
+		Argv:    workspaceArgv(),
+		Spec:    agent.StartSpec{CloneDir: workspaceCloneDir},
+		Clone:   env.GRPC,
+		Secrets: workspaceSecrets,
+	}
+}
+
+// workspaceEnv derives a workspace's podEnv from the loop's: the same
+// environment, minus what lets a developer shell reach credentials that were
+// put there for agents, or tamper with what agents run.
+//
+//   - Every Secret the template itself references is dropped, from every
+//     container and init container (sidecars share localhost and volumes with
+//     the shell): envFrom secretRefs, env valueFrom.secretKeyRef, env values
+//     built from those via $(VAR), and secret / projected / csi volumes with
+//     their mounts — in fact every volume not on workspaceVolumeKinds, so a
+//     PVC (e.g. the leader's repo-data) or a network share does not reach the
+//     shell either. In production that is agentloop-secrets — forge tokens,
+//     the SOPS age key, the token encryption key — and OTLP_JWT. The workspace
+//     gets its own convention Secrets instead (workspaceSecretLevels), which
+//     buildPodSpec adds after this.
+//   - hostPath volumes become emptyDirs of the same name: the mounts stay valid,
+//     but a developer cannot write into a cache (GOCACHE, npm) that agents on
+//     the same node build from.
+//   - No envbuilder layer cache: its push credential would land on the
+//     workspace's /data, and a pushed layer would reach every agent build.
+//   - No host access: hostNetwork/hostPID/hostIPC, privileged containers,
+//     added capabilities and raw block devices are removed.
+func workspaceEnv(env podEnv) (podEnv, error) {
+	template, err := deepCopyPodSpec(env.Template)
+	if err != nil {
+		return podEnv{}, fmt.Errorf("k8s: copy pod template: %w", err)
+	}
+	isolateHostPathVolumes(template)
+	dropTemplateSecrets(template)
+	dropHostAccess(template)
+	env.Template = template
+	env.EnvbuilderCacheRepo = ""
+	return env, nil
+}
+
+// workspaceVolumeKinds are the volume sources a workspace may keep from the
+// template: Pod-local scratch, plain config, Pod metadata and images. Every
+// other source — secret, projected (SA tokens), csi (secret stores), PVCs,
+// network shares, … — is dropped with its mounts. hostPath is rewritten to
+// emptyDir before this check (isolateHostPathVolumes).
+var workspaceVolumeKinds = []string{"emptyDir", "configMap", "downwardAPI", "image", "ephemeral"}
+
+// dropTemplateSecrets removes every Secret reference the template itself
+// makes: every volume not on workspaceVolumeKinds (and its mounts), and in
+// each container and init container the envFrom secretRefs, the env vars read
+// via valueFrom.secretKeyRef and the env vars whose value interpolates one of
+// those via $(NAME). Plain env values and ConfigMap refs stay.
+func dropTemplateSecrets(spec PodSpec) {
+	dropped := map[string]bool{}
+	volumes, _ := spec["volumes"].([]any)
+	var keptVolumes []any
+	for _, raw := range volumes {
+		v, _ := raw.(map[string]any)
+		if !isWorkspaceVolume(v) {
+			dropped[fmt.Sprint(v["name"])] = true
+			continue
+		}
+		keptVolumes = append(keptVolumes, raw)
+	}
+	if volumes != nil {
+		spec["volumes"] = keptVolumes
+	}
+	for _, key := range []string{"initContainers", "containers"} {
+		list, _ := spec[key].([]any)
+		for _, raw := range list {
+			if c, _ := raw.(map[string]any); c != nil {
+				dropContainerSecrets(c, dropped)
+			}
+		}
+	}
+}
+
+func isWorkspaceVolume(v map[string]any) bool {
+	for _, kind := range workspaceVolumeKinds {
+		if v[kind] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// dropHostAccess removes what reaches the node from inside the Pod: host
+// namespaces at Pod level and, in every container and init container,
+// privileged mode, added capabilities and raw block devices. A devcontainer
+// workspace's envbuilder still runs as root (overlayDevcontainer sets that
+// after this), as a worker's does, but unprivileged.
+func dropHostAccess(spec PodSpec) {
+	for _, key := range []string{"hostNetwork", "hostPID", "hostIPC"} {
+		delete(spec, key)
+	}
+	for _, key := range []string{"initContainers", "containers"} {
+		list, _ := spec[key].([]any)
+		for _, raw := range list {
+			c, _ := raw.(map[string]any)
+			if c == nil {
+				continue
+			}
+			delete(c, "volumeDevices")
+			sc, _ := c["securityContext"].(map[string]any)
+			if sc == nil {
+				continue
+			}
+			delete(sc, "privileged")
+			if caps, _ := sc["capabilities"].(map[string]any); caps != nil {
+				delete(caps, "add")
+			}
+		}
+	}
+}
+
+// dropContainerSecrets is dropTemplateSecrets for one container; droppedVolumes
+// names the volumes whose mounts must go too.
+func dropContainerSecrets(c map[string]any, droppedVolumes map[string]bool) {
+	if envFrom, ok := c["envFrom"].([]any); ok {
+		var kept []any
+		for _, raw := range envFrom {
+			if ref, _ := raw.(map[string]any); ref != nil && ref["secretRef"] != nil {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c["envFrom"] = kept
+		if len(kept) == 0 {
+			delete(c, "envFrom")
+		}
+	}
+	if envs, ok := c["env"].([]any); ok {
+		droppedVars := map[string]bool{}
+		for _, raw := range envs {
+			e, _ := raw.(map[string]any)
+			if from, _ := e["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+				droppedVars[fmt.Sprint(e["name"])] = true
+			}
+		}
+		var kept []any
+		for _, raw := range envs {
+			e, _ := raw.(map[string]any)
+			if droppedVars[fmt.Sprint(e["name"])] || interpolatesAny(fmt.Sprint(e["value"]), droppedVars) {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c["env"] = kept
+	}
+	if mounts, ok := c["volumeMounts"].([]any); ok {
+		var kept []any
+		for _, raw := range mounts {
+			if m, _ := raw.(map[string]any); m != nil && droppedVolumes[fmt.Sprint(m["name"])] {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c["volumeMounts"] = kept
+	}
+}
+
+// interpolatesAny reports whether value references one of names via the
+// Kubernetes $(NAME) env interpolation.
+func interpolatesAny(value string, names map[string]bool) bool {
+	for name := range names {
+		if strings.Contains(value, "$("+name+")") {
+			return true
+		}
+	}
+	return false
+}
+
+// isolateHostPathVolumes replaces each hostPath volume with an emptyDir of the
+// same name, so every volumeMount still resolves but nothing is shared with
+// the node.
+func isolateHostPathVolumes(spec PodSpec) {
+	volumes, _ := spec["volumes"].([]any)
+	for i, raw := range volumes {
+		v, _ := raw.(map[string]any)
+		if v == nil || v["hostPath"] == nil {
+			continue
+		}
+		volumes[i] = map[string]any{"name": v["name"], "emptyDir": map[string]any{}}
+	}
+}
+
+// buildPodSpec builds the PodSpec of run inside env: the template overlaid
+// with the main process (plain or devcontainer), the "-env" Secrets as envFrom
+// and the "-files" Secrets as volumes (not in devcontainer mode).
+//
+// The template is shared by every Pod of a loop and is never mutated: it is
+// deep-copied first, and a template that cannot be copied fails the build
+// instead of being written into. The build makes no API calls; in devcontainer
+// mode stripReadOnlyMountsForDevcontainer may log a warning.
+func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) {
+	template, err := deepCopyPodSpec(env.Template)
+	if err != nil {
+		return nil, fmt.Errorf("k8s: copy pod template: %w", err)
+	}
+	podSpec := overlayRun(ctx, template, env, run)
+	// Hand the Pod its optional convention "-env" Secrets (run.Secrets) as env
 	// vars (envFrom) so operator-managed secrets reach the worker (and the
 	// agent) without any secret value passing through the config DB or the
 	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
-	podSpec = injectSecretEnvFrom(podSpec, in.LoopName, in.Issue.Number)
+	podSpec = injectSecretEnvFromLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, envSuffix))
 	// Mount the separate "-files" Secrets as files under
 	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
 	// client cert, …). The "-files" family is never envFrom-ed, so such a value
 	// never also surfaces as an env var the redact allowlist cannot scrub
 	// (issue #1185). NOT in devcontainer mode: envbuilder rebuilds "/" and
 	// temp-remounts every existing mount, which fails on read-only Secret
-	// volumes ("temp remount: … permission denied"). Devcontainer workers still
+	// volumes ("temp remount: … permission denied"). Devcontainer Pods still
 	// get their "-env" Secrets above; JobDispatcher.Start warns when "-files"
 	// Secrets exist that a devcontainer worker therefore does not get (#1330).
-	if !in.Devcontainer {
-		podSpec = injectSecretVolume(podSpec, in.LoopName, in.Issue.Number)
+	if !env.Devcontainer {
+		podSpec = injectSecretVolumeLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, fileSuffix))
 	}
+	return podSpec, nil
+}
+
+// overlayRun lays run over the (already copied) template: coder/envbuilder
+// in devcontainer mode, the plain main process otherwise.
+func overlayRun(ctx context.Context, template PodSpec, env podEnv, run podRun) PodSpec {
+	if env.Devcontainer {
+		return overlayDevcontainer(ctx, template, env.EnvbuilderImage, env.WorkerImage, env.DefaultImage, env.EnvbuilderCacheRepo, run)
+	}
+	return overlayPlain(template, env.WorkerImage, env.DefaultImage, run)
+}
+
+// workerPodInput is everything that determines a worker Pod's spec: the loop's
+// podEnv plus the one agent run.
+type workerPodInput struct {
+	podEnv
+	// ACPXConfigPath is where the staged acpx-config is, as the worker sees it.
+	ACPXConfigPath string
+	// Issue and Spec are the run the Pod executes.
+	Issue agent.Issue
+	Spec  agent.StartSpec
+}
+
+// podInput assembles this dispatcher's workerPodInput for one run.
+func (d *JobDispatcher) podInput(acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) workerPodInput {
+	return workerPodInput{podEnv: d.podEnv(), ACPXConfigPath: acpxConfigPath, Issue: issue, Spec: spec}
+}
+
+// buildWorkerPodSpec returns the complete PodSpec of a worker Pod: buildPodSpec
+// for the agent run, plus the caller's trace context and, for a PV-free
+// worker, the termination grace period its wind-down snapshot needs.
+func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error) {
+	podSpec, err := buildPodSpec(ctx, in.podEnv, workerRun(in.AgentloopBinary, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC))
+	if err != nil {
+		return nil, err
+	}
+	// Hand the worker Pod the current trace so its spans hang under this tick's
+	// rather than starting a trace of their own. See traceparent.go.
+	podSpec = injectTraceparent(ctx, podSpec)
 	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
 	// environment before the wall (issue #1200). Set
 	// terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack —
@@ -107,11 +400,22 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 	return podSpec, nil
 }
 
-// overlayWorker lays the worker command over the (already copied) template:
-// coder/envbuilder in devcontainer mode, the agentloop binary otherwise.
-func overlayWorker(ctx context.Context, template PodSpec, in workerPodInput) PodSpec {
-	if in.Devcontainer {
-		return overlayDevcontainerWorker(ctx, template, in.AgentloopBinary, in.EnvbuilderImage, in.WorkerImage, in.DefaultImage, in.EnvbuilderCacheRepo, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
+// buildWorkspacePodSpec returns the PodSpec of an IDE workspace for the loop's
+// repo: buildPodSpec for workspaceRun in workspaceEnv. It carries no trace
+// context (it goes into a long-lived SandboxTemplate, not a single run) and no
+// worker termination grace. It mounts no ServiceAccount token, since the
+// loop's ServiceAccount may read Secrets and create Jobs, and restarts its
+// main container, since a workspace is long-lived.
+func buildWorkspacePodSpec(ctx context.Context, env podEnv) (PodSpec, error) {
+	wsEnv, err := workspaceEnv(env)
+	if err != nil {
+		return nil, err
 	}
-	return overlayWorkerCommand(template, in.AgentloopBinary, in.WorkerImage, in.DefaultImage, in.ACPXConfigPath, in.Issue, in.Spec, in.GRPC)
+	podSpec, err := buildPodSpec(ctx, wsEnv, workspaceRun(wsEnv))
+	if err != nil {
+		return nil, err
+	}
+	podSpec["automountServiceAccountToken"] = false
+	podSpec["restartPolicy"] = "Always"
+	return podSpec, nil
 }
