@@ -158,7 +158,8 @@ func workspaceRun(env podEnv) podRun {
 //   - No envbuilder layer cache: its push credential would land on the
 //     workspace's /data, and a pushed layer would reach every agent build.
 //   - No host access: hostNetwork/hostPID/hostIPC, privileged containers,
-//     added capabilities and raw block devices are removed.
+//     added capabilities beyond the runtime default set and raw block devices
+//     are removed.
 func workspaceEnv(env podEnv) (podEnv, error) {
 	template, err := deepCopyPodSpec(env.Template)
 	if err != nil {
@@ -218,11 +219,27 @@ func isWorkspaceVolume(v map[string]any) bool {
 	return false
 }
 
+// defaultCapabilities are the capabilities a workspace container may add back
+// after dropping others: the Pod Security Standards "baseline" allowlist, i.e.
+// containerd's default set minus NET_RAW. A template that drops ALL and adds
+// one of these back (the job template's prep-cache adds CHOWN to own its cache
+// dirs) asks for nothing a plain container would not have. Stripping them
+// broke every workspace: prep-cache failed on chown and the Pod never got past
+// its init containers. NET_RAW stays out: raw sockets in a developer shell
+// allow spoofing on the Pod network, and baseline forbids adding it.
+var defaultCapabilities = map[string]bool{
+	"AUDIT_WRITE": true, "CHOWN": true, "DAC_OVERRIDE": true, "FOWNER": true,
+	"FSETID": true, "KILL": true, "MKNOD": true, "NET_BIND_SERVICE": true,
+	"SETFCAP": true, "SETGID": true, "SETPCAP": true, "SETUID": true,
+	"SYS_CHROOT": true,
+}
+
 // dropHostAccess removes what reaches the node from inside the Pod: host
 // namespaces at Pod level and, in every container and init container,
-// privileged mode, added capabilities and raw block devices. A devcontainer
-// workspace's envbuilder still runs as root (overlayDevcontainer sets that
-// after this), as a worker's does, but unprivileged.
+// privileged mode, added capabilities outside defaultCapabilities and raw
+// block devices. A devcontainer workspace's envbuilder still runs as root
+// (overlayDevcontainer sets that after this), as a worker's does, but
+// unprivileged.
 func dropHostAccess(spec PodSpec) {
 	for _, key := range []string{"hostNetwork", "hostPID", "hostIPC"} {
 		delete(spec, key)
@@ -241,10 +258,29 @@ func dropHostAccess(spec PodSpec) {
 			}
 			delete(sc, "privileged")
 			if caps, _ := sc["capabilities"].(map[string]any); caps != nil {
-				delete(caps, "add")
+				keepDefaultCapabilities(caps)
 			}
 		}
 	}
+}
+
+// keepDefaultCapabilities filters caps["add"] down to defaultCapabilities.
+// Names are compared without the optional CAP_ prefix and case-insensitively,
+// as the runtimes accept both spellings.
+func keepDefaultCapabilities(caps map[string]any) {
+	add, _ := caps["add"].([]any)
+	var kept []any
+	for _, raw := range add {
+		name, _ := raw.(string)
+		if defaultCapabilities[strings.TrimPrefix(strings.ToUpper(name), "CAP_")] {
+			kept = append(kept, name)
+		}
+	}
+	if len(kept) == 0 {
+		delete(caps, "add")
+		return
+	}
+	caps["add"] = kept
 }
 
 // dropContainerSecrets is dropTemplateSecrets for one container; droppedVolumes
