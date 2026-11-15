@@ -219,17 +219,19 @@ func isWorkspaceVolume(v map[string]any) bool {
 	return false
 }
 
-// defaultCapabilities is the set a container runtime (containerd, CRI-O)
-// grants a container that names no capabilities at all. A template that drops
-// ALL and adds one of these back (the job template's prep-cache adds CHOWN to
-// own its cache dirs) asks for nothing a plain container would not have, so
-// dropHostAccess keeps them. Stripping them broke every workspace: prep-cache
-// failed on chown and the Pod never got past its init containers.
+// defaultCapabilities are the capabilities a workspace container may add back
+// after dropping others: the Pod Security Standards "baseline" allowlist, i.e.
+// containerd's default set minus NET_RAW. A template that drops ALL and adds
+// one of these back (the job template's prep-cache adds CHOWN to own its cache
+// dirs) asks for nothing a plain container would not have. Stripping them
+// broke every workspace: prep-cache failed on chown and the Pod never got past
+// its init containers. NET_RAW stays out: raw sockets in a developer shell
+// allow spoofing on the Pod network, and baseline forbids adding it.
 var defaultCapabilities = map[string]bool{
 	"AUDIT_WRITE": true, "CHOWN": true, "DAC_OVERRIDE": true, "FOWNER": true,
 	"FSETID": true, "KILL": true, "MKNOD": true, "NET_BIND_SERVICE": true,
-	"NET_RAW": true, "SETFCAP": true, "SETGID": true, "SETPCAP": true,
-	"SETUID": true, "SYS_CHROOT": true,
+	"SETFCAP": true, "SETGID": true, "SETPCAP": true, "SETUID": true,
+	"SYS_CHROOT": true,
 }
 
 // dropHostAccess removes what reaches the node from inside the Pod: host

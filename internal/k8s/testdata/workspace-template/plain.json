@@ -89,7 +89,8 @@
             "securityContext": {
               "capabilities": {
                 "add": [
-                  "CHOWN"
+                  "CHOWN",
+                  "cap_setuid"
                 ],
                 "drop": [
                   "ALL"
