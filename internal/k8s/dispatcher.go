@@ -177,7 +177,7 @@ type JobDispatcher struct {
 	// Devcontainer turns on devcontainer worker mode: container[0] is replaced
 	// with coder/envbuilder, which builds the repo's .devcontainer/devcontainer.json
 	// in-cluster and runs the agentloop worker inside the result. See
-	// overlayDevcontainerWorker.
+	// overlayDevcontainer.
 	Devcontainer bool
 
 	// EnvbuilderImage is the coder/envbuilder image used in devcontainer mode.
@@ -1108,19 +1108,13 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 	d.liveCache.put(name, v, d.now().Add(d.PollInterval))
 }
 
-// overlayWorkerCommand returns a copy of base with the first container's
-// command + args set to "agentloop run-issue …" and the per-issue env added.
-// When workerImage is non-empty it also replaces container[0].image (the
-// per-loop override); otherwise the template's image is kept. Everything else
-// (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
-// untouched so the operator's PodSpec is the source of truth.
-func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
-	return overlayPlain(base, workerImage, defaultImage, workerRun(binary, acpxConfigPath, issue, spec, grpc))
-}
-
-// overlayPlain lays run's main process over container[0] of the template: the
-// image (per-repo override, else the template's, else the daemon's), the
-// command line, and run's env. See overlayWorkerCommand.
+// overlayPlain returns a copy of base with the first container's command +
+// args set to run's main process (for a worker: "agentloop run-issue …") and
+// run's env added. When workerImage is non-empty it also replaces
+// container[0].image (the per-loop override); otherwise the template's image
+// is kept, else the daemon's. Everything else (volumes, securityContext,
+// resources, env_from, imagePullSecrets, …) is left untouched so the
+// operator's PodSpec is the source of truth.
 func overlayPlain(base PodSpec, workerImage, defaultImage string, run podRun) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
@@ -1176,12 +1170,12 @@ func overlayPlain(base PodSpec, workerImage, defaultImage string, run podRun) Po
 	return clone
 }
 
-// overlayDevcontainerWorker is the devcontainer-mode counterpart of
-// overlayWorkerCommand. Instead of running the agentloop binary directly, it
-// turns container[0] into coder/envbuilder: envbuilder reads
+// overlayDevcontainer is the devcontainer-mode counterpart of overlayPlain.
+// Instead of running run's main process directly, it turns container[0] into
+// coder/envbuilder: envbuilder reads
 // <CloneDir>/.devcontainer/devcontainer.json, builds it in-cluster (daemonless,
-// kaniko-style) into the container's own root filesystem, then execs the
-// agentloop worker inside the built environment. The agentloop binary, mounted
+// kaniko-style) into the container's own root filesystem, then execs run's
+// main process inside the built environment. The agentloop binary, mounted
 // from a shared emptyDir by the init-container, survives the build (mounted
 // volumes are not part of the built rootfs) and runs as before.
 //
@@ -1203,13 +1197,6 @@ func overlayPlain(base PodSpec, workerImage, defaultImage string, run podRun) Po
 // Secret, wired via DOCKER_CONFIG on the writable /data volume (see the
 // envbuilder-docker-config init container below) rather than a Secret file
 // mount, which envbuilder's temp-remount of "/" breaks on (#1187).
-func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
-	return overlayDevcontainer(ctx, base, envbuilderImage, fallbackImage, defaultImage, cacheRepo, workerRun(binary, acpxConfigPath, issue, spec, grpc))
-}
-
-// overlayDevcontainer replaces container[0] with coder/envbuilder, which
-// builds the repo's devcontainer and then execs run's main process inside it.
-// See overlayDevcontainerWorker.
 func overlayDevcontainer(ctx context.Context, base PodSpec, envbuilderImage, fallbackImage, defaultImage, cacheRepo string, run podRun) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
@@ -1442,7 +1429,7 @@ func (d *JobDispatcher) envbuilderImage() string {
 }
 
 // envbuilderCacheRepo returns the configured envbuilder layer-cache repo or the
-// shared default. Non-empty enables the layer cache in overlayDevcontainerWorker.
+// shared default. Non-empty enables the layer cache in overlayDevcontainer.
 func (d *JobDispatcher) envbuilderCacheRepo() string {
 	if d.EnvbuilderCacheRepo != "" {
 		return d.EnvbuilderCacheRepo
@@ -1601,7 +1588,7 @@ func (c *liveCache) put(key string, live bool, expires time.Time) {
 // read-only mount and crash-loops the Pod — #1187 took down every devcontainer
 // repo exactly this way. #1187's fix stopped the dispatcher INJECTING read-only
 // Secret mounts, but it does not cover mounts the shared job template declares
-// on containers[0]: overlayDevcontainerWorker rewrites image/command/env/
+// on containers[0]: overlayDevcontainer rewrites image/command/env/
 // securityContext and never touched volumeMounts, so those passed straight
 // through (#1405).
 //
