@@ -1,0 +1,206 @@
+{
+  "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+  "kind": "SandboxTemplate",
+  "metadata": {
+    "name": "agentloop-workspace-acme",
+    "namespace": "agentloop",
+    "labels": {
+      "agentloop.io/loop": "acme",
+      "app.kubernetes.io/managed-by": "agentloop",
+      "app.kubernetes.io/name": "agentloop-workspace"
+    }
+  },
+  "spec": {
+    "podTemplate": {
+      "metadata": {
+        "labels": {
+          "agentloop.io/loop": "acme",
+          "app.kubernetes.io/managed-by": "agentloop",
+          "app.kubernetes.io/name": "agentloop-workspace"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "env": [
+              {
+                "name": "HOME",
+                "value": "/data/home"
+              },
+              {
+                "name": "ENVBUILDER_WORKSPACE_FOLDER",
+                "value": "/data/workspace"
+              },
+              {
+                "name": "ENVBUILDER_INIT_COMMAND",
+                "value": "/bin/sh"
+              },
+              {
+                "name": "ENVBUILDER_INIT_SCRIPT",
+                "value": "export HOME='/data/home'; exec 'sleep' 'infinity'"
+              },
+              {
+                "name": "ENVBUILDER_FALLBACK_IMAGE",
+                "value": "ghcr.io/acme/dev:1"
+              },
+              {
+                "name": "ENVBUILDER_CACHE_REPO",
+                "value": "ghcr.io/guettlibot/agentloop-devcontainer-cache"
+              },
+              {
+                "name": "ENVBUILDER_PUSH_IMAGE",
+                "value": "true"
+              },
+              {
+                "name": "ENVBUILDER_EXIT_ON_PUSH_FAILURE",
+                "value": "true"
+              },
+              {
+                "name": "DOCKER_CONFIG",
+                "value": "/data/.docker"
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "agentloop-worker-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-env",
+                  "optional": true
+                }
+              }
+            ],
+            "image": "ghcr.io/coder/envbuilder:1.3.0",
+            "name": "worker",
+            "securityContext": {
+              "runAsUser": 0
+            },
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              },
+              {
+                "mountPath": "/agentloop-bin",
+                "name": "bin"
+              }
+            ]
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "registry-pull"
+          }
+        ],
+        "initContainers": [
+          {
+            "command": [
+              "cp",
+              "/usr/local/bin/agentloop",
+              "/agentloop-bin/"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "inject-agentloop",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
+          },
+          {
+            "command": [
+              "sh",
+              "-c",
+              "mkdir -p /data/home /data/cache /data/bin /data/agentloop /data/workspace /data \u0026\u0026 chmod -R 777 /data/agentloop"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "prep-data",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
+          },
+          {
+            "command": [
+              "sh",
+              "-c",
+              "git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch 'main' -- 'https://forge.example/acme/acme.git' '/data/workspace'"
+            ],
+            "env": [
+              {
+                "name": "RUNSTORE_ENDPOINT",
+                "value": "agentloop-runstore.agentloop.svc:9090"
+              },
+              {
+                "name": "RUNSTORE_TOKEN",
+                "value": "runstore-token"
+              }
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "clone-repo",
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              },
+              {
+                "mountPath": "/agentloop-bin",
+                "name": "bin"
+              }
+            ]
+          },
+          {
+            "command": [
+              "sh",
+              "-c",
+              "mkdir -p '/data/.docker' \u0026\u0026 printf '%s' \"$DOCKERCONFIGJSON\" \u003e '/data/.docker'/config.json"
+            ],
+            "env": [
+              {
+                "name": "DOCKERCONFIGJSON",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "key": ".dockerconfigjson",
+                    "name": "ghcr-pull"
+                  }
+                }
+              }
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "envbuilder-docker-config",
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/data",
+                "name": "data"
+              }
+            ]
+          }
+        ],
+        "restartPolicy": "Never",
+        "securityContext": {
+          "fsGroup": 1000,
+          "runAsUser": 1000
+        },
+        "serviceAccountName": "agentloop",
+        "tolerations": [
+          {
+            "effect": "NoExecute",
+            "key": "virtual-node.liqo.io/not-allowed",
+            "operator": "Exists"
+          }
+        ],
+        "volumes": [
+          {
+            "emptyDir": {},
+            "name": "data"
+          },
+          {
+            "emptyDir": {},
+            "name": "bin"
+          }
+        ]
+      }
+    },
+    "networkPolicyManagement": "Unmanaged"
+  }
+}
