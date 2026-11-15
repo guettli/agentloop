@@ -77,8 +77,12 @@ done
 echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080" >> "$GITHUB_ENV"
 echo "Dagger tunnel up: _EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080"
 
-# The CLI and engine must be the exact same version -- a mismatch makes the
-# engine look unreachable even though the tunnel is healthy, because what fails
-# is the protocol handshake, not the network. There is no fallback. Keep
-# DAGGER_VERSION in ci.yml in lock-step with the engine tag pinned in
+# The CLI and engine must be the exact same version, and a mismatch is not
+# reported as one: the tunnel is healthy, the session handshake succeeds, and
+# the run fails later on whatever API only one of the two sides knows about. A
+# v1.0.0-beta.27 CLI against the v0.21.11 engine connected, logged both
+# versions, and then aborted module loading with `Cannot query field
+# "asCollection" on type "TypeDef"` (#1518) -- which reads like a broken module,
+# not a version pin. There is no fallback. Keep DAGGER_VERSION in ci.yml in
+# lock-step with the engine tag pinned in
 # gitops: ansible/tc/systemd/system/dagger-engine.service.

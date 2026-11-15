@@ -84,7 +84,16 @@ jobs:
       #
       # DAGGER_VERSION must equal the engine tag pinned in
       # gitops: ansible/tc/systemd/system/dagger-engine.service -- CLI and
-      # engine are lock-stepped and a mismatch fails the handshake.
+      # engine are lock-stepped, so the engine is bumped there first and this
+      # pin second.
+      #
+      # A mismatch does NOT fail the handshake, so it does not look like a
+      # version problem: the session connects and logs both versions happily
+      # (`client-version=v1.0.0-beta.27 server-version=v0.21.11`), then the run
+      # dies seconds later in module loading on an API only the newer side has
+      # (`Cannot query field "asCollection" on type "TypeDef"`) -- which reads
+      # like a broken Dagger module. Check that `connected` line first when
+      # `dagger check` fails for no apparent reason (#1517, #1518).
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         with:
