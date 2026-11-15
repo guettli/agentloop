@@ -20,6 +20,7 @@
         }
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "env": [
@@ -42,25 +43,14 @@
               {
                 "name": "ENVBUILDER_FALLBACK_IMAGE",
                 "value": "ghcr.io/acme/dev:1"
-              },
-              {
-                "name": "ENVBUILDER_CACHE_REPO",
-                "value": "ghcr.io/guettlibot/agentloop-devcontainer-cache"
-              },
-              {
-                "name": "ENVBUILDER_PUSH_IMAGE",
-                "value": "true"
-              },
-              {
-                "name": "ENVBUILDER_EXIT_ON_PUSH_FAILURE",
-                "value": "true"
-              },
-              {
-                "name": "DOCKER_CONFIG",
-                "value": "/data/.docker"
               }
             ],
             "envFrom": [
+              {
+                "configMapRef": {
+                  "name": "agentloop-worker-config"
+                }
+              },
               {
                 "secretRef": {
                   "name": "agentloop-worker-env",
@@ -88,6 +78,10 @@
               {
                 "mountPath": "/agentloop-bin",
                 "name": "bin"
+              },
+              {
+                "mountPath": "/cache",
+                "name": "cache"
               }
             ]
           }
@@ -124,14 +118,11 @@
               "-c",
               "git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch 'main' -- 'https://forge.example/acme/acme.git' '/data/workspace'"
             ],
-            "env": [
+            "envFrom": [
               {
-                "name": "RUNSTORE_ENDPOINT",
-                "value": "agentloop-runstore.agentloop.svc:9090"
-              },
-              {
-                "name": "RUNSTORE_TOKEN",
-                "value": "runstore-token"
+                "configMapRef": {
+                  "name": "agentloop-worker-config"
+                }
               }
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
@@ -147,36 +138,9 @@
                 "name": "bin"
               }
             ]
-          },
-          {
-            "command": [
-              "sh",
-              "-c",
-              "mkdir -p '/data/.docker' \u0026\u0026 printf '%s' \"$DOCKERCONFIGJSON\" \u003e '/data/.docker'/config.json"
-            ],
-            "env": [
-              {
-                "name": "DOCKERCONFIGJSON",
-                "valueFrom": {
-                  "secretKeyRef": {
-                    "key": ".dockerconfigjson",
-                    "name": "ghcr-pull"
-                  }
-                }
-              }
-            ],
-            "image": "ghcr.io/guettli/agentloop:v0.0.1",
-            "name": "envbuilder-docker-config",
-            "terminationMessagePolicy": "FallbackToLogsOnError",
-            "volumeMounts": [
-              {
-                "mountPath": "/data",
-                "name": "data"
-              }
-            ]
           }
         ],
-        "restartPolicy": "Never",
+        "restartPolicy": "Always",
         "securityContext": {
           "fsGroup": 1000,
           "runAsUser": 1000
@@ -197,6 +161,10 @@
           {
             "emptyDir": {},
             "name": "bin"
+          },
+          {
+            "emptyDir": {},
+            "name": "cache"
           }
         ]
       }

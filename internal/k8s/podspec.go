@@ -66,21 +66,27 @@ type podRun struct {
 	// Clone, when non-nil, clones the repo into Spec.CloneDir in an init
 	// container (devcontainer mode: envbuilder needs the repo to build).
 	Clone *GRPCWorkerConfig
+	// CloneEnv is the clone init container's env. A worker's carries the
+	// RunStore endpoint and token its credential helper needs.
+	CloneEnv []any
 }
 
 // workerRun is an agent run on an issue: `agentloop run-issue …` with the
 // issue's env and, for a PV-free worker, the RunStore endpoint and token.
 func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) podRun {
 	env := issueEnv(issue)
+	var cloneEnv []any
 	if grpc != nil {
 		env = append(env, runstoreEnv(grpc)...)
+		cloneEnv = runstoreEnv(grpc)
 	}
 	return podRun{
-		Argv:  append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
-		Env:   env,
-		Issue: issue,
-		Spec:  spec,
-		Clone: grpc,
+		Argv:     append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
+		Env:      env,
+		Issue:    issue,
+		Spec:     spec,
+		Clone:    grpc,
+		CloneEnv: cloneEnv,
 	}
 }
 
@@ -90,18 +96,101 @@ const workspaceCloneDir = "/data/workspace"
 
 // workspaceArgv keeps a workspace Pod's main container alive for a developer
 // to attach to. Its own sshd replaces it in step A4 of #1516.
-var workspaceArgv = []string{"sleep", "infinity"}
+func workspaceArgv() []string { return []string{"sleep", "infinity"} }
 
 // workspaceRun is an IDE workspace of the loop's repo. It is the worker Pod
 // minus everything that belongs to one agent run: no run-issue command, no
-// issue env or issue-level Secrets, and no RunStore endpoint or token on the
-// main container a developer has a shell in. In devcontainer mode it keeps the
-// clone init container, since envbuilder builds the environment from the repo.
+// issue env or issue-level Secrets, and no RunStore endpoint or token, neither
+// on the main container a developer has a shell in nor on the clone init
+// container (whose env would be stored verbatim in the long-lived template).
+// In devcontainer mode it keeps the clone init container, since envbuilder
+// builds the environment from the repo; without a token the credential helper
+// cannot authenticate, so that clone works for public repos only.
 func workspaceRun(env podEnv) podRun {
 	return podRun{
-		Argv:  workspaceArgv,
+		Argv:  workspaceArgv(),
 		Spec:  agent.StartSpec{CloneDir: workspaceCloneDir},
 		Clone: env.GRPC,
+	}
+}
+
+// workspaceEnv derives a workspace's podEnv from the loop's: the same
+// environment, minus what lets a developer shell reach the fleet's
+// credentials or tamper with what agents run.
+//
+//   - The template's own Secret references on containers[0] (envFrom
+//     secretRefs, env valueFrom.secretKeyRef) are dropped. In production that
+//     is agentloop-secrets — forge tokens, the SOPS age key, the token
+//     encryption key — which the agents need and a workspace must not see. The
+//     workspace still gets the loop's "-env" Secrets (instance and repo level),
+//     which buildPodSpec adds after this.
+//   - hostPath volumes become emptyDirs of the same name: the mounts stay valid,
+//     but a developer cannot write into a cache (GOCACHE, npm) that agents on
+//     the same node build from.
+//   - No envbuilder layer cache: its push credential would land on the
+//     workspace's /data, and a pushed layer would reach every agent build.
+func workspaceEnv(env podEnv) (podEnv, error) {
+	template, err := deepCopyPodSpec(env.Template)
+	if err != nil {
+		return podEnv{}, fmt.Errorf("k8s: copy pod template: %w", err)
+	}
+	dropTemplateSecretsFromMainContainer(template)
+	isolateHostPathVolumes(template)
+	env.Template = template
+	env.EnvbuilderCacheRepo = ""
+	return env, nil
+}
+
+// dropTemplateSecretsFromMainContainer removes every Secret reference the
+// template itself put on containers[0]: secretRef entries in envFrom and env
+// vars read via valueFrom.secretKeyRef. Plain env values and ConfigMap refs
+// stay.
+func dropTemplateSecretsFromMainContainer(spec PodSpec) {
+	containers, _ := spec["containers"].([]any)
+	if len(containers) == 0 {
+		return
+	}
+	c0, _ := containers[0].(map[string]any)
+	if c0 == nil {
+		return
+	}
+	if envFrom, ok := c0["envFrom"].([]any); ok {
+		var kept []any
+		for _, raw := range envFrom {
+			if ref, _ := raw.(map[string]any); ref != nil && ref["secretRef"] != nil {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c0["envFrom"] = kept
+		if len(kept) == 0 {
+			delete(c0, "envFrom")
+		}
+	}
+	if envs, ok := c0["env"].([]any); ok {
+		var kept []any
+		for _, raw := range envs {
+			e, _ := raw.(map[string]any)
+			if from, _ := e["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		c0["env"] = kept
+	}
+}
+
+// isolateHostPathVolumes replaces each hostPath volume with an emptyDir of the
+// same name, so every volumeMount still resolves but nothing is shared with
+// the node.
+func isolateHostPathVolumes(spec PodSpec) {
+	volumes, _ := spec["volumes"].([]any)
+	for i, raw := range volumes {
+		v, _ := raw.(map[string]any)
+		if v == nil || v["hostPath"] == nil {
+			continue
+		}
+		volumes[i] = map[string]any{"name": v["name"], "emptyDir": map[string]any{}}
 	}
 }
 
@@ -188,9 +277,21 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 }
 
 // buildWorkspacePodSpec returns the PodSpec of an IDE workspace for the loop's
-// repo: buildPodSpec for workspaceRun. It carries no trace context (it goes
-// into a long-lived SandboxTemplate, not a single run) and no worker
-// termination grace.
+// repo: buildPodSpec for workspaceRun in workspaceEnv. It carries no trace
+// context (it goes into a long-lived SandboxTemplate, not a single run) and no
+// worker termination grace. It mounts no ServiceAccount token, since the
+// loop's ServiceAccount may read Secrets and create Jobs, and restarts its
+// main container, since a workspace is long-lived.
 func buildWorkspacePodSpec(ctx context.Context, env podEnv) (PodSpec, error) {
-	return buildPodSpec(ctx, env, workspaceRun(env))
+	wsEnv, err := workspaceEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	podSpec, err := buildPodSpec(ctx, wsEnv, workspaceRun(wsEnv))
+	if err != nil {
+		return nil, err
+	}
+	podSpec["automountServiceAccountToken"] = false
+	podSpec["restartPolicy"] = "Always"
+	return podSpec, nil
 }

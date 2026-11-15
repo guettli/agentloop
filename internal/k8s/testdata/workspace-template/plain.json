@@ -20,6 +20,7 @@
         }
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "args": [
@@ -35,6 +36,11 @@
               }
             ],
             "envFrom": [
+              {
+                "configMapRef": {
+                  "name": "agentloop-worker-config"
+                }
+              },
               {
                 "secretRef": {
                   "name": "agentloop-worker-env",
@@ -59,6 +65,10 @@
               {
                 "mountPath": "/agentloop-bin",
                 "name": "bin"
+              },
+              {
+                "mountPath": "/cache",
+                "name": "cache"
               },
               {
                 "mountPath": "/run/agentloop/secrets/instance",
@@ -100,7 +110,7 @@
             "terminationMessagePolicy": "FallbackToLogsOnError"
           }
         ],
-        "restartPolicy": "Never",
+        "restartPolicy": "Always",
         "securityContext": {
           "fsGroup": 1000,
           "runAsUser": 1000
@@ -121,6 +131,10 @@
           {
             "emptyDir": {},
             "name": "bin"
+          },
+          {
+            "emptyDir": {},
+            "name": "cache"
           },
           {
             "name": "agentloop-secret-instance",

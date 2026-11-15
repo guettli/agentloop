@@ -34,18 +34,34 @@ func workspaceTestTemplate() PodSpec {
 		},
 		"containers": []any{map[string]any{
 			"name": "worker",
-			"env":  []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+			// As in production: the fleet Secret (forge tokens, SOPS age key,
+			// …) and a secretKeyRef env var come from the template itself; a
+			// ConfigMap ref and plain values must survive into a workspace.
+			"envFrom": []any{
+				map[string]any{"secretRef": map[string]any{"name": "agentloop-secrets"}},
+				map[string]any{"configMapRef": map[string]any{"name": "agentloop-worker-config"}},
+			},
+			"env": []any{
+				map[string]any{"name": "HOME", "value": "/data/home"},
+				map[string]any{"name": "OTLP_JWT", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "agentloop-otlp-jwt", "key": "OTLP_JWT"}}},
+			},
 			"volumeMounts": []any{
 				map[string]any{"name": "data", "mountPath": "/data"},
 				map[string]any{"name": "bin", "mountPath": "/agentloop-bin"},
+				map[string]any{"name": "cache", "mountPath": "/cache"},
 			},
 		}},
 		"volumes": []any{
 			map[string]any{"name": "data", "emptyDir": map[string]any{}},
 			map[string]any{"name": "bin", "emptyDir": map[string]any{}},
+			map[string]any{"name": "cache", "hostPath": map[string]any{"path": "/var/cache/agentloop", "type": "DirectoryOrCreate"}},
 		},
 	}
 }
+
+// templateSecretNames are the Secrets the test template references itself;
+// none of them may appear anywhere in a workspace.
+var templateSecretNames = []string{"agentloop-secrets", "agentloop-otlp-jwt"}
 
 var workspaceTestGRPC = &GRPCWorkerConfig{
 	RepoURL:          "https://forge.example/acme/acme.git",
@@ -95,7 +111,12 @@ func workspaceTestEnvs() map[string]podEnv {
 //   - container[0]: no AGENTLOOP_ISSUE_* and no RUNSTORE_* env vars,
 //   - no issue-level "-env" envFrom ref and no issue-level "-files" volume,
 //   - no terminationGracePeriodSeconds (worker wind-down only),
-//   - the prep-data and clone-repo init commands use the workspace's paths.
+//   - the prep-data and clone-repo init commands use the workspace's paths,
+//   - no Secret the template itself references on container[0],
+//   - hostPath volumes are emptyDirs of the same name,
+//   - no mounted ServiceAccount token, restartPolicy Always,
+//   - devcontainer: no layer cache (no push credential, no cache env) and no
+//     RunStore env on the clone-repo init container.
 func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	t.Helper()
 	spec, err := deepCopyPodSpec(worker)
@@ -103,8 +124,44 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 		t.Fatal(err)
 	}
 	delete(spec, "terminationGracePeriodSeconds")
+	spec["automountServiceAccountToken"] = false
+	spec["restartPolicy"] = "Always"
+	for i, raw := range spec["volumes"].([]any) {
+		if v := raw.(map[string]any); v["hostPath"] != nil {
+			spec["volumes"].([]any)[i] = map[string]any{"name": v["name"], "emptyDir": map[string]any{}}
+		}
+	}
 	containers := spec["containers"].([]any)
 	c0 := containers[0].(map[string]any)
+	var plainEnv []any
+	for _, raw := range c0["env"].([]any) {
+		if from, _ := raw.(map[string]any)["valueFrom"].(map[string]any); from != nil && from["secretKeyRef"] != nil {
+			continue
+		}
+		plainEnv = append(plainEnv, raw)
+	}
+	c0["env"] = plainEnv
+	var initContainers []any
+	for _, raw := range spec["initContainers"].([]any) {
+		ic := raw.(map[string]any)
+		switch ic["name"] {
+		case "envbuilder-docker-config":
+			continue // layer-cache credential: worker only
+		case "clone-repo":
+			delete(ic, "env") // RunStore endpoint + token: worker only
+			if ef, ok := ic["envFrom"].([]any); ok {
+				var kept []any
+				for _, r := range ef {
+					if r.(map[string]any)["secretRef"] == nil {
+						kept = append(kept, r)
+					}
+				}
+				ic["envFrom"] = kept
+			}
+		}
+		initContainers = append(initContainers, ic)
+	}
+	spec["initContainers"] = initContainers
 
 	if env.Devcontainer {
 		var kept []any
@@ -112,6 +169,8 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			e := raw.(map[string]any)
 			switch name := e["name"].(string); {
 			case strings.HasPrefix(name, "AGENTLOOP_ISSUE_"), strings.HasPrefix(name, "RUNSTORE_"):
+				continue
+			case name == "ENVBUILDER_CACHE_REPO", name == "ENVBUILDER_PUSH_IMAGE", name == "ENVBUILDER_EXIT_ON_PUSH_FAILURE", name == "DOCKER_CONFIG":
 				continue
 			case name == "ENVBUILDER_INIT_SCRIPT":
 				e["value"] = "export HOME='/data/home'; exec 'sleep' 'infinity'"
@@ -136,9 +195,13 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	}
 
 	issueLevel := func(name string) bool { return strings.Contains(name, "-issue-42-") }
+	// The loop's convention "-env" Secrets stay (minus the issue level); the
+	// template's own Secret refs go; ConfigMap refs stay.
+	conventionEnv := func(name string) bool { return strings.HasSuffix(name, "-env") }
 	var envFrom []any
 	for _, raw := range c0["envFrom"].([]any) {
-		if issueLevel(raw.(map[string]any)["secretRef"].(map[string]any)["name"].(string)) {
+		ref, _ := raw.(map[string]any)["secretRef"].(map[string]any)
+		if ref != nil && (issueLevel(ref["name"].(string)) || !conventionEnv(ref["name"].(string))) {
 			continue
 		}
 		envFrom = append(envFrom, raw)
@@ -256,30 +319,59 @@ func TestWorkspacePodDiffersFromWorkerOnlyAsIntended(t *testing.T) {
 			if !clonesInInit && cloneCmd != "" {
 				t.Errorf("unexpected clone-repo init container: %s", cloneCmd)
 			}
-			if !clonesInInit && strings.Contains(string(got), "runstore-token") {
-				t.Error("RunStore token reached a workspace that does not clone in an init container")
-			}
 		})
 	}
 }
 
-// TestWorkspaceMainContainerHasNoRunStoreToken: a developer gets a shell in
-// container[0], so it must never carry the RunStore token, in any mode.
-func TestWorkspaceMainContainerHasNoRunStoreToken(t *testing.T) {
+// TestWorkspaceCarriesNoFleetCredentials: a developer gets a shell in the
+// workspace and the template is stored long-lived, so in no mode may the
+// workspace carry the RunStore token, a Secret the template references
+// itself, the layer-cache push credential, a ServiceAccount token, or a
+// hostPath shared with the agents on the node.
+func TestWorkspaceCarriesNoFleetCredentials(t *testing.T) {
 	for name, env := range workspaceTestEnvs() {
 		t.Run(name, func(t *testing.T) {
 			spec, err := buildWorkspacePodSpec(context.Background(), env)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c0, err := json.Marshal(spec["containers"].([]any)[0])
+			all, err := json.Marshal(spec)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(c0), "RUNSTORE_") || strings.Contains(string(c0), "runstore-token") {
-				t.Errorf("workspace container[0] carries RunStore access: %s", c0)
+			forbidden := append([]string{"RUNSTORE_", "runstore-token", "hostPath", ghcrPullSecretName, "DOCKER_CONFIG"}, templateSecretNames...)
+			for _, f := range forbidden {
+				if strings.Contains(string(all), f) {
+					t.Errorf("workspace PodSpec contains %q", f)
+				}
+			}
+			if spec["automountServiceAccountToken"] != false {
+				t.Errorf("automountServiceAccountToken = %v, want false", spec["automountServiceAccountToken"])
 			}
 		})
+	}
+}
+
+// TestWorkspaceEnvLeavesLoopEnvUntouched: deriving the workspace environment
+// must not write into the loop's template, which worker Jobs keep using.
+func TestWorkspaceEnvLeavesLoopEnvUntouched(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	before, err := json.Marshal(env.Template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildWorkspacePodSpec(context.Background(), env); err != nil {
+		t.Fatal(err)
+	}
+	after, err := json.Marshal(env.Template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("loop template was mutated:\nbefore %s\nafter  %s", before, after)
+	}
+	if env.EnvbuilderCacheRepo == "" {
+		t.Error("loop env lost its layer-cache repo")
 	}
 }
 
@@ -442,11 +534,30 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 		t.Errorf("stored template image = %v, want the updated ghcr.io/acme/dev:2", img)
 	}
 
+	// Another writer's metadata must survive our update.
+	api.mu.Lock()
+	meta := api.objects[name]["metadata"].(map[string]any)
+	meta["annotations"] = map[string]any{"example.com/owner": "someone-else"}
+	meta["finalizers"] = []any{"example.com/finalizer"}
+	meta["labels"].(map[string]any)["example.com/team"] = "ide"
+	api.mu.Unlock()
+
 	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
 	if got, want := api.takeRequests(), []string{"GET " + path + "/" + name, "PUT " + path + "/" + name}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("after restart requests = %v, want %v", got, want)
+	}
+	meta = api.objects[name]["metadata"].(map[string]any)
+	if meta["annotations"].(map[string]any)["example.com/owner"] != "someone-else" {
+		t.Errorf("update dropped another writer's annotation: %v", meta)
+	}
+	if fin, _ := meta["finalizers"].([]any); len(fin) != 1 {
+		t.Errorf("update dropped another writer's finalizer: %v", meta)
+	}
+	labels := meta["labels"].(map[string]any)
+	if labels["example.com/team"] != "ide" || labels["app.kubernetes.io/name"] != "agentloop-workspace" {
+		t.Errorf("labels after update = %v, want ours plus the foreign one", labels)
 	}
 }
 

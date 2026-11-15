@@ -1319,8 +1319,10 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, envbuilderImage, fal
 				map[string]any{"name": "data", "mountPath": "/data"},
 				map[string]any{"name": "bin", "mountPath": "/agentloop-bin"},
 			},
-			"env":                      runstoreEnv(grpc),
 			"terminationMessagePolicy": "FallbackToLogsOnError",
+		}
+		if len(run.CloneEnv) > 0 {
+			cloneInit["env"] = run.CloneEnv
 		}
 		if envFrom, ok := c0["envFrom"]; ok {
 			cloneInit["envFrom"] = envFrom
