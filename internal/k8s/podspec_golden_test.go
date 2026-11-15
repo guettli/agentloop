@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // TestWorkerJobGolden pins the complete worker Job manifest JobDispatcher.Start
@@ -62,10 +65,25 @@ func TestWorkerJobGolden(t *testing.T) {
 		}
 	}
 
+	// tracedCtx carries a fixed span context and installs the W3C propagator,
+	// so the worker's TRACEPARENT env var is deterministic and pinned too.
+	tracedCtx := func(t *testing.T) context.Context {
+		prev := otel.GetTextMapPropagator()
+		otel.SetTextMapPropagator(propagation.TraceContext{})
+		t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
+		sc := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    trace.TraceID{0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36},
+			SpanID:     trace.SpanID{0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7},
+			TraceFlags: trace.FlagsSampled,
+		})
+		return trace.ContextWithSpanContext(context.Background(), sc)
+	}
+
 	cases := []struct {
 		name string
 		d    func() *JobDispatcher
 		kind string
+		ctx  func(t *testing.T) context.Context
 	}{
 		{name: "plain", d: func() *JobDispatcher {
 			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1"}
@@ -84,6 +102,16 @@ func TestWorkerJobGolden(t *testing.T) {
 		}},
 		{name: "devcontainer-grpc", d: func() *JobDispatcher {
 			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1", GRPC: grpc}
+		}},
+		{name: "devcontainer-custom-envbuilder", d: func() *JobDispatcher {
+			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1",
+				EnvbuilderImage: "registry.example/envbuilder:9.9.9", EnvbuilderCacheRepo: "registry.example/acme/devcontainer-cache"}
+		}},
+		{name: "plain-traced", ctx: tracedCtx, d: func() *JobDispatcher {
+			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1"}
+		}},
+		{name: "devcontainer-traced", ctx: tracedCtx, d: func() *JobDispatcher {
+			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1"}
 		}},
 	}
 
@@ -130,7 +158,11 @@ func TestWorkerJobGolden(t *testing.T) {
 				StderrPath: filepath.Join(runDir, "stderr"),
 			}
 			issue := agent.Issue{Number: 42, Title: "Fix the widget", URL: "https://forge.example/acme/acme/issues/42"}
-			if _, err := d.Start(context.Background(), issue, spec); err != nil {
+			ctx := context.Background()
+			if tc.ctx != nil {
+				ctx = tc.ctx(t)
+			}
+			if _, err := d.Start(ctx, issue, spec); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
 			if created == nil {
