@@ -127,14 +127,17 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	return nil
 }
 
-// applySandboxTemplate creates want, or replaces the existing object's spec
-// with want's (a PUT carrying the current resourceVersion, so a concurrent
-// writer makes it fail rather than be overwritten silently).
+// applySandboxTemplate creates want, or updates the existing object to it.
+// agentloop owns the spec and its labels; everything else on the stored object
+// — annotations, finalizers, ownerReferences, labels others added, status — is
+// kept, so another controller adding a finalizer or annotation is not undone.
+// The PUT carries the stored resourceVersion, so a concurrent writer makes it
+// fail (and the next tick retry) rather than be overwritten silently.
 func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemplate) error {
 	collection := fmt.Sprintf(sandboxTemplatesPath, want.Metadata.Namespace)
 	path := collection + "/" + want.Metadata.Name
 
-	var existing sandboxTemplate
+	var existing map[string]any
 	err := client.do(ctx, http.MethodGet, path, nil, &existing)
 	if IsNotFound(err) {
 		if err := client.do(ctx, http.MethodPost, collection, want, nil); err != nil {
@@ -145,9 +148,20 @@ func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemp
 	if err != nil {
 		return fmt.Errorf("k8s: get SandboxTemplate %s: %w", path, err)
 	}
-	update := *want
-	update.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
-	if err := client.do(ctx, http.MethodPut, path, &update, nil); err != nil {
+	meta, _ := existing["metadata"].(map[string]any)
+	if meta == nil {
+		return fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata", path)
+	}
+	labels, _ := meta["labels"].(map[string]any)
+	if labels == nil {
+		labels = map[string]any{}
+	}
+	for k, v := range want.Metadata.Labels {
+		labels[k] = v
+	}
+	meta["labels"] = labels
+	existing["spec"] = want.Spec
+	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
 		return fmt.Errorf("k8s: update SandboxTemplate %s: %w", path, err)
 	}
 	return nil
