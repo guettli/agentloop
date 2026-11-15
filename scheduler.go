@@ -243,7 +243,13 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	}
 	var prebuilds *k8s.Prebuilds
 	if opts.DevcontainerPrebuild {
-		prebuilds = k8s.NewPrebuilds()
+		// The images survive a daemon restart in the leader's data dir; ""
+		// (no data dir) keeps them in memory only.
+		state := ""
+		if opts.DataDir != "" {
+			state = filepath.Join(opts.DataDir, "prebuilt-devcontainer-images.json")
+		}
+		prebuilds = k8s.NewPrebuilds(state)
 	}
 	return func(r *config.Repo) (agent.Dispatcher, error) {
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)

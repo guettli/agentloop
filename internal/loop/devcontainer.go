@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
@@ -151,64 +152,89 @@ func (r *Runner) repoMetaStore() *meta.Store {
 // devcontainerDir is the directory envbuilder builds the environment from.
 const devcontainerDir = ".devcontainer"
 
-// prepareDevcontainer hands a devcontainer-mode loop's dispatcher the content
-// key of the base branch's devcontainer, so its workers run the matching
-// prebuilt image, or start one being built (#1516 A3). A key that cannot be
-// computed is passed as "", which keeps the envbuilder build; it never fails
-// the tick.
+// prepareDevcontainer hands a devcontainer-mode loop's dispatcher the base
+// branch's devcontainer ref, so its workers run the matching prebuilt image,
+// or start one being built (#1516 A3). A ref that cannot be computed is
+// passed as the zero ref, which keeps the envbuilder build; it never fails the
+// tick. Nothing is computed unless the dispatcher wants it (prebuilds on).
 func (r *Runner) prepareDevcontainer(ctx context.Context) {
 	if !r.Repo.Config.Devcontainer {
 		return
 	}
 	p, ok := r.dispatcher().(agent.DevcontainerPreparer)
-	if !ok {
+	if !ok || !p.WantsDevcontainerRef() {
 		return
 	}
-	key, err := r.devcontainerKey(ctx)
+	ref, err := r.devcontainerRef(ctx)
 	if err != nil {
-		slog.DebugContext(ctx, "devcontainer key unknown; workers build with envbuilder",
+		slog.DebugContext(ctx, "devcontainer ref unknown; workers build with envbuilder",
 			"component", "loop", "loop", r.Repo.Name, "err", err)
-		key = ""
+		ref = agent.DevcontainerRef{}
 	}
-	p.UseDevcontainer(ctx, key)
+	p.UseDevcontainer(ctx, ref)
 }
 
-// devcontainerKey is the git tree SHA of .devcontainer/ at the head of the
-// base branch: it changes exactly when a file in it changes. A
-// devcontainer.json that reaches outside the directory ("..", e.g. a build
-// context of the repo root) makes the build depend on the whole repo, so then
-// the key is the root tree and changes with every commit. "" (no error)
-// means there is no .devcontainer/.
-func (r *Runner) devcontainerKey(ctx context.Context) (string, error) {
-	if r.DevcontainerKey != nil {
-		return r.DevcontainerKey(ctx)
+// devcontainerRef is the content key of .devcontainer/ at the head of the base
+// branch, with that commit. See devcontainerKeyAt.
+func (r *Runner) devcontainerRef(ctx context.Context) (agent.DevcontainerRef, error) {
+	if r.DevcontainerRef != nil {
+		return r.DevcontainerRef(ctx)
 	}
 	if err := r.ensureCloneCache(ctx); err != nil {
-		return "", err
+		return agent.DevcontainerRef{}, err
 	}
 	dir := r.cloneCacheDir()
 	sha, err := clone.ResolveRef(ctx, dir, "origin/"+r.Repo.Config.HeadBranch)
 	if err != nil {
-		return "", err
+		return agent.DevcontainerRef{}, err
 	}
-	return devcontainerKeyAt(ctx, dir, sha)
+	key, err := devcontainerKeyAt(ctx, dir, sha)
+	if err != nil || key == "" {
+		return agent.DevcontainerRef{}, err
+	}
+	return agent.DevcontainerRef{Key: key, Commit: sha}, nil
 }
 
-// devcontainerKeyAt is devcontainerKey for the commit sha in the clone dir.
+// devcontainerKeyAt is the git tree SHA of .devcontainer/ at sha: it changes
+// exactly when a file in it changes. When the build can depend on files
+// outside the directory, the key is the whole repo tree instead and changes
+// with every commit: a JSON file in it mentions ".." (a build context or
+// Dockerfile of the repo root, in any spelling), a symlink in it may point
+// anywhere, or a JSON file is too large to inspect. "" (no error) means there
+// is no .devcontainer/.
 func devcontainerKeyAt(ctx context.Context, dir, sha string) (string, error) {
 	tree, err := clone.TreeAt(ctx, dir, sha, devcontainerDir)
 	if err != nil || tree == "" {
 		return "", err
 	}
-	config, _, err := clone.FileContentAt(ctx, dir, sha, devcontainerConfigPath)
+	entries, err := clone.ListTreeAt(ctx, dir, sha, devcontainerDir)
 	if err != nil {
 		return "", err
 	}
-	if bytes.Contains(config, []byte(`".."`)) || bytes.Contains(config, []byte(`"../`)) {
-		if tree, err = clone.TreeAt(ctx, dir, sha, ""); err != nil {
+	reachesOut := false
+	for _, e := range entries {
+		if e.Mode == "120000" {
+			reachesOut = true
+			break
+		}
+		if !strings.HasSuffix(e.Path, ".json") {
+			continue
+		}
+		content, tooLarge, err := clone.FileContentAt(ctx, dir, sha, e.Path)
+		if err != nil {
 			return "", err
 		}
-		return "repo-tree:" + tree, nil
+		if tooLarge || bytes.Contains(content, []byte("..")) {
+			reachesOut = true
+			break
+		}
+	}
+	if reachesOut {
+		root, err := clone.TreeAt(ctx, dir, sha, "")
+		if err != nil {
+			return "", err
+		}
+		return "repo-tree:" + root, nil
 	}
 	return "devcontainer-tree:" + tree, nil
 }

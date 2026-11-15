@@ -6,9 +6,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,28 +28,40 @@ import (
 // each devcontainer once, in a prebuild Job, and workers (and the loop's IDE
 // workspace template) run the result directly.
 //
-// The image is identified by a key: the git tree of .devcontainer/ on the
-// loop's base branch (the loop computes that, see agent.DevcontainerPreparer),
-// plus everything else that shapes envbuilder's output. Its registry tag is
-// derived from the key, so a daemon restart finds an existing prebuild with
-// one HEAD request. Until an image for the current key exists, workers keep
-// building with envbuilder as before; nothing waits on a prebuild.
+// The image is identified by a key: the loop's devcontainer content key (git
+// tree of .devcontainer/ on the base branch, see agent.DevcontainerRef), plus
+// everything else that shapes envbuilder's output, plus the ISO week — so base
+// images and devcontainer features are picked up again weekly, as the old
+// 7-day layer-cache expiry did. Until an image for the current key exists,
+// workers keep building with envbuilder as before; nothing waits on a
+// prebuild.
 //
 // The prebuild Job is envbuilder twice: an init container builds and pushes
 // the image (ENVBUILDER_PUSH_IMAGE), then the main container asks envbuilder
-// for the pushed image's digest (ENVBUILDER_GET_CACHED_IMAGE). envbuilder
-// pushes untagged — as the repo's :latest, shared by every loop — so the
-// daemon reads the digest from the probe's log and puts the key's tag on it,
-// which also keeps a registry's garbage collector off the image.
+// for the pushed image's digest (ENVBUILDER_GET_CACHED_IMAGE). The daemon
+// reads that digest from the probe's log and records it in its own state file
+// — the only record it trusts. The registry tag it also sets
+// (prebuilt-<loop>-<key>) exists to keep a garbage collector off the image,
+// which envbuilder pushes untagged; the cache repo's push credential is in
+// every devcontainer worker, so a tag could be moved by any of them and is
+// never read back.
 
 const (
 	// prebuildRetry is how long a failed prebuild Job is kept (for an operator
-	// to read) before it is deleted and the next tick tries again.
-	prebuildRetry = time.Hour
-	// prebuildRecheck throttles the registry and Job lookups of a key whose
-	// image is not there yet: one round per minute is plenty for a build that
-	// takes minutes.
+	// to read) before it is deleted and tried again. It doubles with each
+	// further failure of the same key, up to prebuildRetryMax.
+	prebuildRetry    = time.Hour
+	prebuildRetryMax = 24 * time.Hour
+	// prebuildRecheck throttles the Job lookups of a key whose image is not
+	// there yet: one round per minute is plenty for a build that takes
+	// minutes.
 	prebuildRecheck = time.Minute
+	// prebuildReverify is how often a recorded image is checked to still be
+	// in the registry, so a deleted or garbage-collected image falls back to
+	// envbuilder instead of failing every run with ImagePullBackOff.
+	prebuildReverify = 10 * time.Minute
+	// prebuildLookupTimeout bounds one tick's prebuild work for one loop.
+	prebuildLookupTimeout = 30 * time.Second
 	// prebuildDeadline bounds one prebuild Job.
 	prebuildDeadline = int64(3600)
 	// prebuildTTL is how long Kubernetes keeps a finished prebuild Job.
@@ -54,34 +70,75 @@ const (
 	probeContainer = "probe"
 	// cachedImagePrefix starts envbuilder's probe output line.
 	cachedImagePrefix = "ENVBUILDER_CACHED_IMAGE="
+	// Labels of a prebuild Job. Deliberately not agentloop.io/loop, which
+	// selects the loop's worker Jobs (Adopt).
+	prebuildLoopLabel = "agentloop.io/prebuild-loop"
+	prebuildKeyLabel  = "agentloop.io/prebuild-key"
 )
 
-// Prebuilds remembers, for the daemon's lifetime, which prebuilt image belongs
-// to which devcontainer key. Dispatchers are rebuilt every tick and share one
-// Prebuilds; the registry tags are the durable record, this is only a cache.
+// Prebuilds remembers which prebuilt image belongs to which devcontainer key.
+// Dispatchers are rebuilt every tick and share one Prebuilds. Images are
+// persisted in a JSON file (statePath), so a daemon restart does not rebuild.
 type Prebuilds struct {
-	mu      sync.Mutex
-	ready   map[string]string    // loop/key -> image (repo@digest)
-	latest  map[string]string    // loop -> image last handed to a worker
-	checked map[string]time.Time // loop/key -> last lookup
-	failed  map[string]time.Time // loop/key -> first seen failed
-	logged  map[string]bool      // loop/key -> failure already logged
-	now     func() time.Time
+	mu        sync.Mutex
+	statePath string
+	ready     map[string]string    // loop/key -> image (repo@digest)
+	verified  map[string]time.Time // loop/key -> last registry check of the image
+	latest    map[string]string    // loop -> image last handed to a worker
+	checked   map[string]time.Time // loop/key -> last Job lookup
+	failedAt  map[string]time.Time // loop/key -> current failure first seen
+	failures  map[string]int       // loop/key -> consecutive failed prebuilds
+	now       func() time.Time
 	// registry, when set, replaces the client built from the cache Secret
 	// (tests).
 	registry *registryClient
 }
 
-// NewPrebuilds returns an empty Prebuilds.
-func NewPrebuilds() *Prebuilds {
-	return &Prebuilds{
-		ready:   map[string]string{},
-		latest:  map[string]string{},
-		checked: map[string]time.Time{},
-		failed:  map[string]time.Time{},
-		logged:  map[string]bool{},
-		now:     time.Now,
+// NewPrebuilds returns a Prebuilds that keeps its images in statePath ("":
+// memory only). A missing or unreadable file starts empty.
+func NewPrebuilds(statePath string) *Prebuilds {
+	p := &Prebuilds{
+		statePath: statePath,
+		ready:     map[string]string{},
+		verified:  map[string]time.Time{},
+		latest:    map[string]string{},
+		checked:   map[string]time.Time{},
+		failedAt:  map[string]time.Time{},
+		failures:  map[string]int{},
+		now:       time.Now,
 	}
+	if statePath != "" {
+		if data, err := os.ReadFile(statePath); err == nil {
+			var state struct {
+				Images map[string]string `json:"images"`
+			}
+			if json.Unmarshal(data, &state) == nil && state.Images != nil {
+				p.ready = state.Images
+			}
+		}
+	}
+	return p
+}
+
+// save writes the images to statePath. Called with p.mu held.
+func (p *Prebuilds) save() error {
+	if p.statePath == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(struct {
+		Images map[string]string `json:"images"`
+	}{p.ready}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p.statePath), 0o755); err != nil {
+		return err
+	}
+	tmp := p.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p.statePath)
 }
 
 // Latest returns the prebuilt image a worker of loop last ran, or "". The IDE
@@ -95,17 +152,24 @@ func (p *Prebuilds) Latest(loop string) string {
 	return p.latest[loop]
 }
 
+// WantsDevcontainerRef implements agent.DevcontainerPreparer.
+func (d *JobDispatcher) WantsDevcontainerRef() bool {
+	return d.Prebuilds != nil && d.Devcontainer
+}
+
 // UseDevcontainer implements agent.DevcontainerPreparer: it makes this
-// dispatcher's devcontainer Pods run the prebuilt image of treeKey when there
-// is one, and starts its prebuild when there is not. Without Prebuilds,
-// outside devcontainer mode, or for an empty treeKey (unknown), Pods build
-// with envbuilder. A lookup failure is logged and also means envbuilder.
-func (d *JobDispatcher) UseDevcontainer(ctx context.Context, treeKey string) {
+// dispatcher's devcontainer Pods run the prebuilt image of ref when there is
+// one, and starts its prebuild when there is not. Without Prebuilds, outside
+// devcontainer mode, or for the zero ref (unknown), Pods build with
+// envbuilder. A lookup failure is logged and also means envbuilder.
+func (d *JobDispatcher) UseDevcontainer(ctx context.Context, ref agent.DevcontainerRef) {
 	d.prebuiltImage = ""
-	if d.Prebuilds == nil || !d.Devcontainer || treeKey == "" {
+	if !d.WantsDevcontainerRef() || ref.Key == "" {
 		return
 	}
-	image, err := d.Prebuilds.resolve(ctx, d, treeKey)
+	ctx, cancel := context.WithTimeout(ctx, prebuildLookupTimeout)
+	defer cancel()
+	image, err := d.Prebuilds.resolve(ctx, d, ref)
 	if err != nil {
 		slog.WarnContext(ctx, "prebuilt devcontainer image lookup failed; building with envbuilder",
 			"component", "k8s", "loop", d.LoopName, "err", err)
@@ -116,13 +180,42 @@ func (d *JobDispatcher) UseDevcontainer(ctx context.Context, treeKey string) {
 
 var _ agent.DevcontainerPreparer = (*JobDispatcher)(nil)
 
-// prebuildKey is the full key of the loop's devcontainer image: the tree key
-// plus every dispatcher setting that changes what envbuilder produces.
-func (d *JobDispatcher) prebuildKey(treeKey string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{
-		treeKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage,
-	}, "\n")))
+// prebuildKey is the full key of the loop's devcontainer image: the content
+// key, every dispatcher setting that changes what envbuilder produces
+// (including the template's own ENVBUILDER_* and KANIKO_* env), and the ISO
+// week of now.
+func (d *JobDispatcher) prebuildKey(contentKey string, now time.Time) string {
+	year, week := now.UTC().ISOWeek()
+	parts := []string{
+		contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage,
+		fmt.Sprintf("week %d-%02d", year, week),
+	}
+	parts = append(parts, templateBuildEnv(d.Template)...)
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])[:20]
+}
+
+// templateBuildEnv is container[0]'s ENVBUILDER_* and KANIKO_* env of the
+// template, sorted, as "NAME=value" (valueFrom refs as their JSON).
+func templateBuildEnv(template PodSpec) []string {
+	containers, _ := template["containers"].([]any)
+	if len(containers) == 0 {
+		return nil
+	}
+	c0, _ := containers[0].(map[string]any)
+	envs, _ := c0["env"].([]any)
+	var out []string
+	for _, raw := range envs {
+		e, _ := raw.(map[string]any)
+		name, _ := e["name"].(string)
+		if !strings.HasPrefix(name, "ENVBUILDER_") && !strings.HasPrefix(name, "KANIKO_") {
+			continue
+		}
+		value, _ := json.Marshal([]any{e["value"], e["valueFrom"]})
+		out = append(out, name+"="+string(value))
+	}
+	sort.Strings(out)
+	return out
 }
 
 // prebuildTag is the registry tag of a prebuilt image.
@@ -140,31 +233,57 @@ func tagSafe(s string) string {
 	return s
 }
 
-// PrebuildJobName is the Job that builds a loop's devcontainer image for key.
-func PrebuildJobName(loop, key string) string {
-	return SafeJobName("agentloop-prebuild", loop, key[:12])
+// labelSafe makes s a valid label value (DNS-1123, at most 63 bytes).
+func labelSafe(s string) string {
+	s = dns1123(s)
+	if len(s) > 63 {
+		s = strings.TrimRight(s[:63], "-")
+	}
+	return s
 }
 
-func prebuildLabels(loop string) map[string]string {
+// PrebuildJobName is the Job that builds a loop's devcontainer image for key.
+// The key comes first: SafeJobName truncates from the end, and two keys must
+// never share a name. A truncated loop name only costs readability; the Job
+// is also labelled with both.
+func PrebuildJobName(loop, key string) string {
+	return SafeJobName("agentloop-prebuild", key[:12], loop)
+}
+
+func prebuildLabels(loop, key string) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name":       "agentloop-prebuild",
 		"app.kubernetes.io/managed-by": "agentloop",
-		"agentloop.io/loop":            loop,
+		prebuildLoopLabel:              labelSafe(loop),
+		prebuildKeyLabel:               key,
 	}
 }
 
-// resolve returns the prebuilt image of treeKey, or "" while there is none,
+// resolve returns the prebuilt image of ref, or "" while there is none,
 // starting or collecting the prebuild Job on the way.
-func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, treeKey string) (string, error) {
-	key := d.prebuildKey(treeKey)
-	id := d.LoopName + "/" + key
+func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.DevcontainerRef) (string, error) {
 	now := p.now()
+	key := d.prebuildKey(ref.Key, now)
+	id := d.LoopName + "/" + key
+	repo := d.envbuilderCacheRepo()
+
 	p.mu.Lock()
-	if image, ok := p.ready[id]; ok {
-		p.latest[d.LoopName] = image
-		p.mu.Unlock()
-		return image, nil
+	image, ready := p.ready[id]
+	stale := now.Sub(p.verified[id]) >= prebuildReverify
+	p.mu.Unlock()
+	if ready {
+		if stale && !p.stillThere(ctx, d, id, repo, image) {
+			slog.WarnContext(ctx, "prebuilt devcontainer image is gone from the registry; rebuilding",
+				"component", "k8s", "loop", d.LoopName, "image", image)
+		} else {
+			p.mu.Lock()
+			p.latest[d.LoopName] = image
+			p.mu.Unlock()
+			return image, nil
+		}
 	}
+
+	p.mu.Lock()
 	if last, ok := p.checked[id]; ok && now.Sub(last) < prebuildRecheck {
 		p.mu.Unlock()
 		return "", nil
@@ -172,69 +291,114 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, treeKey strin
 	p.checked[id] = now
 	p.mu.Unlock()
 
-	repo := d.envbuilderCacheRepo()
-	tag := prebuildTag(d.LoopName, key)
-	reg, err := p.registryFor(ctx, d)
-	if err != nil {
-		return "", err
-	}
-	digest, found, err := reg.Digest(ctx, repo, tag)
-	if err != nil {
-		return "", err
-	}
-	if found {
-		return p.markReady(d.LoopName, id, repo+"@"+digest), nil
-	}
-
 	name := PrebuildJobName(d.LoopName, key)
 	job, err := d.Client.GetJob(ctx, d.Namespace, name)
 	if IsNotFound(err) {
-		return "", p.startPrebuild(ctx, d, id, name)
+		return "", p.startPrebuild(ctx, d, id, name, key, ref)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get prebuild Job %s: %w", name, err)
 	}
+	if job.Metadata.Labels[prebuildKeyLabel] != key {
+		// Not ours (a name clash): leave it alone, build with envbuilder.
+		return "", fmt.Errorf("Job %s exists but is labelled for key %q, not %q", name, job.Metadata.Labels[prebuildKeyLabel], key)
+	}
 	switch prebuildOutcome(job.Status) {
 	case "Complete":
-		image, err := d.collectPrebuild(ctx, reg, name, repo, tag)
-		if err != nil {
-			return "", err
+		reg, err := p.registryFor(ctx, d)
+		if err == nil {
+			image, err = d.collectPrebuild(ctx, reg, name, repo, prebuildTag(d.LoopName, key))
 		}
-		if err := d.Client.DeleteJob(ctx, d.Namespace, name); err != nil && !IsNotFound(err) {
-			slog.WarnContext(ctx, "could not delete finished prebuild Job",
-				"component", "k8s", "loop", d.LoopName, "job", name, "err", err)
+		d.deletePrebuildJob(ctx, name)
+		if err != nil {
+			p.noteFailure(ctx, d, id, name, err)
+			return "", nil
 		}
 		slog.InfoContext(ctx, "prebuilt devcontainer image ready",
 			"component", "k8s", "loop", d.LoopName, "job", name, "image", image)
 		return p.markReady(d.LoopName, id, image), nil
 	case "Failed":
-		p.noteFailed(ctx, d, id, name)
+		p.noteFailure(ctx, d, id, name, nil)
+		if p.retryDue(id) {
+			d.deletePrebuildJob(ctx, name)
+		}
 		return "", nil
 	default:
 		return "", nil // still building
 	}
 }
 
+// stillThere reports whether image is still in the registry, recording the
+// check. Only a definite "not found" drops the image; a registry error keeps
+// it (a flaky registry must not switch every worker back to envbuilder).
+func (p *Prebuilds) stillThere(ctx context.Context, d *JobDispatcher, id, repo, image string) bool {
+	_, digest, _ := strings.Cut(image, "@")
+	reg, err := p.registryFor(ctx, d)
+	found := true
+	if err == nil {
+		var lookupErr error
+		_, found, lookupErr = reg.Digest(ctx, repo, digest)
+		if lookupErr != nil {
+			found = true
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if found {
+		p.verified[id] = p.now()
+		return true
+	}
+	delete(p.ready, id)
+	delete(p.verified, id)
+	if p.latest[d.LoopName] == image {
+		delete(p.latest, d.LoopName)
+	}
+	if err := p.save(); err != nil {
+		slog.WarnContext(ctx, "could not save prebuilt image state", "component", "k8s", "err", err)
+	}
+	return false
+}
+
 func (p *Prebuilds) markReady(loop, id, image string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ready[id] = image
+	p.verified[id] = p.now()
 	p.latest[loop] = image
-	delete(p.failed, id)
-	delete(p.logged, id)
+	delete(p.failedAt, id)
+	delete(p.failures, id)
+	if err := p.save(); err != nil {
+		slog.Warn("could not save prebuilt image state; the next daemon start rebuilds", "component", "k8s", "err", err)
+	}
 	return image
 }
 
-// startPrebuild creates the prebuild Job unless the last one failed less than
-// prebuildRetry ago.
-func (p *Prebuilds) startPrebuild(ctx context.Context, d *JobDispatcher, id, name string) error {
+// retryDue reports whether the current failure of id is older than its
+// backoff: prebuildRetry, doubled per earlier consecutive failure, capped.
+func (p *Prebuilds) retryDue(id string) bool {
 	p.mu.Lock()
-	failedAt, failed := p.failed[id]
-	p.mu.Unlock()
-	if failed && p.now().Sub(failedAt) < prebuildRetry {
+	defer p.mu.Unlock()
+	failedAt, failed := p.failedAt[id]
+	if !failed {
+		return true
+	}
+	wait := prebuildRetry
+	for i := 1; i < p.failures[id] && wait < prebuildRetryMax; i++ {
+		wait *= 2
+	}
+	if wait > prebuildRetryMax {
+		wait = prebuildRetryMax
+	}
+	return p.now().Sub(failedAt) >= wait
+}
+
+// startPrebuild creates the prebuild Job unless a failure's backoff is still
+// running.
+func (p *Prebuilds) startPrebuild(ctx context.Context, d *JobDispatcher, id, name, key string, ref agent.DevcontainerRef) error {
+	if !p.retryDue(id) {
 		return nil
 	}
-	job, err := d.buildPrebuildJob(ctx, name)
+	job, err := d.buildPrebuildJob(ctx, name, key, ref)
 	if err != nil {
 		return err
 	}
@@ -242,36 +406,37 @@ func (p *Prebuilds) startPrebuild(ctx context.Context, d *JobDispatcher, id, nam
 		return fmt.Errorf("create prebuild Job %s: %w", name, err)
 	}
 	p.mu.Lock()
-	delete(p.failed, id)
-	delete(p.logged, id)
+	delete(p.failedAt, id)
 	p.mu.Unlock()
 	slog.InfoContext(ctx, "started devcontainer prebuild",
-		"component", "k8s", "loop", d.LoopName, "job", name)
+		"component", "k8s", "loop", d.LoopName, "job", name, "commit", ref.Commit)
 	return nil
 }
 
-// noteFailed logs a failed prebuild once and deletes its Job after
-// prebuildRetry, so the next lookup starts a fresh one.
-func (p *Prebuilds) noteFailed(ctx context.Context, d *JobDispatcher, id, name string) {
-	now := p.now()
+// noteFailure records a failed prebuild of id, logging it once per failure.
+func (p *Prebuilds) noteFailure(ctx context.Context, d *JobDispatcher, id, name string, cause error) {
 	p.mu.Lock()
-	failedAt, seen := p.failed[id]
+	_, seen := p.failedAt[id]
 	if !seen {
-		failedAt = now
-		p.failed[id] = now
+		p.failedAt[id] = p.now()
+		p.failures[id]++
 	}
-	logged := p.logged[id]
-	p.logged[id] = true
+	n := p.failures[id]
 	p.mu.Unlock()
-	if !logged {
-		slog.ErrorContext(ctx, "devcontainer prebuild failed; workers keep building with envbuilder until a retry succeeds",
-			"component", "k8s", "loop", d.LoopName, "job", name, "retry_after", prebuildRetry)
+	if seen {
+		return
 	}
-	if now.Sub(failedAt) >= prebuildRetry {
-		if err := d.Client.DeleteJob(ctx, d.Namespace, name); err != nil && !IsNotFound(err) {
-			slog.WarnContext(ctx, "could not delete failed prebuild Job",
-				"component", "k8s", "loop", d.LoopName, "job", name, "err", err)
-		}
+	attrs := []any{"component", "k8s", "loop", d.LoopName, "job", name, "consecutive_failures", n}
+	if cause != nil {
+		attrs = append(attrs, "err", cause)
+	}
+	slog.ErrorContext(ctx, "devcontainer prebuild failed; workers keep building with envbuilder until a retry succeeds", attrs...)
+}
+
+func (d *JobDispatcher) deletePrebuildJob(ctx context.Context, name string) {
+	if err := d.Client.DeleteJob(ctx, d.Namespace, name); err != nil && !IsNotFound(err) {
+		slog.WarnContext(ctx, "could not delete prebuild Job",
+			"component", "k8s", "loop", d.LoopName, "job", name, "err", err)
 	}
 }
 
@@ -286,7 +451,7 @@ func prebuildOutcome(s JobStatus) string {
 }
 
 // collectPrebuild reads the digest from the finished Job's probe log and tags
-// it.
+// it (for garbage-collection protection only).
 func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient, name, repo, tag string) (string, error) {
 	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, name)
 	if err != nil {
@@ -315,7 +480,7 @@ var digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // parseCachedImage finds envbuilder's "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>"
 // line and returns the digest. An image in any other repo is refused: the
-// daemon tags and runs only what it pushed itself.
+// daemon runs only what was pushed to its cache repo.
 func parseCachedImage(log []byte, repo string) (string, error) {
 	sc := bufio.NewScanner(bytes.NewReader(log))
 	for sc.Scan() {
@@ -349,12 +514,17 @@ func (p *Prebuilds) registryFor(ctx context.Context, d *JobDispatcher) (*registr
 }
 
 // buildPrebuildJob is the Job that builds and pushes the loop's devcontainer
-// image. Its Pod is the loop's devcontainer worker Pod with the agent's
-// credentials taken out (as for an IDE workspace: no template Secrets, no
-// host access, no convention Secrets) and the layer cache kept, since pushing
-// is its purpose. Only the clone init container gets the RunStore token its
-// credential helper needs to clone a private repo.
-func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name string) (*Job, error) {
+// image at ref.Commit. Its Pod is the loop's devcontainer worker Pod with the
+// agent's credentials taken out, as for an IDE workspace: no template
+// Secrets, no host access, no convention Secrets, no ServiceAccount token. It
+// keeps the layer cache, since pushing is its purpose, and only its clone init
+// container gets the RunStore token, to clone a private repo.
+//
+// Repo code runs in it (Dockerfile RUN steps, lifecycle scripts), as in every
+// devcontainer worker, with the cache credential on /data. A lifecycle script
+// that needs a Secret therefore fails the prebuild; workers then keep building
+// with envbuilder.
+func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, ref agent.DevcontainerRef) (*Job, error) {
 	env, err := workspaceEnv(d.podEnv())
 	if err != nil {
 		return nil, err
@@ -362,10 +532,11 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name string) (*Job
 	env.EnvbuilderCacheRepo = d.envbuilderCacheRepo()
 	env.PrebuiltImage = ""
 	run := podRun{
-		Argv:    []string{"true"},
-		Spec:    agent.StartSpec{CloneDir: workspaceCloneDir},
-		Clone:   env.GRPC,
-		Secrets: noConventionSecrets,
+		Argv:        []string{"true"},
+		Spec:        agent.StartSpec{CloneDir: workspaceCloneDir},
+		Clone:       env.GRPC,
+		CloneCommit: ref.Commit,
+		Secrets:     noConventionSecrets,
 	}
 	if env.GRPC != nil {
 		run.CloneEnv = runstoreEnv(env.GRPC)
@@ -378,10 +549,11 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name string) (*Job
 		return nil, err
 	}
 	spec["restartPolicy"] = "Never"
+	spec["automountServiceAccountToken"] = false
 	backoff := int32(0)
 	deadline := prebuildDeadline
 	ttl := prebuildTTL
-	labels := prebuildLabels(d.LoopName)
+	labels := prebuildLabels(d.LoopName, key)
 	return &Job{
 		Metadata: ObjectMeta{Name: name, Namespace: d.Namespace, Labels: labels},
 		Spec: JobSpec{

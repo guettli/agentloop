@@ -75,6 +75,9 @@ type podRun struct {
 	// Clone, when non-nil, clones the repo into Spec.CloneDir in an init
 	// container (devcontainer mode: envbuilder needs the repo to build).
 	Clone *GRPCWorkerConfig
+	// CloneCommit, when set, is checked out after the clone (the prebuild
+	// builds the commit its key was computed at).
+	CloneCommit string
 	// CloneEnv is the clone init container's env. A worker's carries the
 	// RunStore endpoint and token its credential helper needs.
 	CloneEnv []any

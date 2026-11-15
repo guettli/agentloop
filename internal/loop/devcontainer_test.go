@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 )
 
@@ -181,11 +182,14 @@ func TestDevcontainerActivationReArmsAfterToggleCycled(t *testing.T) {
 // devcontainerKeyDispatcher records UseDevcontainer calls.
 type devcontainerKeyDispatcher struct {
 	localTestDispatcher
+	off  bool
 	keys []string
 }
 
-func (d *devcontainerKeyDispatcher) UseDevcontainer(_ context.Context, key string) {
-	d.keys = append(d.keys, key)
+func (d *devcontainerKeyDispatcher) WantsDevcontainerRef() bool { return !d.off }
+
+func (d *devcontainerKeyDispatcher) UseDevcontainer(_ context.Context, ref agent.DevcontainerRef) {
+	d.keys = append(d.keys, ref.Key)
 }
 
 // prepareDevcontainer hands the key to a devcontainer loop's dispatcher, an
@@ -202,13 +206,21 @@ func TestPrepareDevcontainer(t *testing.T) {
 		{"devcontainer", true, "devcontainer-tree:abc", nil, []string{"devcontainer-tree:abc"}},
 		{"key error", true, "ignored", errors.New("fetch failed"), []string{""}},
 		{"plain loop", false, "devcontainer-tree:abc", nil, nil},
+		{"prebuilds off", true, "devcontainer-tree:abc", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _, _ := devcontainerRunner(t, tc.toggle, true, nil)
-			d := &devcontainerKeyDispatcher{}
+			d := &devcontainerKeyDispatcher{off: tc.name == "prebuilds off"}
 			r.Dispatcher = d
-			r.DevcontainerKey = func(context.Context) (string, error) { return tc.key, tc.err }
+			computed := false
+			r.DevcontainerRef = func(context.Context) (agent.DevcontainerRef, error) {
+				computed = true
+				return agent.DevcontainerRef{Key: tc.key, Commit: "c0ffee"}, tc.err
+			}
 			r.prepareDevcontainer(ctx)
+			if tc.want == nil && computed {
+				t.Error("the ref was computed although nobody wants it (a fetch and a forge call per tick)")
+			}
 			if strings.Join(d.keys, ",") != strings.Join(tc.want, ",") || len(d.keys) != len(tc.want) {
 				t.Errorf("UseDevcontainer keys = %q, want %q", d.keys, tc.want)
 			}
@@ -260,11 +272,32 @@ func TestDevcontainerKeyAt(t *testing.T) {
 	if k2, _ := devcontainerKeyAt(ctx, dir, c2); k2 != k1 {
 		t.Errorf("a commit outside .devcontainer changed the key: %s -> %s", k1, k2)
 	}
-	c3 := commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile", "context": ".."}}`)
-	k3, _ := devcontainerKeyAt(ctx, dir, c3)
-	if !strings.HasPrefix(k3, "repo-tree:") {
-		t.Fatalf("context \"..\": key = %q, want the repo tree", k3)
+	for _, cfg := range []string{
+		`{"build": {"dockerfile": "Dockerfile", "context": ".."}}`,
+		`{"build": {"dockerfile": "Dockerfile", "context": "./.."}}`,
+		`{"build": {"dockerfile": "./../Dockerfile"}}`,
+	} {
+		c := commit(".devcontainer/devcontainer.json", cfg)
+		if k, _ := devcontainerKeyAt(ctx, dir, c); !strings.HasPrefix(k, "repo-tree:") {
+			t.Errorf("%s: key = %q, want the repo tree", cfg, k)
+		}
 	}
+	commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}}`)
+	sub := commit(".devcontainer/py/devcontainer.json", `{"build": {"context": "../.."}}`)
+	if k, _ := devcontainerKeyAt(ctx, dir, sub); !strings.HasPrefix(k, "repo-tree:") {
+		t.Errorf("a sub-folder config reaching outside: key = %q, want the repo tree", k)
+	}
+	git("rm", "-q", ".devcontainer/py/devcontainer.json")
+	git("-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", "rm")
+	if err := os.Symlink("../go.mod", filepath.Join(dir, ".devcontainer", "go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", "symlink")
+	if k, _ := devcontainerKeyAt(ctx, dir, git("rev-parse", "HEAD")); !strings.HasPrefix(k, "repo-tree:") {
+		t.Errorf("a symlink in .devcontainer: key = %q, want the repo tree", k)
+	}
+	k3, _ := devcontainerKeyAt(ctx, dir, git("rev-parse", "HEAD"))
 	c4 := commit("main.go", "package main // changed\n")
 	if k4, _ := devcontainerKeyAt(ctx, dir, c4); k4 == k3 {
 		t.Error("with a repo-root build context, a commit anywhere must change the key")

@@ -1208,6 +1208,17 @@ func (img devcontainerImages) cacheSecret() string {
 	return ghcrPullSecretName
 }
 
+// addImagePullSecret adds name to spec's imagePullSecrets unless present.
+func addImagePullSecret(spec PodSpec, name string) {
+	list, _ := spec["imagePullSecrets"].([]any)
+	for _, raw := range list {
+		if ref, _ := raw.(map[string]any); ref != nil && ref["name"] == name {
+			return
+		}
+	}
+	spec["imagePullSecrets"] = append(list, map[string]any{"name": name})
+}
+
 // prebuiltEnvbuilderBinary is where envbuilder puts itself in every image it
 // pushes (ENVBUILDER_PUSH_IMAGE), so the image can be run without a rebuild.
 const prebuiltEnvbuilderBinary = "/.envbuilder/bin/envbuilder"
@@ -1283,6 +1294,10 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 		c0["image"] = img.Prebuilt
 		c0["command"] = []string{prebuiltEnvbuilderBinary}
 		cacheRepo = ""
+		// The prebuilt image lives in the (private) cache repo: let the
+		// kubelet pull it with the cache Secret. imagePullSecrets never reach
+		// a container, so this hands no credential to the Pod.
+		addImagePullSecret(clone, img.cacheSecret())
 	} else {
 		// envbuilder is the image entrypoint; a command/args overlay would
 		// replace it and skip the build, so neither is set.
@@ -1355,6 +1370,12 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 				shellQuote(grpc.RepoURL),
 				shellQuote(run.Spec.CloneDir),
 			)
+		}
+		if run.CloneCommit != "" {
+			// Build exactly the commit the caller keyed the build on, not
+			// whatever the branch points at by the time this Pod starts.
+			cloneCmd += fmt.Sprintf(" && git -C %s checkout -q --detach %s",
+				shellQuote(run.Spec.CloneDir), shellQuote(run.CloneCommit))
 		}
 		cloneImage := templateImage
 		if cloneImage == "" {

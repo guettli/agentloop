@@ -20,10 +20,19 @@ type TreeEntry struct {
 // whose records are NUL-separated "<mode> <type> <sha>\t<path>". Using blob SHAs
 // is canonical git plumbing: cheap, order-stable per git, and binary-safe.
 func ListTree(ctx context.Context, dir, sha string) ([]TreeEntry, error) {
+	return ListTreeAt(ctx, dir, sha, "")
+}
+
+// ListTreeAt is ListTree limited to the files under path ("" for all).
+func ListTreeAt(ctx context.Context, dir, sha, path string) ([]TreeEntry, error) {
 	if sha == "" {
 		return nil, fmt.Errorf("clone.ListTree: empty sha")
 	}
-	out, err := gitOutputCmdBytes(ctx, dir, "ls-tree", "-r", "-z", sha)
+	args := []string{"ls-tree", "-r", "-z", sha}
+	if path != "" {
+		args = append(args, "--", path)
+	}
+	out, err := gitOutputCmdBytes(ctx, dir, args...)
 	if err != nil {
 		return nil, err
 	}

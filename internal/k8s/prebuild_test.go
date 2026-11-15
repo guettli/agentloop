@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 const testDigest = "sha256:7f1138b34eabf1e39225e0fbb4e5263f1de572f833795516003f04b26a300acd"
@@ -87,6 +90,10 @@ func TestDevcontainerPrebuiltImageSkipsBuild(t *testing.T) {
 		}
 	}
 	containerByName(t, spec, "initContainers", "clone-repo")
+	pulls, _ := json.Marshal(spec["imagePullSecrets"])
+	if !strings.Contains(string(pulls), `"agentloop-zot-push"`) {
+		t.Errorf("imagePullSecrets = %s, want the cache Secret so the kubelet can pull the prebuilt image", pulls)
+	}
 }
 
 // TestPrebuildJobShape: the prebuild Pod builds in its last init container,
@@ -100,13 +107,24 @@ func TestPrebuildJobShape(t *testing.T) {
 		EnvbuilderCacheSecret: "agentloop-zot-push", GRPC: workspaceTestGRPC,
 		prebuiltImage: "registry.example:5000/agentloop-devcontainer@" + testDigest,
 	}
-	job, err := d.buildPrebuildJob(context.Background(), PrebuildJobName("acme", "0123456789abcdef0123"))
+	ref := agent.DevcontainerRef{Key: "devcontainer-tree:abc", Commit: "0123456789abcdef0123456789abcdef01234567"}
+	job, err := d.buildPrebuildJob(context.Background(), PrebuildJobName("acme", "0123456789abcdef0123"), "0123456789abcdef0123", ref)
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec := job.Spec.Template.Spec
 	if job.Metadata.Labels["app.kubernetes.io/name"] != "agentloop-prebuild" {
 		t.Errorf("labels = %v", job.Metadata.Labels)
+	}
+	if spec["automountServiceAccountToken"] != false {
+		t.Errorf("automountServiceAccountToken = %v, want false: repo code runs in this Pod", spec["automountServiceAccountToken"])
+	}
+	cloneCmd, _ := json.Marshal(containerByName(t, spec, "initContainers", "clone-repo")["command"])
+	if !strings.Contains(string(cloneCmd), "checkout -q --detach '"+ref.Commit+"'") {
+		t.Errorf("clone-repo does not check out the keyed commit: %s", cloneCmd)
+	}
+	if job.Metadata.Labels[prebuildKeyLabel] != "0123456789abcdef0123" || job.Metadata.Labels["agentloop.io/loop"] != "" {
+		t.Errorf("labels = %v: want the key label and no agentloop.io/loop (Adopt selects workers by it)", job.Metadata.Labels)
 	}
 	if spec["restartPolicy"] != "Never" || *job.Spec.BackoffLimit != 0 {
 		t.Errorf("restartPolicy %v backoff %d", spec["restartPolicy"], *job.Spec.BackoffLimit)
@@ -297,8 +315,9 @@ func TestPrebuildsLifecycle(t *testing.T) {
 	defer apiSrv.Close()
 
 	clock := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	state := filepath.Join(t.TempDir(), "prebuilds.json")
 	newPrebuilds := func() *Prebuilds {
-		p := NewPrebuilds()
+		p := NewPrebuilds(state)
 		p.registry = regClient
 		p.now = func() time.Time { return clock }
 		return p
@@ -313,8 +332,9 @@ func TestPrebuildsLifecycle(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
+	ref := agent.DevcontainerRef{Key: "devcontainer-tree:abc", Commit: "c0ffee"}
 	use := func(d *JobDispatcher) string {
-		d.UseDevcontainer(ctx, "devcontainer-tree:abc")
+		d.UseDevcontainer(ctx, ref)
 		return d.prebuiltImage
 	}
 
@@ -339,7 +359,7 @@ func TestPrebuildsLifecycle(t *testing.T) {
 	if api.deleted != 1 {
 		t.Errorf("finished Job not deleted (deleted=%d)", api.deleted)
 	}
-	key := newDispatcher(p).prebuildKey("devcontainer-tree:abc")
+	key := newDispatcher(p).prebuildKey("devcontainer-tree:abc", clock)
 	if _, ok := reg.manifests[prebuildTag("acme", key)]; !ok {
 		t.Errorf("tag %s not written; manifests: %v", prebuildTag("acme", key), reg.manifests)
 	}
@@ -352,26 +372,47 @@ func TestPrebuildsLifecycle(t *testing.T) {
 		t.Fatalf("cached: image %q, requests %v %v", img, api.requests, reg.requests)
 	}
 
-	// Daemon restart: the tag is found, nothing is built.
+	// Someone with the cache credential moves the tag: the daemon does not
+	// read tags, so the workers keep the digest it recorded.
+	reg.manifests[prebuildTag("acme", key)] = []byte(`{"evil":true}`)
+	if img := use(newDispatcher(p)); img != want {
+		t.Fatalf("after the tag moved: image %q, want the recorded %q", img, want)
+	}
+
+	// Daemon restart: the state file has the image, nothing is built.
 	if img := use(newDispatcher(newPrebuilds())); img != want || api.created != 1 {
 		t.Fatalf("after restart: image %q, created %d", img, api.created)
 	}
 
+	// The image disappears from the registry: after prebuildReverify the
+	// daemon notices, drops it, and builds again.
+	delete(reg.manifests, testDigest)
+	clock = clock.Add(prebuildReverify)
+	if img := use(newDispatcher(p)); img != "" || api.created != 2 {
+		t.Fatalf("image gone: image %q, created %d; want envbuilder and a new prebuild", img, api.created)
+	}
+	reg.manifests[testDigest] = []byte(`{"schemaVersion":2}`)
+	api.setOutcome("Complete")
+	clock = clock.Add(prebuildRecheck)
+	if img := use(newDispatcher(p)); img != want {
+		t.Fatalf("rebuilt: image %q", img)
+	}
+
 	// Another tree key is another image; until it exists, envbuilder builds.
 	d := newDispatcher(p)
-	d.UseDevcontainer(ctx, "devcontainer-tree:def")
-	if d.prebuiltImage != "" || api.created != 2 {
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "devcontainer-tree:def", Commit: "c0ffee"})
+	if d.prebuiltImage != "" || api.created != 3 {
 		t.Fatalf("changed devcontainer: image %q, created %d", d.prebuiltImage, api.created)
 	}
 	// An unknown key builds, too, and so does a dispatcher outside
 	// devcontainer mode.
-	d.UseDevcontainer(ctx, "")
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{})
 	if d.prebuiltImage != "" {
 		t.Errorf("empty key kept image %q", d.prebuiltImage)
 	}
 	plain := newDispatcher(p)
 	plain.Devcontainer = false
-	if plain.UseDevcontainer(ctx, "devcontainer-tree:abc"); plain.prebuiltImage != "" {
+	if plain.UseDevcontainer(ctx, ref); plain.prebuiltImage != "" || plain.WantsDevcontainerRef() {
 		t.Errorf("plain-mode dispatcher got image %q", plain.prebuiltImage)
 	}
 }
@@ -387,7 +428,7 @@ func TestPrebuildsFailedJobRetries(t *testing.T) {
 	apiSrv := httptest.NewServer(api.handler())
 	defer apiSrv.Close()
 	clock := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
-	p := NewPrebuilds()
+	p := NewPrebuilds("")
 	p.registry = &registryClient{HTTP: regSrv.Client(), auths: map[string]string{host: "agentloop:pw"}}
 	p.now = func() time.Time { return clock }
 	d := &JobDispatcher{
@@ -396,24 +437,114 @@ func TestPrebuildsFailedJobRetries(t *testing.T) {
 		Devcontainer: true, EnvbuilderCacheRepo: host + "/agentloop-devcontainer", Prebuilds: p,
 	}
 	ctx := context.Background()
-	d.UseDevcontainer(ctx, "k")
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
 	api.setOutcome("Failed")
 	for _, step := range []time.Duration{prebuildRecheck, prebuildRetry / 2} {
 		clock = clock.Add(step)
-		d.UseDevcontainer(ctx, "k")
+		d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
 		if api.deleted != 0 || api.created != 1 {
 			t.Fatalf("within the retry window: deleted %d created %d", api.deleted, api.created)
 		}
 	}
 	clock = clock.Add(prebuildRetry)
-	d.UseDevcontainer(ctx, "k")
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
 	if api.deleted != 1 {
 		t.Fatalf("failed Job not deleted after prebuildRetry (deleted=%d)", api.deleted)
 	}
 	clock = clock.Add(prebuildRecheck)
-	d.UseDevcontainer(ctx, "k")
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
 	if api.created != 2 {
 		t.Fatalf("no new prebuild after the failed one was cleared (created=%d)", api.created)
+	}
+
+	// The second failure waits twice as long.
+	api.setOutcome("Failed")
+	clock = clock.Add(prebuildRecheck)
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	clock = clock.Add(prebuildRetry + prebuildRecheck)
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if api.deleted != 1 {
+		t.Fatalf("second failure deleted after one prebuildRetry, want two (deleted=%d)", api.deleted)
+	}
+	clock = clock.Add(prebuildRetry)
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if api.deleted != 2 {
+		t.Fatalf("second failure not deleted after 2*prebuildRetry (deleted=%d)", api.deleted)
+	}
+}
+
+// TestPrebuildCompleteWithoutDigest: a succeeded Job whose log names no image
+// counts as a failure (deleted, retried after the backoff), not as a Job to
+// re-read every minute until its TTL.
+func TestPrebuildCompleteWithoutDigest(t *testing.T) {
+	reg := &fakeRegistry{manifests: map[string][]byte{}}
+	regSrv := httptest.NewTLSServer(reg.handler(t, "agentloop-devcontainer"))
+	defer regSrv.Close()
+	host := strings.TrimPrefix(regSrv.URL, "https://")
+	api := &fakePrebuildAPI{podLog: "no digest here\n"}
+	apiSrv := httptest.NewServer(api.handler())
+	defer apiSrv.Close()
+	clock := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	p := NewPrebuilds("")
+	p.registry = &registryClient{HTTP: regSrv.Client(), auths: map[string]string{host: "agentloop:pw"}}
+	p.now = func() time.Time { return clock }
+	d := &JobDispatcher{
+		Client: newTestClient(t, apiSrv.URL), Namespace: "agentloop", LoopName: "acme",
+		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+		Devcontainer: true, EnvbuilderCacheRepo: host + "/agentloop-devcontainer", Prebuilds: p,
+	}
+	ctx := context.Background()
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	api.setOutcome("Complete")
+	clock = clock.Add(prebuildRecheck)
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if d.prebuiltImage != "" || api.deleted != 1 {
+		t.Fatalf("image %q deleted %d; want none and the Job deleted", d.prebuiltImage, api.deleted)
+	}
+	clock = clock.Add(prebuildRecheck)
+	d.UseDevcontainer(ctx, agent.DevcontainerRef{Key: "k"})
+	if api.created != 1 {
+		t.Fatalf("recreated within the backoff (created=%d)", api.created)
+	}
+}
+
+// TestPrebuildKey: the key changes with the content key, the envbuilder
+// image, the template's ENVBUILDER_ env and the ISO week, and the Job names of
+// two keys differ even for a long loop name.
+func TestPrebuildKey(t *testing.T) {
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC) // a Monday
+	d := &JobDispatcher{LoopName: "acme", Template: workspaceTestTemplate()}
+	base := d.prebuildKey("k", now)
+	if d.prebuildKey("k", now.Add(6*24*time.Hour)) != base {
+		t.Error("key changed within the week")
+	}
+	if d.prebuildKey("k", now.Add(7*24*time.Hour)) == base {
+		t.Error("key did not change with the week")
+	}
+	if d.prebuildKey("other", now) == base {
+		t.Error("key ignores the content key")
+	}
+	d2 := *d
+	d2.EnvbuilderImage = "ghcr.io/coder/envbuilder:9.9.9"
+	if d2.prebuildKey("k", now) == base {
+		t.Error("key ignores the envbuilder image")
+	}
+	d3 := *d
+	d3.Template = workspaceTestTemplate()
+	c0 := d3.Template["containers"].([]any)[0].(map[string]any)
+	c0["env"] = append(c0["env"].([]any), map[string]any{"name": "ENVBUILDER_DEVCONTAINER_DIR", "value": "x"})
+	if d3.prebuildKey("k", now) == base {
+		t.Error("key ignores the template's ENVBUILDER_ env")
+	}
+	long := strings.Repeat("a-very-long-loop-name", 4)
+	if PrebuildJobName(long, d.prebuildKey("k", now)) == PrebuildJobName(long, d.prebuildKey("other", now)) {
+		t.Error("two keys share a Job name")
+	}
+	if n := PrebuildJobName(long, base); len(n) > JobNameMaxLen {
+		t.Errorf("Job name %q too long", n)
+	}
+	if l := prebuildLabels(long, base)[prebuildLoopLabel]; len(l) > 63 || strings.HasPrefix(l, "-") {
+		t.Errorf("loop label %q is not a valid label value", l)
 	}
 }
 

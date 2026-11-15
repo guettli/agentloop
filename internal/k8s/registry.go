@@ -158,7 +158,7 @@ func (r *registryClient) manifestRequest(ctx context.Context, method, repo, ref 
 	if !strings.HasPrefix(strings.ToLower(challenge), "bearer ") {
 		return nil, fmt.Errorf("%s %s: HTTP 401 (credentials for %s rejected)", method, target, host)
 	}
-	token, err := r.bearerToken(ctx, challenge, basic, path, method)
+	token, err := r.bearerToken(ctx, challenge, basic, host, path, method)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,11 @@ func (r *registryClient) manifestRequest(ctx context.Context, method, repo, ref 
 
 // bearerToken runs the token exchange of a "Bearer realm=…,service=…"
 // challenge for pull (and, when writing, push) on the repository.
-func (r *registryClient) bearerToken(ctx context.Context, challenge, basic, repoPath, method string) (string, error) {
+//
+// The registry's credentials go to the token realm only when it is on the
+// registry's own host (ghcr.io's is): a registry must not be able to send them
+// elsewhere.
+func (r *registryClient) bearerToken(ctx context.Context, challenge, basic, host, repoPath, method string) (string, error) {
 	params := map[string]string{}
 	for _, part := range strings.Split(challenge[len("bearer "):], ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
@@ -187,11 +191,20 @@ func (r *registryClient) bearerToken(ctx context.Context, challenge, basic, repo
 	if s := params["service"]; s != "" {
 		q.Set("service", s)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm+"?"+q.Encode(), nil)
+	realmURL, err := url.Parse(realm)
+	if err != nil || realmURL.Scheme != "https" {
+		return "", fmt.Errorf("registry bearer realm %q is not an https URL", realm)
+	}
+	existing := realmURL.Query()
+	for k, v := range q {
+		existing[k] = v
+	}
+	realmURL.RawQuery = existing.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realmURL.String(), nil)
 	if err != nil {
 		return "", err
 	}
-	if basic != "" {
+	if basic != "" && realmURL.Host == host {
 		req.Header.Set("Authorization", basic)
 	}
 	resp, err := r.HTTP.Do(req)

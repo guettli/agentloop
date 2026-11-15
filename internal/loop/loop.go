@@ -173,11 +173,11 @@ type Runner struct {
 	// hermetic.
 	DevcontainerInGit func(ctx context.Context) (bool, error)
 
-	// DevcontainerKey returns the content key of the repo's devcontainer on
-	// the base branch, for prebuilt devcontainer images (#1516 A3). nil means
-	// the real clone-cache-backed implementation (devcontainerKey); tests
-	// inject a canned key.
-	DevcontainerKey func(ctx context.Context) (string, error)
+	// DevcontainerRef returns the base branch's devcontainer ref, for
+	// prebuilt devcontainer images (#1516 A3). nil means the real
+	// clone-cache-backed implementation (devcontainerRef); tests inject a
+	// canned ref.
+	DevcontainerRef func(ctx context.Context) (agent.DevcontainerRef, error)
 
 	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
 	// repo-triggered job config. attempt distinguishes retry re-dispatches
