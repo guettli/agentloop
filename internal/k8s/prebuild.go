@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/envbuilderrun"
 )
 
 // Prebuilt devcontainer images (saas plan #1516, step A3).
@@ -654,7 +655,8 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 //
 // The build container runs envbuilder under `agentloop envbuilder-build`
 // (from binary, the injected agentloop), which ends the step successfully
-// when envbuilder hangs after a successful push; see package envbuilderrun.
+// once envbuilder reported a successful push, even when envbuilder then hangs;
+// see package envbuilderrun.
 func splitBuildAndProbe(spec PodSpec, binary string) error {
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
@@ -675,7 +677,7 @@ func splitBuildAndProbe(spec PodSpec, binary string) error {
 			argv = []string{prebuiltEnvbuilderBinary}
 		}
 		argv = append(argv, stringSlice(build["args"])...)
-		build["command"] = append([]string{binary, "envbuilder-build", "--"}, argv...)
+		build["command"] = append([]string{binary, envbuilderrun.Command, "--"}, argv...)
 		delete(build, "args")
 	}
 	probe, err := deepCopyPodSpec(c0)
