@@ -97,8 +97,8 @@ func TestDevcontainerPrebuiltImageSkipsBuild(t *testing.T) {
 	}
 }
 
-// TestPrebuildJobShape: the prebuild Pod builds in its last init container,
-// probes in its only container, carries no agent credentials, and only its
+// TestPrebuildJobShape: the prebuild Pod builds and pushes in its only
+// container, under the envbuilder-build guard, carries no agent credentials, and only its
 // clone init container gets the RunStore token.
 func TestPrebuildJobShape(t *testing.T) {
 	d := &JobDispatcher{
@@ -131,9 +131,18 @@ func TestPrebuildJobShape(t *testing.T) {
 		t.Errorf("restartPolicy %v backoff %d", spec["restartPolicy"], *job.Spec.BackoffLimit)
 	}
 	inits := spec["initContainers"].([]any)
-	build := inits[len(inits)-1].(map[string]any)
-	if build["name"] != "build" || build["image"] != DefaultEnvbuilderImage {
-		t.Fatalf("last init container = %v %v, want build with envbuilder", build["name"], build["image"])
+	for _, raw := range inits {
+		if raw.(map[string]any)["name"] == buildContainer {
+			t.Fatalf("build is an init container; it must be the Pod's container")
+		}
+	}
+	containers := spec["containers"].([]any)
+	if len(containers) != 1 {
+		t.Fatalf("containers = %d, want only build (sidecars would keep the Job running)", len(containers))
+	}
+	build := containers[0].(map[string]any)
+	if build["name"] != buildContainer || build["image"] != DefaultEnvbuilderImage {
+		t.Fatalf("container = %v %v, want build with envbuilder", build["name"], build["image"])
 	}
 	wantCmd := []string{"/agentloop-bin/agentloop", "envbuilder-build", "--", prebuiltEnvbuilderBinary}
 	if got := stringSlice(build["command"]); !slices.Equal(got, wantCmd) {
@@ -146,22 +155,8 @@ func TestPrebuildJobShape(t *testing.T) {
 	if bn["ENVBUILDER_PUSH_IMAGE"] != "true" || bn["ENVBUILDER_CACHE_REPO"] != d.EnvbuilderCacheRepo || bn["ENVBUILDER_INIT_SCRIPT"] == "" {
 		t.Errorf("build env = %v", bn)
 	}
-	containers := spec["containers"].([]any)
-	if len(containers) != 1 {
-		t.Fatalf("containers = %d, want only the probe (sidecars would keep the Job running)", len(containers))
-	}
-	probe := containers[0].(map[string]any)
-	if _, ok := probe["command"]; ok {
-		t.Errorf("probe command = %v, want the envbuilder entrypoint", probe["command"])
-	}
-	pn := envNames(probe)
-	if probe["name"] != probeContainer || pn["ENVBUILDER_GET_CACHED_IMAGE"] != "true" || pn["ENVBUILDER_CACHE_REPO"] != d.EnvbuilderCacheRepo {
-		t.Errorf("probe = %v env %v", probe["name"], pn)
-	}
-	for _, n := range []string{"ENVBUILDER_PUSH_IMAGE", "ENVBUILDER_INIT_SCRIPT"} {
-		if _, ok := pn[n]; ok {
-			t.Errorf("probe sets %s", n)
-		}
+	if _, ok := bn["ENVBUILDER_GET_CACHED_IMAGE"]; ok {
+		t.Errorf("build sets ENVBUILDER_GET_CACHED_IMAGE")
 	}
 	js, err := json.Marshal(job)
 	if err != nil {
@@ -188,15 +183,32 @@ func TestPrebuildJobShape(t *testing.T) {
 
 func TestParseCachedImage(t *testing.T) {
 	repo := "registry.example:5000/agentloop-devcontainer"
-	log := "#1: 🏗️ Found cached image!\nRestored DOCKER_CONFIG\n" + cachedImagePrefix + repo + "@" + testDigest + "\n"
+	log := "#2: 🏗️ Pushed image! [1s]\n=== No postCreateCommand script specified\n" + cachedImagePrefix + repo + "@" + testDigest + "\n"
 	if got, err := parseCachedImage([]byte(log), repo); err != nil || got != testDigest {
 		t.Fatalf("got %q, %v", got, err)
+	}
+	// stdout and stderr interleave in the container log: a line after the
+	// marker does not hide it.
+	if got, err := parseCachedImage([]byte(log+"=== Running init command as user \"ci\": [\"/bin/sh\"]\n"), repo); err != nil || got != testDigest {
+		t.Fatalf("marker followed by a line: got %q, %v", got, err)
+	}
+	// kaniko reports Docker Hub repositories normalized.
+	for _, c := range []struct{ configured, reported string }{
+		{"docker.io/acme/cache", "index.docker.io/acme/cache"},
+		{"acme/cache", "index.docker.io/acme/cache"},
+		{"cache", "index.docker.io/library/cache"},
+	} {
+		if got, err := parseCachedImage([]byte(cachedImagePrefix+c.reported+"@"+testDigest+"\n"), c.configured); err != nil || got != testDigest {
+			t.Errorf("repo %s reported as %s: got %q, %v", c.configured, c.reported, got, err)
+		}
 	}
 	for _, bad := range []string{
 		"no line at all\n",
 		cachedImagePrefix + "evil.example/x@" + testDigest + "\n",
 		cachedImagePrefix + repo + "@sha256:short\n",
 		cachedImagePrefix + repo + ":latest\n",
+		// The last marker line counts.
+		cachedImagePrefix + repo + "@" + testDigest + "\n" + cachedImagePrefix + "evil.example/x@" + testDigest + "\n",
 	} {
 		if got, err := parseCachedImage([]byte(bad), repo); err == nil {
 			t.Errorf("parseCachedImage(%q) = %q, want an error", bad, got)
@@ -308,7 +320,7 @@ func (f *fakePrebuildAPI) handler() http.Handler {
 		case strings.HasSuffix(r.URL.Path, "/pods"):
 			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"prebuild-pod"}}]}`))
 		case strings.HasSuffix(r.URL.Path, "/pods/prebuild-pod/log"):
-			if r.URL.Query().Get("container") != probeContainer {
+			if r.URL.Query().Get("container") != buildContainer {
 				notFound()
 				return
 			}

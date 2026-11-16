@@ -1,8 +1,6 @@
 package k8s
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -37,13 +35,14 @@ import (
 // workers keep building with envbuilder as before; nothing waits on a
 // prebuild.
 //
-// The prebuild Job is envbuilder twice: an init container builds and pushes
-// the image (ENVBUILDER_PUSH_IMAGE), then the main container asks envbuilder
-// for the pushed image's digest (ENVBUILDER_GET_CACHED_IMAGE). The daemon
-// reads that digest from the probe's log and records it in its own state file
+// The prebuild Job runs envbuilder once, building and pushing the image
+// (ENVBUILDER_PUSH_IMAGE) under `agentloop envbuilder-build`, which ends its
+// log with the pushed image's digest. The daemon reads that digest from the
+// log and records it in its own state file
 // — the only record it trusts. The registry tag it also sets
 // (prebuilt-<loop>-<key>) exists to keep a garbage collector off the image,
-// which envbuilder pushes untagged; the cache repo's push credential is in
+// which has no tag of its own (kaniko moves the repo's :latest with every
+// push); the cache repo's push credential is in
 // every devcontainer worker, so a tag could be moved by any of them and is
 // never read back.
 
@@ -67,10 +66,11 @@ const (
 	prebuildDeadline = int64(3600)
 	// prebuildTTL is how long Kubernetes keeps a finished prebuild Job.
 	prebuildTTL = int32(24 * 3600)
-	// probeContainer is the prebuild Pod's container that prints the digest.
-	probeContainer = "probe"
-	// cachedImagePrefix starts envbuilder's probe output line.
-	cachedImagePrefix = "ENVBUILDER_CACHED_IMAGE="
+	// buildContainer is the prebuild Pod's container; its log ends with the
+	// pushed image.
+	buildContainer = "build"
+	// cachedImagePrefix starts the line naming the pushed image.
+	cachedImagePrefix = envbuilderrun.ImagePrefix
 	// Labels of a prebuild Job. Deliberately not agentloop.io/loop, which
 	// selects the loop's worker Jobs (Adopt).
 	prebuildLoopLabel = "agentloop.io/prebuild-loop"
@@ -524,7 +524,7 @@ func prebuildOutcome(s JobStatus) string {
 	return ""
 }
 
-// collectPrebuild reads the digest from the finished Job's probe log and tags
+// collectPrebuild reads the digest from the finished Job's build log and tags
 // it (for garbage-collection protection only). permanent is true when the
 // logs were read (or are gone) and name no image.
 func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient, name, repo, tag string) (image string, permanent bool, err error) {
@@ -535,7 +535,7 @@ func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient
 	var digest string
 	var logErr error
 	for _, pod := range pods {
-		log, err := d.Client.GetPodLog(ctx, d.Namespace, pod.Metadata.Name, probeContainer, 50, 64<<10)
+		log, err := d.Client.GetPodLog(ctx, d.Namespace, pod.Metadata.Name, buildContainer, 50, 64<<10)
 		if err != nil {
 			if !IsNotFound(err) {
 				logErr = err
@@ -548,7 +548,7 @@ func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient
 	}
 	if digest == "" {
 		if logErr != nil {
-			return "", false, fmt.Errorf("read probe log of prebuild Job %s: %w", name, logErr)
+			return "", false, fmt.Errorf("read build log of prebuild Job %s: %w", name, logErr)
 		}
 		return "", true, fmt.Errorf("prebuild Job %s succeeded but no Pod log names an image in %s", name, repo)
 	}
@@ -560,24 +560,44 @@ func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient
 
 var digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// parseCachedImage finds envbuilder's "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>"
-// line and returns the digest. An image in any other repo is refused: the
-// daemon runs only what was pushed to its cache repo.
+// parseCachedImage finds the last "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>"
+// line in the build log and returns the digest. The supervisor writes it after
+// envbuilder's output; a line repo code printed could at most name another
+// image in the cache repo, which the cache push credential in the same Pod
+// lets it overwrite anyway. An image in any other repo is refused: the daemon
+// runs only what was pushed to its cache repo.
 func parseCachedImage(log []byte, repo string) (string, error) {
-	sc := bufio.NewScanner(bytes.NewReader(log))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		ref, ok := strings.CutPrefix(line, cachedImagePrefix)
-		if !ok {
-			continue
+	var ref string
+	for _, line := range strings.Split(string(log), "\n") {
+		if r, ok := strings.CutPrefix(strings.TrimSpace(line), cachedImagePrefix); ok {
+			ref = r
 		}
-		got, digest, ok := strings.Cut(ref, "@")
-		if !ok || got != repo || !digestRE.MatchString(digest) {
-			return "", fmt.Errorf("unexpected cached image %q (want %s@sha256:…)", ref, repo)
-		}
-		return digest, nil
 	}
-	return "", fmt.Errorf("no %s line", cachedImagePrefix)
+	if ref == "" {
+		return "", fmt.Errorf("no %s line", cachedImagePrefix)
+	}
+	got, digest, ok := strings.Cut(ref, "@")
+	if !ok || normalizeRepo(got) != normalizeRepo(repo) || !digestRE.MatchString(digest) {
+		return "", fmt.Errorf("unexpected cached image %q (want %s@sha256:…)", ref, repo)
+	}
+	return digest, nil
+}
+
+// normalizeRepo spells a repository the way kaniko reports a push
+// (go-containerregistry's name.Repository.Name): Docker Hub as
+// index.docker.io, with library/ for an official image.
+func normalizeRepo(repo string) string {
+	host, path, ok := strings.Cut(repo, "/")
+	if !ok || (!strings.ContainsAny(host, ".:") && host != "localhost") {
+		host, path = "index.docker.io", repo
+	}
+	if host == "docker.io" {
+		host = "index.docker.io"
+	}
+	if host == "index.docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	return host + "/" + path
 }
 
 // registryFor returns a client with the cache Secret's credentials.
@@ -627,7 +647,7 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	if err != nil {
 		return nil, err
 	}
-	if err := splitBuildAndProbe(spec, env.AgentloopBinary); err != nil {
+	if err := prepareBuildContainer(spec, env.AgentloopBinary); err != nil {
 		return nil, err
 	}
 	spec["restartPolicy"] = "Never"
@@ -647,58 +667,39 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	}, nil
 }
 
-// splitBuildAndProbe turns the devcontainer Pod's envbuilder container into
-// the last init container ("build": build, push, run `true`) and replaces the
-// containers with one "probe": the same envbuilder with the same options plus
-// ENVBUILDER_GET_CACHED_IMAGE, which prints the pushed image instead of
-// building. Template sidecars are dropped; they would keep the Job running.
+// prepareBuildContainer turns the devcontainer Pod's envbuilder container
+// into the prebuild's one container, "build": envbuilder builds and pushes the
+// image (ENVBUILDER_PUSH_IMAGE) under `agentloop envbuilder-build` (from
+// binary, the injected agentloop). That supervisor ends the step successfully
+// once envbuilder reported the push, even when envbuilder then hangs, and
+// prints the pushed image as the log's last line
+// (ENVBUILDER_CACHED_IMAGE=<repo>@<digest>); see package envbuilderrun.
+// Template sidecars are dropped; they would keep the Job running.
 //
-// The build container runs envbuilder under `agentloop envbuilder-build`
-// (from binary, the injected agentloop), which ends the step successfully
-// once envbuilder reported a successful push, even when envbuilder then hangs;
-// see package envbuilderrun.
-func splitBuildAndProbe(spec PodSpec, binary string) error {
+// The pushed digest is the one to record: envbuilder's own cache probe
+// (ENVBUILDER_GET_CACHED_IMAGE) reassembles the image from the cached layers
+// and can name a digest that was never pushed (seen in prod, 2026-11-16).
+func prepareBuildContainer(spec PodSpec, binary string) error {
+	if binary == "" {
+		return fmt.Errorf("k8s: prebuild needs the agentloop binary in the Pod")
+	}
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
 		return fmt.Errorf("k8s: prebuild Pod has no container")
 	}
-	c0, _ := containers[0].(map[string]any)
-	if c0 == nil {
+	build, _ := containers[0].(map[string]any)
+	if build == nil {
 		return fmt.Errorf("k8s: prebuild Pod container is not an object")
 	}
-	build, err := deepCopyPodSpec(c0)
-	if err != nil {
-		return err
+	build["name"] = buildContainer
+	argv := stringSlice(build["command"])
+	if len(argv) == 0 {
+		argv = []string{prebuiltEnvbuilderBinary}
 	}
-	build["name"] = "build"
-	if binary != "" {
-		argv := stringSlice(build["command"])
-		if len(argv) == 0 {
-			argv = []string{prebuiltEnvbuilderBinary}
-		}
-		argv = append(argv, stringSlice(build["args"])...)
-		build["command"] = append([]string{binary, envbuilderrun.Command, "--"}, argv...)
-		delete(build, "args")
-	}
-	probe, err := deepCopyPodSpec(c0)
-	if err != nil {
-		return err
-	}
-	probe["name"] = probeContainer
-	envs, _ := probe["env"].([]any)
-	var kept []any
-	for _, raw := range envs {
-		e, _ := raw.(map[string]any)
-		switch e["name"] {
-		case "ENVBUILDER_PUSH_IMAGE", "ENVBUILDER_EXIT_ON_PUSH_FAILURE", "ENVBUILDER_INIT_SCRIPT", "ENVBUILDER_INIT_COMMAND":
-			continue
-		}
-		kept = append(kept, raw)
-	}
-	probe["env"] = append(kept, envVar("ENVBUILDER_GET_CACHED_IMAGE", "true"))
-	initContainers, _ := spec["initContainers"].([]any)
-	spec["initContainers"] = append(initContainers, build)
-	spec["containers"] = []any{probe}
+	argv = append(argv, stringSlice(build["args"])...)
+	build["command"] = append([]string{binary, envbuilderrun.Command, "--"}, argv...)
+	delete(build, "args")
+	spec["containers"] = []any{build}
 	return nil
 }
 

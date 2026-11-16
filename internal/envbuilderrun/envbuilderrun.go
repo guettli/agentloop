@@ -15,6 +15,18 @@
 // push, the step has succeeded, whatever envbuilder does next: Run gives it a
 // grace period to exit, kills it if it does not, and reports success either
 // way.
+//
+// Run then prints the pushed image, "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>",
+// on stderr after envbuilder's output, for the daemon to record.
+//
+// The hang's cause, found on node p16 (Ubuntu 26.04.1, AppArmor 5.0.2): every
+// container process there carries the stacked label
+// "cri-containerd.apparmor.d//&unconfined", which containerd's profile does
+// not accept as a signal peer, so a process cannot signal its own threads or
+// children. Setgid's per-thread signal (SIGRTMIN+1) is dropped, and so is
+// Run's SIGKILL. Run therefore stops waiting for the killed child after
+// waitDelay and exits anyway: as the container's PID 1 its exit takes the
+// rest of the container with it.
 package envbuilderrun
 
 import (
@@ -55,13 +67,20 @@ const waitDelay = 10 * time.Second
 // only as the end of a push stage that started earlier.
 var (
 	pushStartRE = regexp.MustCompile(`^#(\d+): \S+ Pushing image\.\.\.$`)
+	pushedRefRE = regexp.MustCompile(`^#(\d+): Pushed (\S+@sha256:[0-9a-f]{64})$`)
 	pushDoneRE  = regexp.MustCompile(`^#(\d+): \S+ Pushed image! \[`)
 )
+
+// ImagePrefix starts the line naming the pushed image.
+const ImagePrefix = "ENVBUILDER_CACHED_IMAGE="
 
 // Options configure Run. Zero values take the defaults.
 type Options struct {
 	Stdout, Stderr io.Writer
 	Grace          time.Duration
+
+	// kill replaces Process.Kill in tests.
+	kill func(*os.Process) error
 }
 
 // Run starts argv, copies its output to opts.Stdout/opts.Stderr, and returns
@@ -94,6 +113,19 @@ func Run(ctx context.Context, argv []string, opts Options) (int, error) {
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 
+	code, err := supervise(ctx, cmd, argv[0], exited, pushed, watch, opts)
+	if code == 0 {
+		if ref := watch.image(); ref != "" {
+			// stderr, the stream envbuilder logs to, so the line follows its
+			// output in the container log.
+			_, _ = fmt.Fprintf(opts.Stderr, "%s%s\n", ImagePrefix, ref)
+		}
+	}
+	return code, err
+}
+
+// supervise waits for the child and returns the step's exit code.
+func supervise(ctx context.Context, cmd *exec.Cmd, name string, exited <-chan error, pushed <-chan struct{}, watch *pushWatch, opts Options) (int, error) {
 	var grace <-chan time.Time
 	done := ctx.Done()
 	for {
@@ -112,15 +144,24 @@ func Run(ctx context.Context, argv []string, opts Options) (int, error) {
 				// Exited 0, but something it started kept the output open.
 				return 0, nil
 			default:
-				return 1, fmt.Errorf("envbuilderrun: %s: %w", argv[0], err)
+				return 1, fmt.Errorf("envbuilderrun: %s: %w", name, err)
 			}
 		case <-pushed:
 			pushed = nil
 			grace = time.After(opts.Grace)
 		case <-grace:
-			_, _ = fmt.Fprintf(opts.Stderr, "envbuilderrun: image pushed, but %s did not exit within %s; killing it and reporting success\n", argv[0], opts.Grace)
-			_ = cmd.Process.Kill()
-			<-exited
+			_, _ = fmt.Fprintf(opts.Stderr, "envbuilderrun: image pushed, but %s did not exit within %s; killing it and reporting success\n", name, opts.Grace)
+			kill := (*os.Process).Kill
+			if opts.kill != nil {
+				kill = opts.kill
+			}
+			if err := kill(cmd.Process); err != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "envbuilderrun: kill %s: %v (exiting without it)\n", name, err)
+			}
+			select {
+			case <-exited:
+			case <-time.After(waitDelay):
+			}
 			return 0, nil
 		case <-done:
 			done = nil
@@ -133,6 +174,7 @@ func Run(ctx context.Context, argv []string, opts Options) (int, error) {
 type pushWatch struct {
 	mu    sync.Mutex
 	stage string // stage number of the "Pushing image..." line, once seen
+	ref   string // repo@digest the push stage reported
 	ok    bool
 	done  chan struct{}
 }
@@ -148,10 +190,24 @@ func (p *pushWatch) line(line []byte) {
 		p.stage = string(m[1])
 		return
 	}
+	if m := pushedRefRE.FindSubmatch(line); m != nil && p.stage != "" && string(m[1]) == p.stage {
+		p.ref = string(m[2])
+		return
+	}
 	if m := pushDoneRE.FindSubmatch(line); m != nil && p.stage != "" && string(m[1]) == p.stage {
 		p.ok = true
 		close(p.done)
 	}
+}
+
+// image is the pushed repo@digest, once the push succeeded.
+func (p *pushWatch) image() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.ok {
+		return ""
+	}
+	return p.ref
 }
 
 func (p *pushWatch) pushed() bool {
