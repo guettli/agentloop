@@ -124,6 +124,11 @@ type Workspace struct {
 // the loop, including claims agentloop did not create.
 var ErrWorkspaceNotFound = errors.New("workspace not found")
 
+// ErrWorkspacesNotReady is returned by CreateWorkspace while the loop has no
+// SandboxWarmPool yet (the daemon writes it on the loop's next tick); a
+// claim against it would wait forever.
+var ErrWorkspacesNotReady = errors.New("the loop's workspace pool does not exist yet")
+
 // ErrInvalidBranch is returned for a branch name CreateWorkspace refuses.
 var ErrInvalidBranch = errors.New("invalid branch name")
 
@@ -160,6 +165,7 @@ type sandboxClaim struct {
 
 type claimMeta struct {
 	Name              string            `json:"name"`
+	UID               string            `json:"uid,omitempty"`
 	Namespace         string            `json:"namespace,omitempty"`
 	Labels            map[string]string `json:"labels,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
@@ -226,6 +232,12 @@ func (c sandboxClaim) workspace() Workspace {
 func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, branch, owner string) (*Workspace, error) {
 	if !ValidBranch(branch) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidBranch, branch)
+	}
+	poolPath := fmt.Sprintf(sandboxWarmPoolsPath, namespace) + "/" + WorkspacePoolName(loopName)
+	if err := client.do(ctx, http.MethodGet, poolPath, nil, nil); IsNotFound(err) {
+		return nil, fmt.Errorf("%w: %s", ErrWorkspacesNotReady, loopName)
+	} else if err != nil {
+		return nil, fmt.Errorf("k8s: get SandboxWarmPool %s: %w", poolPath, err)
 	}
 	var env []claimEnv
 	if branch != "" {
@@ -335,7 +347,18 @@ func DeleteWorkspace(ctx context.Context, client *Client, namespace, loopName, n
 			return ErrWorkspaceNotFound
 		}
 	}
-	err = client.do(ctx, http.MethodDelete, path+"?propagationPolicy=Background", nil, nil)
+	// The UID precondition makes the delete hit exactly the claim checked
+	// above, not one recreated under the same name in between.
+	opts := map[string]any{
+		"apiVersion":        "v1",
+		"kind":              "DeleteOptions",
+		"propagationPolicy": "Background",
+		"preconditions":     map[string]any{"uid": c.Metadata.UID},
+	}
+	err = client.do(ctx, http.MethodDelete, path, opts, nil)
+	if IsConflict(err) {
+		return ErrWorkspaceNotFound
+	}
 	if IsNotFound(err) {
 		return ErrWorkspaceNotFound
 	}

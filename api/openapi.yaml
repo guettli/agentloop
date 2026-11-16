@@ -2144,6 +2144,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
     post:
@@ -2180,12 +2182,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: The loop's workspace pool is not set up yet (it is written on the loop's next tick).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
 
@@ -2217,6 +2227,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
 
@@ -2478,8 +2490,15 @@ components:
             $ref: "#/components/schemas/Error"
     WorkspacesUnavailable:
       description: |
-        IDE workspaces are not enabled on this daemon (`--workspace-templates`),
-        or the cluster's agent-sandbox API could not be reached.
+        IDE workspaces are not enabled on this daemon (`--workspace-templates`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WorkspacesBackendError:
+      description: |
+        The cluster's agent-sandbox API failed; the details are in the daemon
+        log.
       content:
         application/json:
           schema:

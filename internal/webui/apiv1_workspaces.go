@@ -21,6 +21,10 @@ type WorkspaceManager interface {
 	Delete(ctx context.Context, loop, name string) error
 }
 
+// workspaceBackendError answers a failed agent-sandbox call; the details
+// (API paths, namespace, server messages) go to the daemon log only.
+const workspaceBackendError = "the cluster's agent-sandbox API failed; see the daemon log"
+
 // ListRepoWorkspaces lists the repo's loop's workspaces.
 func (h *apiHandler) ListRepoWorkspaces(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
 	if !h.workspaceRepo(w, r, name) {
@@ -29,7 +33,7 @@ func (h *apiHandler) ListRepoWorkspaces(w http.ResponseWriter, r *http.Request, 
 	list, err := h.s.cfg.Workspaces.List(r.Context(), name)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "list workspaces", "component", "webui", "repo", name, "err", err)
-		writeJSONError(w, http.StatusServiceUnavailable, "could not list workspaces: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
 		return
 	}
 	out := make([]apiv1.Workspace, 0, len(list))
@@ -59,9 +63,13 @@ func (h *apiHandler) CreateRepoWorkspace(w http.ResponseWriter, r *http.Request,
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if errors.Is(err, k8s.ErrWorkspacesNotReady) {
+		writeJSONError(w, http.StatusConflict, "the loop's workspace pool is not set up yet; try again after the loop's next tick")
+		return
+	}
 	if err != nil {
 		slog.ErrorContext(r.Context(), "create workspace", "component", "webui", "repo", name, "err", err)
-		writeJSONError(w, http.StatusServiceUnavailable, "could not create workspace: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
 		return
 	}
 	slog.InfoContext(r.Context(), "workspace created", "component", "webui", "repo", name, "workspace", ws.Name, "branch", branch, "owner", user)
@@ -80,7 +88,7 @@ func (h *apiHandler) DeleteRepoWorkspace(w http.ResponseWriter, r *http.Request,
 	}
 	if err != nil {
 		slog.ErrorContext(r.Context(), "delete workspace", "component", "webui", "repo", name, "workspace", workspace, "err", err)
-		writeJSONError(w, http.StatusServiceUnavailable, "could not delete workspace: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
 		return
 	}
 	user, _ := h.s.authenticatedUser(r)

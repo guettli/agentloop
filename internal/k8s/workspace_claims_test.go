@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +24,7 @@ type fakeClaimAPI struct {
 	requests []string
 	selector string
 	pods     map[string]map[string]any
+	noPool   bool
 }
 
 const testClaims = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxclaims"
@@ -42,6 +46,12 @@ func (f *fakeClaimAPI) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(p)
+		case strings.Contains(r.URL.Path, "/sandboxwarmpools/"):
+			if f.noPool {
+				notFound()
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
 		case strings.Contains(r.URL.Path, "/sandboxtemplates/"):
 			if f.template == nil {
 				notFound()
@@ -72,6 +82,19 @@ func (f *fakeClaimAPI) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			if r.Method == http.MethodDelete {
+				var opts struct {
+					Preconditions struct {
+						UID string `json:"uid"`
+					} `json:"preconditions"`
+				}
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &opts)
+				uid, _ := c["metadata"].(map[string]any)["uid"].(string)
+				if opts.Preconditions.UID != uid {
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write([]byte(`{"kind":"Status","code":409,"reason":"Conflict"}`))
+					return
+				}
 				delete(f.claims, name)
 			}
 			_ = json.NewEncoder(w).Encode(c)
@@ -146,7 +169,7 @@ func TestListAndDeleteWorkspaces(t *testing.T) {
 	ctx := context.Background()
 	f.claims["ws-acme-aaaaaa"] = map[string]any{
 		"metadata": map[string]any{
-			"name": "ws-acme-aaaaaa", "creationTimestamp": "2026-11-16T19:00:00Z",
+			"name": "ws-acme-aaaaaa", "uid": "uid-a", "creationTimestamp": "2026-11-16T19:00:00Z",
 			"labels":      workspaceClaimLabels("acme"),
 			"annotations": map[string]any{workspaceOwnerAnnotation: "alice", workspaceBranchAnnotation: ""},
 		},
@@ -227,5 +250,80 @@ func TestValidBranch(t *testing.T) {
 		if ValidBranch(b) {
 			t.Errorf("ValidBranch(%q) = true", b)
 		}
+	}
+}
+
+func TestCreateWorkspaceWithoutPool(t *testing.T) {
+	f, c := newFakeClaimAPI(t, true)
+	f.noPool = true
+	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", "", "alice"); !errors.Is(err, ErrWorkspacesNotReady) {
+		t.Fatalf("err = %v, want ErrWorkspacesNotReady", err)
+	}
+	if len(f.claims) != 0 {
+		t.Errorf("claim created without a pool: %v", f.claims)
+	}
+}
+
+// TestDeleteWorkspaceUIDPrecondition: a claim replaced between the label
+// check and the delete is not deleted.
+func TestDeleteWorkspaceUIDPrecondition(t *testing.T) {
+	f, _ := newFakeClaimAPI(t, true)
+	f.claims["ws-acme-dddddd"] = map[string]any{"metadata": map[string]any{"name": "ws-acme-dddddd", "uid": "new", "labels": workspaceClaimLabels("acme")}}
+	// Simulate the swap: the GET sees uid "old", the DELETE meets uid "new".
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "ws-acme-dddddd", "uid": "old", "labels": workspaceClaimLabels("acme")}})
+			return
+		}
+		f.handler(t)(w, r)
+	}))
+	defer ts.Close()
+	if err := DeleteWorkspace(context.Background(), newTestClient(t, ts.URL), "agentloop", "acme", "ws-acme-dddddd"); !errors.Is(err, ErrWorkspaceNotFound) {
+		t.Fatalf("err = %v, want ErrWorkspaceNotFound", err)
+	}
+	if _, ok := f.claims["ws-acme-dddddd"]; !ok {
+		t.Error("the replaced claim was deleted")
+	}
+}
+
+// TestWorkspaceCloneCommand runs the workspace's clone command under sh with
+// git stubbed out: the default branch, a chosen branch, and a hostile value
+// that must reach git as one literal argument.
+func TestWorkspaceCloneCommand(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script string
+	for _, raw := range spec["initContainers"].([]any) {
+		if c := raw.(map[string]any); c["name"] == "clone-repo" {
+			script = stringSlice(c["command"])[2]
+		}
+	}
+	if script == "" {
+		t.Fatal("no clone-repo command")
+	}
+	marker := filepath.Join(t.TempDir(), "pwned")
+	for _, tc := range []struct{ value, want string }{
+		{"", "--branch|main|"},
+		{"feature/x", "--branch|feature/x|"},
+		{"x; touch " + marker + " $(touch " + marker + ")", "--branch|x; touch " + marker + " $(touch " + marker + ")|"},
+	} {
+		cmd := exec.Command("/bin/sh", "-c", `git() { for a in "$@"; do printf '%s|' "$a"; done; }; `+script)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		if tc.value != "" {
+			cmd.Env = append(cmd.Env, WorkspaceBranchEnv+"="+tc.value)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%q: %v %s", tc.value, err, out)
+		}
+		if !strings.Contains(string(out), tc.want) {
+			t.Errorf("%q: git got %s, want %s", tc.value, out, tc.want)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a branch value ran a command")
 	}
 }

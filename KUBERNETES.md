@@ -843,7 +843,10 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
 - **Branch.** The template's `clone-repo` init container clones
   `${AGENTLOOP_WORKSPACE_BRANCH:-<base branch>}`; a claim for another branch
   sets that variable on `clone-repo` (the template allows claims to set env
-  vars, `envVarsInjectionPolicy: Overrides`; only agentloop creates claims).
+  vars, `envVarsInjectionPolicy: Overrides`). `Overrides` lets a claim set
+  or replace any env var of any container in the workspace Pod, so only the
+  daemon's ServiceAccount may create SandboxClaims in its namespace: grant
+  `sandboxclaims` create to no one else there.
   Branch names are checked against a conservative subset of git's rules. The
   environment is the loop's prebuilt image, built from the base branch's
   `.devcontainer/`, whatever branch is checked out.
@@ -851,7 +854,12 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
   While it is not, a container stuck in its Pod is reported instead of the
   controller's generic reason, e.g. `clone-repo: CrashLoopBackOff` with
   `fatal: Remote branch … not found`.
-- **Stop** deletes the claim, so the Pod and everything not pushed is gone.
+- **Stop** deletes the claim (with a UID precondition, so it is exactly the
+  claim checked to be the loop's workspace), and the Pod and everything not
+  pushed is gone.
+- Creating a workspace before the loop's pool exists (the daemon writes it on
+  the loop's next tick) answers 409. A failed agent-sandbox call answers 502;
+  the details are in the daemon log. 503 means workspaces are not enabled.
 - Any signed-in user may create and stop workspaces; an API token needs the
   `act` scope (listing: `read`).
 

@@ -658,8 +658,8 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("changed Ensure: %v", err)
 	}
-	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl, "GET " + pool, "PUT " + pool}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("changed Ensure requests = %v, want %v", got, want)
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("changed Ensure requests = %v, want %v (the pool was written already)", got, want)
 	}
 	stored := api.objects[tpl]
 	img := stored["spec"].(map[string]any)["podTemplate"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["image"]
@@ -771,5 +771,48 @@ func TestWorkspaceSSHPortAndSetupScript(t *testing.T) {
 	}
 	if len(setup) != 1 || setup[0] != workspaceSetupScript+"; echo mine" {
 		t.Errorf("ENVBUILDER_SETUP_SCRIPT = %q, want ours then the template's", setup)
+	}
+}
+
+// TestWorkspaceTemplatesEnsurePoolFailure: a pool that cannot be written (no
+// RBAC yet) is retried on its own; the written template is not rewritten.
+func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
+	api := &fakeSandboxTemplateAPI{objects: map[string]map[string]any{}}
+	inner := api.handler(t)
+	denyPools := true
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if denyPools && strings.Contains(r.URL.Path, "/sandboxwarmpools") {
+			api.mu.Lock()
+			api.requests = append(api.requests, r.Method+" "+r.URL.Path)
+			api.mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":403,"reason":"Forbidden"}`))
+			return
+		}
+		inner(w, r)
+	}))
+	defer ts.Close()
+	d := &JobDispatcher{
+		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
+		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
+	}
+	w := NewWorkspaceTemplates()
+	ctx := context.Background()
+	if err := w.Ensure(ctx, d); err == nil {
+		t.Fatal("Ensure without pool RBAC: want an error")
+	}
+	api.takeRequests()
+	if err := w.Ensure(ctx, d); err == nil {
+		t.Fatal("second Ensure without pool RBAC: want an error")
+	}
+	for _, r := range api.takeRequests() {
+		if strings.Contains(r, "/sandboxtemplates") {
+			t.Errorf("template rewritten while only the pool failed: %s", r)
+		}
+	}
+	denyPools = false
+	if err := w.Ensure(ctx, d); err != nil {
+		t.Fatalf("Ensure once the pool may be written: %v", err)
 	}
 }

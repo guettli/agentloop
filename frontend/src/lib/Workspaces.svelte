@@ -16,35 +16,46 @@
   let stopping = $state<Record<string, boolean>>({});
   let confirmStop = $state<Workspace | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // generation identifies the current repo's polling loop: a response for an
+  // earlier repo, or one arriving after the tab closed, is dropped and does
+  // not schedule another poll.
+  let generation = 0;
+  let alive = true;
 
   function formatError(e: unknown): string {
     if (e instanceof ApiError) return e.message;
     return e instanceof Error ? e.message : String(e);
   }
 
-  async function load() {
+  async function load(gen: number) {
+    const forRepo = repo;
     try {
-      workspaces = await api.listRepoWorkspaces(repo);
+      const list = await api.listRepoWorkspaces(forRepo);
+      if (gen !== generation || !alive) return;
+      workspaces = list;
       error = null;
       unavailable = null;
     } catch (e) {
+      if (gen !== generation || !alive) return;
+      // 503: workspaces are not enabled on this daemon. Anything else (a
+      // cluster hiccup) is shown and retried.
       if (e instanceof ApiError && e.status === 503) {
         unavailable = e.message;
       } else {
         error = formatError(e);
       }
-    } finally {
-      loaded = true;
-      schedule();
     }
+    loaded = true;
+    schedule(gen);
   }
 
-  // Poll faster while a workspace is still starting.
-  function schedule() {
+  // Poll faster while a workspace is still starting, slower after an error.
+  function schedule(gen: number) {
     clearTimeout(timer);
-    if (unavailable) return;
+    if (gen !== generation || !alive || unavailable) return;
     const starting = workspaces.some((w) => !w.ready);
-    timer = setTimeout(load, starting ? 3000 : 15000);
+    const delay = error ? 30000 : starting ? 3000 : 15000;
+    timer = setTimeout(() => void load(gen), delay);
   }
 
   async function create(e: Event) {
@@ -55,7 +66,7 @@
       const ws = await api.createRepoWorkspace(repo, { branch: branch.trim() });
       workspaces = [ws, ...workspaces.filter((w) => w.name !== ws.name)];
       branch = "";
-      schedule();
+      schedule(generation);
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -88,11 +99,18 @@
 
   $effect(() => {
     void repo;
+    const gen = ++generation;
+    clearTimeout(timer);
     loaded = false;
     workspaces = [];
-    void load();
+    error = null;
+    unavailable = null;
+    void load(gen);
   });
-  onDestroy(() => clearTimeout(timer));
+  onDestroy(() => {
+    alive = false;
+    clearTimeout(timer);
+  });
 </script>
 
 <div class="card">

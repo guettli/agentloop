@@ -3683,11 +3683,20 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /**
-         * @description IDE workspaces are not enabled on this daemon (`--workspace-templates`),
-         *     or the cluster's agent-sandbox API could not be reached.
-         */
+        /** @description IDE workspaces are not enabled on this daemon (`--workspace-templates`). */
         WorkspacesUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description The cluster's agent-sandbox API failed; the details are in the daemon
+         *     log.
+         */
+        WorkspacesBackendError: {
             headers: {
                 [name: string]: unknown;
             };
@@ -5632,6 +5641,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            502: components["responses"]["WorkspacesBackendError"];
             503: components["responses"]["WorkspacesUnavailable"];
         };
     };
@@ -5675,6 +5685,16 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            /** @description The loop's workspace pool is not set up yet (it is written on the loop's next tick). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
             503: components["responses"]["WorkspacesUnavailable"];
         };
     };
@@ -5705,6 +5725,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            502: components["responses"]["WorkspacesBackendError"];
             503: components["responses"]["WorkspacesUnavailable"];
         };
     };

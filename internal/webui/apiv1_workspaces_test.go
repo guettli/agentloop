@@ -89,9 +89,25 @@ func TestAPIv1Workspaces(t *testing.T) {
 	if w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{"branch":"-x"}`); w.Code != http.StatusBadRequest {
 		t.Errorf("invalid branch: %d", w.Code)
 	}
-	fake.err = fmt.Errorf("apiserver down")
-	if w = authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo/workspaces", ""); w.Code != http.StatusServiceUnavailable {
-		t.Errorf("backend error: %d", w.Code)
+	fake.err = fmt.Errorf("%w: demo", k8s.ErrWorkspacesNotReady)
+	if w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`); w.Code != http.StatusConflict {
+		t.Errorf("no pool yet: %d", w.Code)
+	}
+	// A backend failure is 502 (503 means "not enabled" to the UI) and does
+	// not leak the cluster's internals.
+	fake.err = fmt.Errorf("k8s api 500: /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxclaims: etcd down")
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		target, body := "/api/v1/repos/demo/workspaces", `{}`
+		if m == http.MethodDelete {
+			target, body = target+"/x", ""
+		}
+		if m == http.MethodGet {
+			body = ""
+		}
+		w = authedAPI(t, s, m, target, body)
+		if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "namespaces/agentloop") {
+			t.Errorf("%s backend error: %d %s", m, w.Code, w.Body)
+		}
 	}
 
 	s.cfg.Workspaces = nil

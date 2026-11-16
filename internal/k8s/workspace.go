@@ -102,11 +102,12 @@ func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTem
 type WorkspaceTemplates struct {
 	mu      sync.Mutex
 	applied map[string][sha256.Size]byte
+	pools   map[string]bool // warm pools written since start
 }
 
 // NewWorkspaceTemplates returns an empty WorkspaceTemplates.
 func NewWorkspaceTemplates() *WorkspaceTemplates {
-	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}}
+	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, pools: map[string]bool{}}
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
@@ -127,22 +128,29 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 
 	w.mu.Lock()
 	unchanged := w.applied[key] == sum
+	poolDone := w.pools[key]
 	w.mu.Unlock()
-	if unchanged {
-		return nil
-	}
 
-	if err := applySandboxTemplate(ctx, d.Client, want); err != nil {
-		return err
+	if !unchanged {
+		if err := applySandboxTemplate(ctx, d.Client, want); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.applied[key] = sum
+		w.mu.Unlock()
 	}
-	// The pool workspaces are claimed from (#1516 B1). Written with the
-	// template, so a daemon restart or a template change also restores it.
-	if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName)); err != nil {
-		return err
+	// The pool workspaces are claimed from (#1516 B1), written once per
+	// daemon start and remembered on its own: its spec does not depend on the
+	// template's, and a pool that cannot be written (RBAC not yet granted)
+	// must not make every tick rewrite the template too.
+	if !poolDone {
+		if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName)); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.pools[key] = true
+		w.mu.Unlock()
 	}
-	w.mu.Lock()
-	w.applied[key] = sum
-	w.mu.Unlock()
 	return nil
 }
 
