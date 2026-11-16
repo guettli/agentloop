@@ -112,8 +112,11 @@ trace across the Pod boundary rather than two unrelated ones.
 
 Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
-read-only `agentloop_ro` user — isolation is ClickHouse row policies on the
-tenant resource attribute, not a private database. The full picture is in
+read-only `agentloop_ro` user. There is no private database: which rows that
+user sees is decided in ClickHouse. Row policies on the tenant resource
+attribute can scope it to its tenant; the reference deployment has none, so the
+CI viewer and `/explore` show every tenant's rows to anyone logged into the Web
+UI. The full picture is in
 [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
@@ -1029,7 +1032,7 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` scope it), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it; the reference deployment grants it all rows), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 

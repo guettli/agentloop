@@ -8,8 +8,8 @@
 // Configuration is the standard OTEL_* environment, read by the SDK itself:
 // OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (the gateway's bearer
 // or tenant JWT), OTEL_RESOURCE_ATTRIBUTES (the deployment already sets
-// tenant=agentloop here, which is what scopes an instance to its own rows in
-// the shared otelhouse ClickHouse).
+// tenant=agentloop here, which is what row policies in the shared otelhouse
+// ClickHouse, where configured, scope an instance's reads by).
 //
 // When AGENTLOOP_OTLP_TOKEN_FILE is set (see internal/otlpauth), the exporter
 // presents the file's contents as a bearer token on every request rather than
@@ -106,8 +106,9 @@ func Setup(ctx context.Context) (shutdown func(context.Context) error, err error
 	}
 
 	// WithFromEnv pulls in OTEL_RESOURCE_ATTRIBUTES, which is where the
-	// deployment sets tenant=agentloop — the attribute the otelhouse gateway's
-	// row policies key on. Merging rather than replacing keeps that working.
+	// deployment sets tenant=agentloop — the attribute ClickHouse row
+	// policies (where configured) key on. Merging rather than replacing keeps
+	// that working.
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
