@@ -1,0 +1,6 @@
+{
+  "id": "agentloop-sshd",
+  "version": "1.0.0",
+  "name": "agentloop sshd",
+  "description": "OpenSSH server for agentloop IDE workspaces, started as the remote user on port 2222 by agentloop-sshd (agentloop#1516 A4). Added by agentloop's devcontainer prebuild; not part of the repo."
+}

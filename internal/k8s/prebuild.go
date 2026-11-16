@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/devcontainersshd"
 	"github.com/guettli/agentloop/internal/envbuilderrun"
 )
 
@@ -196,7 +197,7 @@ var _ agent.DevcontainerPreparer = (*JobDispatcher)(nil)
 // content key and every dispatcher setting that changes what envbuilder
 // produces (including the template's own ENVBUILDER_* and KANIKO_* env).
 func (d *JobDispatcher) prebuildBase(contentKey string) string {
-	parts := []string{contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage}
+	parts := []string{contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage, "sshd " + devcontainersshd.Version()}
 	parts = append(parts, templateBuildEnv(d.Template)...)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])[:20]
@@ -650,6 +651,9 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	if err := prepareBuildContainer(spec, env.AgentloopBinary); err != nil {
 		return nil, err
 	}
+	if err := addSSHDInit(spec, env.AgentloopBinary); err != nil {
+		return nil, err
+	}
 	spec["restartPolicy"] = "Never"
 	spec["automountServiceAccountToken"] = false
 	backoff := int32(0)
@@ -700,6 +704,64 @@ func prepareBuildContainer(spec PodSpec, binary string) error {
 	build["command"] = append([]string{binary, envbuilderrun.Command, "--"}, argv...)
 	delete(build, "args")
 	spec["containers"] = []any{build}
+	return nil
+}
+
+// sshdInitContainer is the prebuild's init container that adds the
+// agentloop-sshd feature to the clone (#1516 A4).
+const sshdInitContainer = "devcontainer-sshd"
+
+// addSSHDInit appends, after clone-repo, the init container that adds the
+// agentloop-sshd feature to the cloned devcontainer, so the prebuilt image
+// carries sshd for IDE workspaces (package devcontainersshd). It runs binary
+// (the injected agentloop) in clone-repo's image with clone-repo's mounts, so
+// it may write the checkout, and gets the build container's
+// ENVBUILDER_DEVCONTAINER_DIR / _JSON_PATH / ENVBUILDER_DOCKERFILE_PATH (and
+// envFrom) to find the same devcontainer.json envbuilder builds, or to see that
+// it builds none. Without clone-repo (no RunStore clone: envbuilder clones
+// by itself) there is no checkout to add it to; the image is built without
+// sshd, and workspaces on it run without one.
+func addSSHDInit(spec PodSpec, binary string) error {
+	inits, _ := spec["initContainers"].([]any)
+	var clone map[string]any
+	for _, raw := range inits {
+		if c, _ := raw.(map[string]any); c != nil && c["name"] == "clone-repo" {
+			clone = c
+		}
+	}
+	if clone == nil {
+		return nil
+	}
+	init := map[string]any{
+		"name":                     sshdInitContainer,
+		"image":                    clone["image"],
+		"command":                  []string{binary, devcontainersshd.Command, workspaceCloneDir},
+		"volumeMounts":             clone["volumeMounts"],
+		"terminationMessagePolicy": "FallbackToLogsOnError",
+	}
+	if sc, ok := clone["securityContext"]; ok {
+		init["securityContext"] = sc
+	}
+	containers, _ := spec["containers"].([]any)
+	build, _ := containers[0].(map[string]any)
+	envs, _ := build["env"].([]any)
+	var pass []any
+	for _, raw := range envs {
+		e, _ := raw.(map[string]any)
+		switch e["name"] {
+		case "ENVBUILDER_DEVCONTAINER_DIR", "ENVBUILDER_DEVCONTAINER_JSON_PATH", "ENVBUILDER_DOCKERFILE_PATH":
+			pass = append(pass, e)
+		}
+	}
+	if len(pass) > 0 {
+		init["env"] = pass
+	}
+	// The same settings may come from the build container's envFrom (the
+	// workspace environment keeps only ConfigMaps there).
+	if envFrom, ok := build["envFrom"]; ok {
+		init["envFrom"] = envFrom
+	}
+	spec["initContainers"] = append(inits, init)
 	return nil
 }
 
