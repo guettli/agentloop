@@ -111,7 +111,7 @@ func newServeCmd() *cobra.Command {
 				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
 			}
 
-			// The query workbench reads through the same tenant-scoped DSN.
+			// The query workbench reads through the same DSN (see openExplore).
 			var exploreHandler http.Handler
 			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
 				explorer, err := openExplore(cmd.Context(), dsn, resolvedData)

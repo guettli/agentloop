@@ -165,7 +165,7 @@ kubectl -n agentloop create secret generic agentloop-worker-env \
 | `VICTORIAMETRICS_URL` | metrics | Prometheus HTTP API, no auth. Reuses the name the daemon reads. |
 | `PARCA_ADDR` | CPU profiles | Parca ConnectRPC address (`host:port`), plaintext, no auth. |
 | `OTEL_CLICKHOUSE_HOST` / `_PORT` | logs + traces | ClickHouse native protocol (port 9000). |
-| `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs + traces | A read-only user, **distinct** from the daemon's tenant-scoped `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
+| `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs + traces | A read-only user, **distinct** from the daemon's `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
 | `OTEL_CLICKHOUSE_DATABASE` | logs + traces | Usually `otel` (the `otel_logs` / `otel_traces` tables). |
 
 Endpoints above are the `tc` cluster's WireGuard-reachable host (`10.0.0.10`);
