@@ -24,10 +24,11 @@
         "containers": [
           {
             "args": [
-              "infinity"
+              "-c",
+              "if [ -x /usr/local/bin/agentloop-sshd ]; then /usr/local/bin/agentloop-sshd; echo \"agentloop-sshd exited with $?; keeping the workspace up\" \u003e\u00262; else echo \"no /usr/local/bin/agentloop-sshd in this image (not a prebuilt devcontainer image); keeping the workspace up without sshd\" \u003e\u00262; fi; exec sleep infinity"
             ],
             "command": [
-              "sleep"
+              "sh"
             ],
             "env": [
               {
@@ -56,6 +57,13 @@
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "worker",
+            "ports": [
+              {
+                "containerPort": 2222,
+                "name": "ssh",
+                "protocol": "TCP"
+              }
+            ],
             "terminationMessagePolicy": "FallbackToLogsOnError",
             "volumeMounts": [
               {

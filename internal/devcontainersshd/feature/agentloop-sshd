@@ -1,0 +1,64 @@
+#!/bin/sh
+# agentloop-sshd: runs OpenSSH's sshd in the foreground as the calling user,
+# no root needed (agentloop#1516 A4). Installed by agentloop's devcontainer
+# prebuild; an IDE workspace runs it as its main process.
+#
+# Port: $AGENTLOOP_SSHD_PORT, default 2222. Keys: $HOME/.ssh/authorized_keys,
+# with HOME as this script sees it (a workspace's /data/home), not the home in
+# /etc/passwd that sshd would use. The host key is generated on first start
+# under $AGENTLOOP_SSHD_DIR (default $HOME/.agentloop-sshd) and kept as long
+# as HOME is.
+#
+# Sessions get this script's environment (HOME, PATH, GOCACHE, ...), so a
+# developer's shell sees what the agent sees; sshd would otherwise start them
+# with a bare environment from /etc/passwd. A login shell's profile may still
+# reset some of it (Debian's /etc/profile sets PATH).
+#
+# Public key login only; sftp is sshd's internal-sftp. StrictModes is off: HOME
+# may be a volume the user does not own, and the container has a single user.
+set -eu
+
+port="${AGENTLOOP_SSHD_PORT:-2222}"
+dir="${AGENTLOOP_SSHD_DIR:-$HOME/.agentloop-sshd}"
+mkdir -p "$dir" "$HOME/.ssh"
+# Best effort: ~/.ssh may have been made by someone else (StrictModes is off).
+chmod 700 "$dir" "$HOME/.ssh" 2>/dev/null || true
+key="$dir/ssh_host_ed25519_key"
+if [ ! -f "$key" ]; then
+	ssh-keygen -q -t ed25519 -N '' -C agentloop-sshd -f "$key"
+fi
+
+# One SetEnv line with every variable whose value sshd_config can carry in
+# double quotes; per-process ones are left out.
+setenv=$(env | awk '
+	/^[A-Za-z_][A-Za-z0-9_]*=/ {
+		name = substr($0, 1, index($0, "=") - 1)
+		if (name ~ /^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM|AGENTLOOP_SSHD_.*)$/) next
+		if ($0 ~ /["\\]/) next
+		printf " \"%s\"", $0
+	}')
+
+config="$dir/sshd_config"
+cat >"$config" <<EOF
+Port $port
+HostKey $key
+PidFile none
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile $HOME/.ssh/authorized_keys
+StrictModes no
+AllowTcpForwarding yes
+X11Forwarding no
+PrintMotd no
+Subsystem sftp internal-sftp
+EOF
+if [ -n "$setenv" ]; then
+	echo "SetEnv$setenv" >>"$config"
+fi
+
+sshd=/usr/sbin/sshd
+if [ ! -x "$sshd" ]; then
+	sshd="$(command -v sshd)"
+fi
+exec "$sshd" -D -e -f "$config"

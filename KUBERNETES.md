@@ -748,9 +748,11 @@ issues (#1516).
 The workspace Pod differs from a worker Pod in exactly these fields, and a test
 (`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
 
-- **The main process** is `sleep infinity` instead of `agentloop run-issue …`
-  (in devcontainer mode, the envbuilder init script). `restartPolicy` is
-  `Always`.
+- **The main process** is the image's sshd (`/usr/local/bin/agentloop-sshd`,
+  see "SSH in prebuilt images" below) instead of `agentloop run-issue …` (in
+  devcontainer mode, the envbuilder init script). An image without it, or an
+  sshd that exits, leaves the container up on `sleep infinity`.
+  `restartPolicy` is `Always`, and the container declares port `ssh` (2222).
 - **Nothing that belongs to one agent run:** no `AGENTLOOP_ISSUE_*` env vars,
   no issue-level Secrets, no worker `terminationGracePeriodSeconds`. Paths are
   under `/data/workspace`.
@@ -839,7 +841,8 @@ result (#1516, A3):
    `..` path segment (`".."`, `"../x"`, `"./.."`), it holds a symlink, or a
    JSON file is too large to inspect.
 2. The daemon adds the envbuilder image, the cache repo, the fallback image,
-   the template's `ENVBUILDER_*` / `KANIKO_*` env and the ISO week. The week
+   the template's `ENVBUILDER_*` / `KANIKO_*` env, the version of the sshd
+   feature (below) and the ISO week. The week
    means base images and devcontainer features are refreshed weekly, as the
    layer cache's 7-day expiry did before. While the new week's image is being
    built, workers keep running last week's image of the same devcontainer.
@@ -851,7 +854,8 @@ result (#1516, A3):
    worker builds with envbuilder as before; nothing waits for a prebuild. Each
    loop runs one prebuild at a time: while an older key's Job is still running,
    the new one waits, and finished Jobs of old keys are deleted.
-   - **The Job:** it clones exactly the keyed commit. Its one container,
+   - **The Job:** it clones exactly the keyed commit, and the init container
+     `devcontainer-sshd` adds the sshd feature to that clone (below). Its one container,
      `build`, runs envbuilder with `ENVBUILDER_PUSH_IMAGE` under
      `agentloop envbuilder-build`, which ends the log with the pushed image
      (`ENVBUILDER_CACHED_IMAGE=<repo>@<digest>`, on stderr after envbuilder's
@@ -885,6 +889,37 @@ RunStore token, to clone private repos. Repo code runs in it (Dockerfile `RUN`
 steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
 that needs a Secret fails the prebuild, and workers then keep building with
 envbuilder.
+
+#### SSH in prebuilt images
+
+Every prebuilt image also carries an OpenSSH server for IDE workspaces
+(#1516, A4); workers run the same image and never start it. The prebuild's
+`devcontainer-sshd` init container (`agentloop devcontainer-sshd`) writes the
+local devcontainer feature `agentloop-sshd` next to the repo's
+`devcontainer.json` (found as envbuilder finds it, honouring
+`ENVBUILDER_DEVCONTAINER_DIR` / `_JSON_PATH`) and adds it to its `features`.
+The clone is the prebuild's own, so the repo is not changed. The feature
+(`internal/devcontainersshd/feature/`):
+
+- installs `openssh-server` (apt, apk, dnf, microdnf or yum) and removes the
+  host keys the package generated;
+- unlocks the remote user's account (`!` → `*` in `/etc/shadow`): sshd refuses
+  key logins to a locked account;
+- removes the `tty` group: an unprivileged sshd hands the pty to that group
+  and fails with `chown(/dev/pts/N, uid, 5): Operation not permitted`;
+- installs `/usr/local/bin/agentloop-sshd`.
+
+`agentloop-sshd` runs sshd in the foreground as the calling user, no root
+needed, on `$AGENTLOOP_SSHD_PORT` (2222): public keys only, from
+`$HOME/.ssh/authorized_keys` (the workspace's `HOME`, `/data/home`, not the
+home in `/etc/passwd`); a per-workspace host key under
+`$HOME/.agentloop-sshd/`; sftp via `internal-sftp`; TCP forwarding on. Sessions
+get the container's environment (`SetEnv`), so a developer's shell has the
+agent's `HOME`, `PATH`, `GOCACHE` and so on.
+
+Nothing puts keys into `authorized_keys` yet; that comes with the SSH gateway
+(#1516, B2). Without a RunStore clone (envbuilder clones by itself) there is no
+checkout to add the feature to, and the image has no sshd.
 
 Flags:
 

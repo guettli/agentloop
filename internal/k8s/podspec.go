@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/devcontainersshd"
 )
 
 // podEnv is the environment a loop's Pods run in: everything that is the same
@@ -133,9 +134,18 @@ func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.Star
 // Pod's own /data volume.
 const workspaceCloneDir = "/data/workspace"
 
-// workspaceArgv keeps a workspace Pod's main container alive for a developer
-// to attach to. Its own sshd replaces it in step A4 of #1516.
-func workspaceArgv() []string { return []string{"sleep", "infinity"} }
+// workspaceArgv is a workspace Pod's main process: the image's sshd for the
+// developer's IDE (#1516 A4), run as the devcontainer's user by
+// devcontainersshd.Launcher, which every prebuilt devcontainer image has.
+// Without it (an image envbuilder built at runtime, or no devcontainer), and
+// should sshd exit, the container stays up for `kubectl exec`.
+func workspaceArgv() []string {
+	return []string{"sh", "-c", fmt.Sprintf(
+		`if [ -x %[1]s ]; then %[1]s; echo "agentloop-sshd exited with $?; keeping the workspace up" >&2; `+
+			`else echo "no %[1]s in this image (not a prebuilt devcontainer image); keeping the workspace up without sshd" >&2; fi; `+
+			`exec sleep infinity`,
+		devcontainersshd.Launcher)}
+}
 
 // workspaceRun is an IDE workspace of the loop's repo. It is the worker Pod
 // minus everything that belongs to one agent run: no run-issue command, no
@@ -481,5 +491,16 @@ func buildWorkspacePodSpec(ctx context.Context, env podEnv) (PodSpec, error) {
 	}
 	podSpec["automountServiceAccountToken"] = false
 	podSpec["restartPolicy"] = "Always"
+	if containers, _ := podSpec["containers"].([]any); len(containers) > 0 {
+		if c0, _ := containers[0].(map[string]any); c0 != nil {
+			ports, _ := c0["ports"].([]any)
+			c0["ports"] = append(ports, map[string]any{
+				"name": workspaceSSHPortName, "containerPort": int64(devcontainersshd.Port), "protocol": "TCP",
+			})
+		}
+	}
 	return podSpec, nil
 }
+
+// workspaceSSHPortName names the workspace container's sshd port.
+const workspaceSSHPortName = "ssh"
