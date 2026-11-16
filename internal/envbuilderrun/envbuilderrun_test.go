@@ -3,8 +3,10 @@ package envbuilderrun
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -28,7 +30,15 @@ func (s *syncBuffer) String() string {
 }
 
 // pushLines is envbuilder 1.3.0's push stage, as logged in prod.
-const pushLines = `echo '#2: 🏗️ Pushing image...'; echo '#2: Pushed r@sha256:1'; echo '#2: 🏗️ Pushed image! [5.19s]'`
+const pushLines = `echo '#2: 🏗️ Pushing image...'; echo '#2: Pushing image to r.example:5000/repo'; echo '#2: Pushed ` + pushedRef + `'; echo '#2: 🏗️ Pushed image! [5.19s]'`
+
+const pushedRef = "r.example:5000/repo@sha256:38b8fc277c5ee5ca9a0b6c40a8026d118ac768fa03b87604c0cdd6f3aeea73c2"
+
+// lastLine is the output's last non-empty line.
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	return lines[len(lines)-1]
+}
 
 func run(t *testing.T, ctx context.Context, script string, grace time.Duration) (int, string, time.Duration) {
 	t.Helper()
@@ -74,6 +84,43 @@ func TestRunKillsHangAfterPush(t *testing.T) {
 	}
 	if !strings.Contains(out, "killing it and reporting success") {
 		t.Fatalf("no kill notice in output: %q", out)
+	}
+	if got := lastLine(out); got != ImagePrefix+pushedRef {
+		t.Fatalf("last line = %q, want the pushed image", got)
+	}
+}
+
+func TestRunPrintsPushedImageLast(t *testing.T) {
+	code, out, _ := run(t, context.Background(), pushLines+"; echo '=== No postCreateCommand script specified'", time.Minute)
+	if code != 0 || lastLine(out) != ImagePrefix+pushedRef {
+		t.Fatalf("code %d, last line %q", code, lastLine(out))
+	}
+}
+
+func TestRunNoImageLineWithoutPush(t *testing.T) {
+	_, out, _ := run(t, context.Background(), "echo '#2: Pushed "+pushedRef+"'; exit 0", time.Minute)
+	if strings.Contains(out, ImagePrefix) {
+		t.Fatalf("image line without a push stage: %q", out)
+	}
+}
+
+func TestRunExitsWhenKillIsRefused(t *testing.T) {
+	// AppArmor on p16 refuses signals between container processes; Run must
+	// not wait for a child it could not kill.
+	var out syncBuffer
+	start := time.Now()
+	code, err := Run(context.Background(), []string{"sh", "-c", pushLines + "; exec sleep 30"}, Options{
+		Stdout: &out, Stderr: &out, Grace: 100 * time.Millisecond,
+		kill: func(*os.Process) error { return syscall.EPERM },
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("code %d err %v", code, err)
+	}
+	if d := time.Since(start); d > waitDelay+20*time.Second {
+		t.Fatalf("Run took %s", d)
+	}
+	if !strings.Contains(out.String(), "operation not permitted") || lastLine(out.String()) != ImagePrefix+pushedRef {
+		t.Fatalf("output %q", out.String())
 	}
 }
 

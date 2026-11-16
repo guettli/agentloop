@@ -848,10 +848,16 @@ result (#1516, A3):
    worker builds with envbuilder as before; nothing waits for a prebuild. Each
    loop runs one prebuild at a time: while an older key's Job is still running,
    the new one waits, and finished Jobs of old keys are deleted.
-   - **The Job:** it clones exactly the keyed commit. Its `build` init container
-     builds and pushes the image, then its `probe` container prints the image's
-     digest (`ENVBUILDER_GET_CACHED_IMAGE`).
-   - **When it finishes:** the daemon reads that line from the Pod log (only an
+   - **The Job:** it clones exactly the keyed commit. Its one container,
+     `build`, runs envbuilder with `ENVBUILDER_PUSH_IMAGE` under
+     `agentloop envbuilder-build`, which ends the log with the pushed image
+     (`ENVBUILDER_CACHED_IMAGE=<repo>@<digest>`). envbuilder's own cache probe
+     (`ENVBUILDER_GET_CACHED_IMAGE`) is not used: it reassembles the image from
+     cached layers and can name a digest that was never pushed. The supervisor
+     also ends the step once the push succeeded when envbuilder then hangs, as
+     it does on nodes where AppArmor blocks signals inside a container (see
+     package `internal/envbuilderrun`).
+   - **When it finishes:** the daemon reads the log's last line (only an
      image in the cache repo is accepted) and records the digest in
      `<data dir>/prebuilt-devcontainer-images.json`. That record is what the
      daemon trusts. It also tags the digest `prebuilt-<loop>-<key>`, but only
