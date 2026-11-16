@@ -450,6 +450,11 @@ func TestPrebuildsLifecycle(t *testing.T) {
 		t.Fatalf("after the tag moved: image %q, want the recorded %q", img, want)
 	}
 
+	// Daemon restart: the workspace template has its image before any
+	// worker ran (it is written before the tick's UseDevcontainer).
+	if got := newPrebuilds().Latest("acme"); got != want {
+		t.Fatalf("Latest after restart = %q, want %q", got, want)
+	}
 	// Daemon restart: the state file has the image, nothing is built.
 	if img := use(newDispatcher(newPrebuilds())); img != want || api.created != 1 {
 		t.Fatalf("after restart: image %q, created %d", img, api.created)
