@@ -1189,6 +1189,56 @@ export interface paths {
         patch: operations["updateRepoWebhook"];
         trace?: never;
     };
+    "/api/v1/repos/{name}/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the repo's IDE workspaces.
+         * @description Every IDE workspace of the repo's loop (an agent-sandbox SandboxClaim
+         *     agentloop created, #1516 B1), newest first, with its readiness.
+         */
+        get: operations["listRepoWorkspaces"];
+        put?: never;
+        /**
+         * Create an IDE workspace for the repo.
+         * @description Claims a new workspace from the loop's SandboxWarmPool. It starts
+         *     with the loop's worker environment and a checkout of `branch` (the
+         *     loop's base branch when empty; a branch needs a devcontainer loop,
+         *     whose workspaces clone the repo). Readiness follows in
+         *     `listRepoWorkspaces`.
+         */
+        post: operations["createRepoWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/workspaces/{workspace}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Stop and remove an IDE workspace.
+         * @description Deletes the workspace's SandboxClaim; the Sandbox and its Pod go with
+         *     it. Everything in the workspace that was not pushed is lost.
+         */
+        delete: operations["deleteRepoWorkspace"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}/prompts": {
         parameters: {
             query?: never;
@@ -1534,6 +1584,30 @@ export interface components {
              *     tool a prompt's `tool:` names.
              */
             acpxConfig: string;
+        };
+        /** @description An IDE workspace of a repo's loop (#1516 B1). */
+        Workspace: {
+            /** @description Workspace name, unique in the namespace. */
+            name: string;
+            /** @description Checked-out branch; empty for the loop's base branch. */
+            branch: string;
+            /** @description User who created the workspace. */
+            owner: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** @description The workspace's Pod is running and ready. */
+            ready: boolean;
+            /** @description Short readiness reason from agent-sandbox (`Pending` before the controller reported). */
+            reason: string;
+            /** @description Readiness details from agent-sandbox. */
+            message: string;
+            /** @description Name of the Sandbox and its Pod; empty until created. */
+            sandbox: string;
+        };
+        /** @description Body of `POST /api/v1/repos/{name}/workspaces`. */
+        WorkspaceCreate: {
+            /** @description Branch to check out; empty or absent for the loop's base branch. */
+            branch?: string;
         };
         /**
          * @description Body of `PATCH /api/v1/repos/{name}/webhook`. The write path still
@@ -3609,6 +3683,27 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description IDE workspaces are not enabled on this daemon (`--workspace-templates`). */
+        WorkspacesUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description The cluster's agent-sandbox API failed; the details are in the daemon
+         *     log.
+         */
+        WorkspacesBackendError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /**
          * @description The daemon was not started with a `--config-db`, so the repo-config
          *     surface has no backing store to read or write. The body carries
@@ -5518,6 +5613,120 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    listRepoWorkspaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repo's workspaces. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Workspace"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    createRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceCreate"];
+            };
+        };
+        responses: {
+            /** @description The new workspace. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Workspace"];
+                };
+            };
+            /** @description The branch name is invalid, or the loop's workspaces have no checkout. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The loop's workspace pool is not set up yet (it is written on the loop's next tick). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    deleteRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
         };
     };
     listRepoPrompts: {

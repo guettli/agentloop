@@ -542,8 +542,9 @@ func TestWorkspaceTemplateGolden(t *testing.T) {
 	}
 }
 
-// fakeSandboxTemplateAPI is a minimal SandboxTemplate endpoint: it stores one
-// object per name, bumps resourceVersion on writes and records every request.
+// fakeSandboxTemplateAPI is a minimal endpoint for agent-sandbox objects: it
+// stores one object per path (collection + "/" + name), bumps resourceVersion
+// on writes and records every request.
 type fakeSandboxTemplateAPI struct {
 	mu       sync.Mutex
 	objects  map[string]map[string]any
@@ -556,8 +557,7 @@ func (f *fakeSandboxTemplateAPI) handler(t *testing.T) http.HandlerFunc {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
-		const prefix = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates"
-		name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, prefix), "/")
+		name := r.URL.Path
 		var body map[string]any
 		if r.Body != nil {
 			raw, _ := io.ReadAll(r.Body)
@@ -580,7 +580,7 @@ func (f *fakeSandboxTemplateAPI) handler(t *testing.T) http.HandlerFunc {
 			meta := body["metadata"].(map[string]any)
 			f.rv++
 			meta["resourceVersion"] = itoaRV(f.rv)
-			f.objects[meta["name"].(string)] = body
+			f.objects[r.URL.Path+"/"+meta["name"].(string)] = body
 			_ = json.NewEncoder(w).Encode(body)
 		case http.MethodPut:
 			cur, ok := f.objects[name]
@@ -631,14 +631,21 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	}
 	name := WorkspaceTemplateName("acme")
 	path := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates"
+	pools := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxwarmpools"
+	tpl := path + "/" + name
+	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
 	w := NewWorkspaceTemplates()
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
-	if got, want := api.takeRequests(), []string{"GET " + path + "/" + name, "POST " + path}; !reflect.DeepEqual(got, want) {
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "POST " + path, "GET " + pool, "POST " + pools}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first Ensure requests = %v, want %v", got, want)
+	}
+	poolSpec, _ := json.Marshal(api.objects[pool]["spec"])
+	if string(poolSpec) != `{"replicas":0,"sandboxTemplateRef":{"name":"`+name+`"}}` {
+		t.Errorf("warm pool spec = %s, want no replicas and the loop's template", poolSpec)
 	}
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
@@ -651,10 +658,10 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("changed Ensure: %v", err)
 	}
-	if got, want := api.takeRequests(), []string{"GET " + path + "/" + name, "PUT " + path + "/" + name}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("changed Ensure requests = %v, want %v", got, want)
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("changed Ensure requests = %v, want %v (the pool was written already)", got, want)
 	}
-	stored := api.objects[name]
+	stored := api.objects[tpl]
 	img := stored["spec"].(map[string]any)["podTemplate"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["image"]
 	if img != "ghcr.io/acme/dev:2" {
 		t.Errorf("stored template image = %v, want the updated ghcr.io/acme/dev:2", img)
@@ -662,7 +669,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 
 	// Another writer's metadata must survive our update.
 	api.mu.Lock()
-	meta := api.objects[name]["metadata"].(map[string]any)
+	meta := api.objects[tpl]["metadata"].(map[string]any)
 	meta["annotations"] = map[string]any{"example.com/owner": "someone-else"}
 	meta["finalizers"] = []any{"example.com/finalizer"}
 	meta["labels"].(map[string]any)["example.com/team"] = "ide"
@@ -671,10 +678,10 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
-	if got, want := api.takeRequests(), []string{"GET " + path + "/" + name, "PUT " + path + "/" + name}; !reflect.DeepEqual(got, want) {
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl, "GET " + pool, "PUT " + pool}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("after restart requests = %v, want %v", got, want)
 	}
-	meta = api.objects[name]["metadata"].(map[string]any)
+	meta = api.objects[tpl]["metadata"].(map[string]any)
 	if meta["annotations"].(map[string]any)["example.com/owner"] != "someone-else" {
 		t.Errorf("update dropped another writer's annotation: %v", meta)
 	}
@@ -764,5 +771,48 @@ func TestWorkspaceSSHPortAndSetupScript(t *testing.T) {
 	}
 	if len(setup) != 1 || setup[0] != workspaceSetupScript+"; echo mine" {
 		t.Errorf("ENVBUILDER_SETUP_SCRIPT = %q, want ours then the template's", setup)
+	}
+}
+
+// TestWorkspaceTemplatesEnsurePoolFailure: a pool that cannot be written (no
+// RBAC yet) is retried on its own; the written template is not rewritten.
+func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
+	api := &fakeSandboxTemplateAPI{objects: map[string]map[string]any{}}
+	inner := api.handler(t)
+	denyPools := true
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if denyPools && strings.Contains(r.URL.Path, "/sandboxwarmpools") {
+			api.mu.Lock()
+			api.requests = append(api.requests, r.Method+" "+r.URL.Path)
+			api.mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":403,"reason":"Forbidden"}`))
+			return
+		}
+		inner(w, r)
+	}))
+	defer ts.Close()
+	d := &JobDispatcher{
+		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
+		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
+	}
+	w := NewWorkspaceTemplates()
+	ctx := context.Background()
+	if err := w.Ensure(ctx, d); err == nil {
+		t.Fatal("Ensure without pool RBAC: want an error")
+	}
+	api.takeRequests()
+	if err := w.Ensure(ctx, d); err == nil {
+		t.Fatal("second Ensure without pool RBAC: want an error")
+	}
+	for _, r := range api.takeRequests() {
+		if strings.Contains(r, "/sandboxtemplates") {
+			t.Errorf("template rewritten while only the pool failed: %s", r)
+		}
+	}
+	denyPools = false
+	if err := w.Ensure(ctx, d); err != nil {
+		t.Fatalf("Ensure once the pool may be written: %v", err)
 	}
 }

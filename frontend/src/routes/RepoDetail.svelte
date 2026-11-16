@@ -10,6 +10,7 @@
   } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
   import PromptEditor from "./PromptEditor.svelte";
+  import Workspaces from "../lib/Workspaces.svelte";
 
   let { repo }: { repo: string } = $props();
 
@@ -20,7 +21,7 @@
 
   // Tab is UI-only for now; a deep-link URL (?tab=prompts) could be added later
   // but the issue only asks for a Prompts tab on the detail page.
-  let tab = $state<"config" | "prompts">("config");
+  let tab = $state<"config" | "prompts" | "workspaces">("config");
 
   // Prompt tab state — the list is loaded lazily the first time the tab opens
   // so the config-only workflow does not pay for a second fetch.
@@ -307,7 +308,7 @@
   }
 
   // openTab lazily loads the prompt list the first time the Prompts tab opens.
-  function openTab(name: "config" | "prompts") {
+  function openTab(name: "config" | "prompts" | "workspaces") {
     tab = name;
     if (name === "prompts" && !promptsLoaded && !promptsLoading) {
       void loadPrompts();
@@ -414,6 +415,14 @@
         aria-selected={tab === "prompts"}
         onclick={() => openTab("prompts")}
       >Prompts</button>
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        class:active={tab === "workspaces"}
+        aria-selected={tab === "workspaces"}
+        onclick={() => openTab("workspaces")}
+      >Workspaces</button>
     </div>
 
     {#if tab === "config"}
@@ -652,6 +661,8 @@
         </table>
       {/if}
     </div>
+    {:else if tab === "workspaces"}
+    <Workspaces {repo} />
     {/if}
   {/if}
 {/if}

@@ -197,6 +197,9 @@ type PodCondition struct {
 type ContainerStatus struct {
 	Name  string         `json:"name,omitempty"`
 	State ContainerState `json:"state,omitempty"`
+	// LastState is the previous run's state; a crash-looping container's
+	// termination message is there.
+	LastState ContainerState `json:"lastState,omitempty"`
 }
 
 // ContainerState mirrors the upstream discriminated union: at most one of

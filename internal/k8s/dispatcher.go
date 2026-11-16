@@ -1358,19 +1358,30 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
 	}
 	if grpc := run.Clone; grpc != nil {
+		branch := shellQuote(grpc.HeadBranch)
+		prefix := ""
+		if run.CloneBranchEnv != "" {
+			// branch=${VAR:-'main'} then "$branch": an assignment removes the
+			// default's quotes (inside "${...}" they would stay), and the
+			// variable's value is never re-parsed, so a claim's branch cannot
+			// inject a command.
+			prefix = fmt.Sprintf("branch=${%s:-%s} && ", run.CloneBranchEnv, shellQuote(grpc.HeadBranch))
+			branch = `"$branch"`
+		}
 		cloneCmd := fmt.Sprintf("git clone --branch %s -- %s %s",
-			shellQuote(grpc.HeadBranch),
+			branch,
 			shellQuote(grpc.RepoURL),
 			shellQuote(run.Spec.CloneDir),
 		)
 		if grpc.CredentialHelper != "" {
 			cloneCmd = fmt.Sprintf("git -c credential.helper= -c credential.helper=%s clone --branch %s -- %s %s",
 				shellQuote(grpc.CredentialHelper),
-				shellQuote(grpc.HeadBranch),
+				branch,
 				shellQuote(grpc.RepoURL),
 				shellQuote(run.Spec.CloneDir),
 			)
 		}
+		cloneCmd = prefix + cloneCmd
 		if run.CloneCommit != "" {
 			// Build exactly the commit the caller keyed the build on, not
 			// whatever the branch points at by the time this Pod starts.
