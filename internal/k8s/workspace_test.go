@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/devcontainersshd"
 )
 
 // workspaceTestTemplate is shaped like the production Job-template ConfigMap:
@@ -272,16 +273,22 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			case name == "ENVBUILDER_CACHE_REPO", name == "ENVBUILDER_PUSH_IMAGE", name == "ENVBUILDER_EXIT_ON_PUSH_FAILURE", name == "DOCKER_CONFIG":
 				continue
 			case name == "ENVBUILDER_INIT_SCRIPT":
-				e["value"] = "export HOME='/data/home'; exec 'sleep' 'infinity'"
+				e["value"] = "export HOME='/data/home'; exec " + shellJoin(workspaceArgv())
 			case name == "ENVBUILDER_WORKSPACE_FOLDER":
 				e["value"] = workspaceCloneDir
 			}
 			kept = append(kept, e)
 		}
-		c0["env"] = kept
+		// The sshd feature's root step (#1516 A4).
+		c0["env"] = append(kept, envVar("ENVBUILDER_SETUP_SCRIPT", workspaceSetupScript))
 	} else {
-		c0["command"] = []any{"sleep"}
-		c0["args"] = []any{"infinity"}
+		argv := workspaceArgv()
+		c0["command"] = []any{argv[0]}
+		var args []any
+		for _, a := range argv[1:] {
+			args = append(args, a)
+		}
+		c0["args"] = args
 		var kept []any
 		for _, raw := range c0["env"].([]any) {
 			name := raw.(map[string]any)["name"].(string)
@@ -347,6 +354,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			delete(ic, "command")
 		}
 	}
+	// The workspace's sshd port (#1516 A4).
+	ports, _ := c0["ports"].([]any)
+	c0["ports"] = append(ports, map[string]any{"name": workspaceSSHPortName, "containerPort": int64(devcontainersshd.Port), "protocol": "TCP"})
 	return spec
 }
 
@@ -451,7 +461,13 @@ func TestWorkspaceCarriesNoFleetCredentials(t *testing.T) {
 			}
 			forbidden := append([]string{"RUNSTORE_", "runstore-token", "hostPath", ghcrPullSecretName, "DOCKER_CONFIG"}, templateSecretNames...)
 			for _, f := range forbidden {
-				if strings.Contains(string(all), f) {
+				// A Secret name counts as a whole JSON string: "agentloop-ssh"
+				// must not match the workspace's agentloop-sshd launcher.
+				needle := f
+				if strings.HasPrefix(f, "agentloop-") {
+					needle = `"` + f + `"`
+				}
+				if strings.Contains(string(all), needle) {
 					t.Errorf("workspace PodSpec contains %q", f)
 				}
 			}
@@ -721,5 +737,32 @@ func TestDropHostAccessKeepsDefaultCapabilities(t *testing.T) {
 	}
 	if a := got("containers", 0); !reflect.DeepEqual(a, []any{"cap_chown", "CAP_SETUID", "Kill"}) {
 		t.Errorf("container add = %v, want [cap_chown CAP_SETUID Kill]", a)
+	}
+}
+
+// TestWorkspaceSSHPortAndSetupScript: the sshd port is declared once, also
+// when the template already has it, and the sshd root step runs before a
+// setup script the template already has (#1516 A4).
+func TestWorkspaceSSHPortAndSetupScript(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	c0 := env.Template["containers"].([]any)[0].(map[string]any)
+	c0["ports"] = []any{map[string]any{"name": "ssh", "containerPort": int64(2222)}}
+	c0["env"] = append(c0["env"].([]any), map[string]any{"name": "ENVBUILDER_SETUP_SCRIPT", "value": "echo mine"})
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := spec["containers"].([]any)[0].(map[string]any)
+	if ports := ws["ports"].([]any); len(ports) != 1 {
+		t.Errorf("ports = %v, want the template's one", ports)
+	}
+	var setup []string
+	for _, raw := range ws["env"].([]any) {
+		if e := raw.(map[string]any); e["name"] == "ENVBUILDER_SETUP_SCRIPT" {
+			setup = append(setup, e["value"].(string))
+		}
+	}
+	if len(setup) != 1 || setup[0] != workspaceSetupScript+"; echo mine" {
+		t.Errorf("ENVBUILDER_SETUP_SCRIPT = %q, want ours then the template's", setup)
 	}
 }
