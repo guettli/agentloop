@@ -848,15 +848,22 @@ result (#1516, A3):
    worker builds with envbuilder as before; nothing waits for a prebuild. Each
    loop runs one prebuild at a time: while an older key's Job is still running,
    the new one waits, and finished Jobs of old keys are deleted.
-   - **The Job:** it clones exactly the keyed commit. Its `build` init container
-     builds and pushes the image, then its `probe` container prints the image's
-     digest (`ENVBUILDER_GET_CACHED_IMAGE`).
-   - **When it finishes:** the daemon reads that line from the Pod log (only an
+   - **The Job:** it clones exactly the keyed commit. Its one container,
+     `build`, runs envbuilder with `ENVBUILDER_PUSH_IMAGE` under
+     `agentloop envbuilder-build`, which ends the log with the pushed image
+     (`ENVBUILDER_CACHED_IMAGE=<repo>@<digest>`, on stderr after envbuilder's
+     output). envbuilder's own cache probe
+     (`ENVBUILDER_GET_CACHED_IMAGE`) is not used: it reassembles the image from
+     cached layers and can name a digest that was never pushed. The supervisor
+     also ends the step once the push succeeded when envbuilder then hangs, as
+     it does on nodes where AppArmor blocks signals inside a container (see
+     package `internal/envbuilderrun`).
+   - **When it finishes:** the daemon reads the log's last `ENVBUILDER_CACHED_IMAGE=` line (only an
      image in the cache repo is accepted) and records the digest in
      `<data dir>/prebuilt-devcontainer-images.json`. That record is what the
      daemon trusts. It also tags the digest `prebuilt-<loop>-<key>`, but only
-     so a registry's garbage collector leaves the image alone (envbuilder
-     pushes untagged). The tag is never read back, because every
+     so a registry's garbage collector leaves the image alone (it has no tag
+     of its own; kaniko moves the repo's `:latest` with every push). The tag is never read back, because every
      devcontainer worker holds the push credential and could move it.
 5. Every 10 minutes the daemon checks that a recorded image is still in the
    registry. A deleted image is dropped and rebuilt instead of failing every
