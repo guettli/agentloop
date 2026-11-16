@@ -222,8 +222,9 @@ func newDaemonCmd() *cobra.Command {
 			// otelhouse gateway, which stamps the tenant from the verified
 			// JWT and writes them into otelhouse's shared ClickHouse with the
 			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
-			// agentloop_ro user (row policies on ResourceAttributes['tenant']
-			// do the isolation). ClickHouse is a soft dependency (issue #1036):
+			// agentloop_ro user. Which rows that user sees is decided in
+			// ClickHouse (row policies on ResourceAttributes['tenant'], or no
+			// row policy at all; see openExplore). ClickHouse is a soft dependency (issue #1036):
 			// if unreachable or unset at startup, the daemon logs a warning
 			// and starts with OTel / query workbench surfaces returning 503.
 			var otelStore *otelstore.ClickHouseStore
@@ -250,7 +251,7 @@ func newDaemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "VICTORIAMETRICS_URL unset; forge API usage panel disabled (503)", "component", "daemon")
 			}
 
-			// The query workbench reads through the same tenant-scoped DSN.
+			// The query workbench reads through the same DSN (see openExplore).
 			var exploreHandler http.Handler
 			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
 				explorer, err := openExplore(ctx, dsn, resolvedData)
@@ -641,11 +642,14 @@ func openOTelStore(ctx context.Context, dsn string) (*otelstore.ClickHouseStore,
 // at /explore behind its session auth.
 //
 // It gets the same CLICKHOUSE_DSN the CI viewer already uses, and that is the
-// whole tenancy story: the DSN is a <tenant>_ro user whose row policies pin it
-// to this tenant's rows, and whose server-side settings profile caps what any
-// single query may cost. That is what makes it safe to hand a tenant arbitrary
-// read-only SQL. agentloop deliberately filters nothing itself — a predicate in
-// Go would look like a security boundary without being one.
+// whole tenancy story: the DSN's ClickHouse user decides which rows a query
+// can see, and its server-side settings profile caps what any single query may
+// cost. otelhouse can pin a <tenant>_ro user to its tenant's rows with row
+// policies; it can also grant it every row (the reference deployment does for
+// agentloop_ro, gitops#1045), and then everyone logged into the Web UI can
+// read every tenant's logs and traces through /explore. agentloop deliberately
+// filters nothing itself — a predicate in Go would look like a security
+// boundary without being one.
 //
 // Saved queries live in their own SQLite file beside the config DB on the
 // tenant's PVC: per-tenant and durable, like everything else in that directory.

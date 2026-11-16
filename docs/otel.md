@@ -34,7 +34,7 @@ VictoriaMetrics.
           shared ClickHouse
           (traces + logs)
                     │
-                    │ SQL (read-only, scoped by row policy)
+                    │ SQL (read-only; tenant scoping optional)
                     ▼
               agentloop daemon
                 • /ci/<traceID> viewer (spans + logs)
@@ -82,10 +82,13 @@ export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9
 
 `CLICKHOUSE_DSN` is **mandatory** for `daemon` and `serve` (issue #646):
 agentloop depends on the otelhouse ClickHouse infra with no fallback, so an
-empty DSN or an unopenable DSN is a hard startup failure. Isolation on the
-read side is *not* a separate database — it is ClickHouse **row policies** on
-`ResourceAttributes['tenant']`, so the read-only user sees only agentloop's
-rows of the shared tables.
+empty DSN or an unopenable DSN is a hard startup failure. The read side is
+*not* a separate database: what the read-only user sees of the shared tables is
+decided in ClickHouse. otelhouse can scope it with **row policies** on
+`ResourceAttributes['tenant']` to agentloop's own rows. The reference
+deployment instead grants `agentloop_ro` every row (gitops#1045), so the CI
+viewer and `/explore` show all tenants' logs and traces to anyone logged into
+the Web UI. Treat Web UI access accordingly.
 
 Logging has two knobs of its own:
 
@@ -264,9 +267,9 @@ Beyond agentloop's own telemetry, worker agents can read the **production
 observability stack** live — the same VictoriaMetrics (metrics), otelhouse
 ClickHouse (logs + traces) and Parca (CPU profiles) the weekly
 `monitoring-report` reviews — instead of only reading a pre-generated report
-(issue #1132). This is a broader read scope than the daemon's tenant-scoped
-`CLICKHOUSE_DSN` (`agentloop_ro`, row-policy-limited to agentloop's own rows),
-so it needs its own **read-only** credential.
+(issue #1132). It gets its own **read-only** credential rather than the
+daemon's `CLICKHOUSE_DSN` (`agentloop_ro`), which may be row-policy-limited to
+agentloop's own rows.
 
 The worker image bakes the two extra query CLIs — `clickhouse-client` (native
 protocol) and `grpcurl` (Parca's ConnectRPC API); VictoriaMetrics' Prometheus
@@ -327,7 +330,7 @@ Spans, logs and metrics land in the contrib clickhouseexporter's
 `otel_traces`, `otel_logs` and `otel_metrics_*` tables. Resource attributes
 are stored as `Map(LowCardinality(String), String)`, so the viewer
 reconstructs a full trace with a single `SELECT … WHERE TraceId = ?` per
-table — and the same map is what the row policies filter on.
+table — and the same map is what row policies, where configured, filter on.
 
 Retention is owned by the otelhouse ClickHouse TTL. The daemon runs no
 purge loop.

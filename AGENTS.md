@@ -40,7 +40,7 @@ worker image and enforced by `agentloop doctor --profile worker`.
 
 - **Logs + traces — otelhouse ClickHouse** (native protocol, port 9000, via
   `clickhouse-client`). Credentials are the `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`
-  env vars (distinct from the daemon's own tenant-scoped `CLICKHOUSE_DSN`). Data
+  env vars (distinct from the daemon's own `CLICKHOUSE_DSN`). Data
   lands in `otel_logs` and `otel_traces`:
 
   ```sh

@@ -22,10 +22,11 @@ const ExplorePrefix = "/explore"
 // other data-rendering route.
 //
 // Tenancy is NOT enforced here, and must not be: the boundary is the ClickHouse
-// identity in the DSN. Each tenant's daemon holds its own <ns>_ro user, whose
-// row policies pin it to that tenant's rows and whose server-side settings
-// profile caps what a query may cost. A predicate added in Go would look like a
-// security boundary without being one.
+// identity in the DSN. Each tenant's daemon holds its own <ns>_ro user; row
+// policies may pin it to that tenant's rows or it may see all of them (see
+// openExplore), and its server-side settings profile caps what a query may
+// cost. A predicate added in Go would look like a security boundary without
+// being one.
 //
 // The 401 shape differs by client on purpose. A guarded surface is two things
 // behind one prefix: an HTML app a human loads in a browser, and JSON fetches
