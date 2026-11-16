@@ -1,0 +1,23 @@
+package main
+
+import (
+	"context"
+
+	"github.com/guettli/agentloop/internal/k8s"
+)
+
+// k8sWorkspaces is the web UI's WorkspaceManager on the agent-sandbox API in
+// the daemon's namespace (#1516 B1).
+type k8sWorkspaces struct{ client *k8s.Client }
+
+func (k k8sWorkspaces) List(ctx context.Context, loop string) ([]k8s.Workspace, error) {
+	return k8s.ListWorkspaces(ctx, k.client, k.client.Namespace, loop)
+}
+
+func (k k8sWorkspaces) Create(ctx context.Context, loop, branch, owner string) (*k8s.Workspace, error) {
+	return k8s.CreateWorkspace(ctx, k.client, k.client.Namespace, loop, branch, owner)
+}
+
+func (k k8sWorkspaces) Delete(ctx context.Context, loop, name string) error {
+	return k8s.DeleteWorkspace(ctx, k.client, k.client.Namespace, loop, name)
+}

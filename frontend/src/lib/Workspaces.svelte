@@ -1,0 +1,193 @@
+<script lang="ts">
+  // IDE workspaces of one repo's loop (#1516 B1): create one for a branch,
+  // watch it become ready, stop it. A workspace is an agent-sandbox
+  // SandboxClaim; stopping deletes it with its Pod.
+  import { onDestroy } from "svelte";
+  import { api, ApiError, type Workspace } from "./api/client";
+
+  let { repo }: { repo: string } = $props();
+
+  let workspaces = $state<Workspace[]>([]);
+  let loaded = $state(false);
+  let error = $state<string | null>(null);
+  let unavailable = $state<string | null>(null);
+  let branch = $state("");
+  let creating = $state(false);
+  let stopping = $state<Record<string, boolean>>({});
+  let confirmStop = $state<Workspace | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function formatError(e: unknown): string {
+    if (e instanceof ApiError) return e.message;
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  async function load() {
+    try {
+      workspaces = await api.listRepoWorkspaces(repo);
+      error = null;
+      unavailable = null;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 503) {
+        unavailable = e.message;
+      } else {
+        error = formatError(e);
+      }
+    } finally {
+      loaded = true;
+      schedule();
+    }
+  }
+
+  // Poll faster while a workspace is still starting.
+  function schedule() {
+    clearTimeout(timer);
+    if (unavailable) return;
+    const starting = workspaces.some((w) => !w.ready);
+    timer = setTimeout(load, starting ? 3000 : 15000);
+  }
+
+  async function create(e: Event) {
+    e.preventDefault();
+    creating = true;
+    error = null;
+    try {
+      const ws = await api.createRepoWorkspace(repo, { branch: branch.trim() });
+      workspaces = [ws, ...workspaces.filter((w) => w.name !== ws.name)];
+      branch = "";
+      schedule();
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      creating = false;
+    }
+  }
+
+  async function stop(ws: Workspace) {
+    confirmStop = null;
+    stopping = { ...stopping, [ws.name]: true };
+    error = null;
+    try {
+      await api.deleteRepoWorkspace(repo, ws.name);
+      workspaces = workspaces.filter((w) => w.name !== ws.name);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      const { [ws.name]: _, ...rest } = stopping;
+      stopping = rest;
+    }
+  }
+
+  function age(iso: string): string {
+    const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.round(s / 60)}m`;
+    if (s < 86400) return `${Math.round(s / 3600)}h`;
+    return `${Math.round(s / 86400)}d`;
+  }
+
+  $effect(() => {
+    void repo;
+    loaded = false;
+    workspaces = [];
+    void load();
+  });
+  onDestroy(() => clearTimeout(timer));
+</script>
+
+<div class="card">
+  <h3 style="margin:0">Workspaces</h3>
+  <p class="muted" style="margin:0.25rem 0 0.75rem">
+    An IDE workspace runs the loop's worker environment (the same image the
+    agents use) with a checkout of the chosen branch. Stopping it deletes the
+    Pod and everything in it that was not pushed. SSH access follows with the
+    SSH gateway.
+  </p>
+  {#if unavailable}
+    <p class="muted">{unavailable}</p>
+  {:else}
+    <form class="row" style="gap:0.5rem;align-items:flex-end;margin-bottom:0.75rem" onsubmit={create}>
+      <label class="field" style="margin:0;flex:1">
+        <span>Branch</span>
+        <input
+          type="text"
+          bind:value={branch}
+          placeholder="base branch"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </label>
+      <button type="submit" class="primary" disabled={creating}>
+        {creating ? "Creating…" : "Create workspace"}
+      </button>
+    </form>
+    {#if error}<p class="error">{error}</p>{/if}
+    {#if !loaded}
+      <p class="muted">Loading…</p>
+    {:else if workspaces.length === 0}
+      <p class="muted">No workspaces.</p>
+    {:else}
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Branch</th>
+            <th>Owner</th>
+            <th>Status</th>
+            <th>Age</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each workspaces as ws (ws.name)}
+            <tr>
+              <td><code>{ws.name}</code></td>
+              <td>{#if ws.branch}<code>{ws.branch}</code>{:else}<span class="muted">base branch</span>{/if}</td>
+              <td>{ws.owner}</td>
+              <td>
+                {#if ws.ready}
+                  <span class="badge green">ready</span>
+                {:else if ws.reason.includes(": ")}
+                  <!-- a stuck container, e.g. "clone-repo: CrashLoopBackOff" -->
+                  <span class="badge red">{ws.reason}</span>
+                  {#if ws.message}<div class="muted stuck"><code>{ws.message}</code></div>{/if}
+                {:else}
+                  <span class="badge grey" title={ws.message}>{ws.reason || "starting"}</span>
+                {/if}
+              </td>
+              <td class="muted">{age(ws.createdAt)}</td>
+              <td style="text-align:right">
+                <button type="button" disabled={stopping[ws.name]} onclick={() => (confirmStop = ws)}>
+                  {stopping[ws.name] ? "Stopping…" : "Stop"}
+                </button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+  {/if}
+</div>
+
+{#if confirmStop}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm stop workspace">
+    <div class="modal">
+      <h3 style="margin-top:0">Stop workspace <code>{confirmStop.name}</code>?</h3>
+      <p>The Pod is deleted. Changes that were not pushed are lost.</p>
+      <div class="row" style="gap:0.5rem;justify-content:flex-end">
+        <button type="button" onclick={() => (confirmStop = null)}>Cancel</button>
+        <button type="button" class="danger" onclick={() => confirmStop && stop(confirmStop)}>Stop workspace</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .stuck {
+    font-size: 0.85em;
+    margin-top: 0.25rem;
+    max-width: 32rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>

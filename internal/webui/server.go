@@ -268,6 +268,9 @@ type Config struct {
 	// row is removed and a stale hook (if any) starts hitting 404 on the next
 	// delivery. Tests inject a stub.
 	RepoOffboarder RepoOffboarder
+	// Workspaces creates, lists and deletes IDE workspaces (#1516 B1). nil
+	// (no --workspace-templates) makes the workspace endpoints answer 503.
+	Workspaces WorkspaceManager
 }
 
 // RepoOnboarder abstracts the daemon-side "new repo" onboarding sequence: install

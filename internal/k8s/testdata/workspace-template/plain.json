@@ -199,6 +199,7 @@
         ]
       }
     },
-    "networkPolicyManagement": "Unmanaged"
+    "networkPolicyManagement": "Unmanaged",
+    "envVarsInjectionPolicy": "Overrides"
   }
 }

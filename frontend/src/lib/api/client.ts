@@ -74,6 +74,8 @@ export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
 export type RepoCreate = Schemas["RepoCreate"];
 export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
+export type Workspace = Schemas["Workspace"];
+export type WorkspaceCreate = Schemas["WorkspaceCreate"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 export type ChangelogView = Schemas["ChangelogView"];
 export type ChangelogCommit = Schemas["ChangelogCommit"];
@@ -527,6 +529,17 @@ export const api = {
       "PUT",
       `/api/v1/repos/${encodeURIComponent(name)}/prompts/${encodeURIComponent(prompt)}`,
       body,
+    ),
+  // IDE workspaces of a repo's loop (#1516 B1). Creating returns at once;
+  // readiness shows up in later listRepoWorkspaces calls.
+  listRepoWorkspaces: (name: string) =>
+    request<Workspace[]>("GET", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`),
+  createRepoWorkspace: (name: string, body: WorkspaceCreate) =>
+    request<Workspace>("POST", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`, body),
+  deleteRepoWorkspace: (name: string, workspace: string) =>
+    request<undefined>(
+      "DELETE",
+      `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}`,
     ),
   // deleteRepoPrompt returns the reset prompt (200) for built-in names and
   // no body (204) for custom names — the caller inspects the return to decide.

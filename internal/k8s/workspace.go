@@ -35,6 +35,11 @@ type sandboxTemplate struct {
 type sandboxTemplateSpec struct {
 	PodTemplate             sandboxPodTemplate `json:"podTemplate"`
 	NetworkPolicyManagement string             `json:"networkPolicyManagement"`
+	// EnvVarsInjectionPolicy "Overrides" lets a SandboxClaim set env vars,
+	// also in init containers with envFrom (which "Allowed" rejects): the
+	// workspace's branch reaches clone-repo that way. Only agentloop creates
+	// claims for these templates.
+	EnvVarsInjectionPolicy string `json:"envVarsInjectionPolicy"`
 }
 
 type sandboxPodTemplate struct {
@@ -84,6 +89,7 @@ func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTem
 		Spec: sandboxTemplateSpec{
 			PodTemplate:             sandboxPodTemplate{Metadata: sandboxPodMetadata{Labels: labels}, Spec: podSpec},
 			NetworkPolicyManagement: "Unmanaged",
+			EnvVarsInjectionPolicy:  "Overrides",
 		},
 	}, nil
 }
@@ -104,7 +110,8 @@ func NewWorkspaceTemplates() *WorkspaceTemplates {
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
-// workspace PodSpec built from d. It needs the dispatcher fully configured
+// workspace PodSpec built from d, and the SandboxWarmPool its workspaces are
+// claimed from. It needs the dispatcher fully configured
 // (GRPC included).
 func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error {
 	want, err := d.buildWorkspaceTemplate(ctx)
@@ -126,6 +133,11 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	}
 
 	if err := applySandboxTemplate(ctx, d.Client, want); err != nil {
+		return err
+	}
+	// The pool workspaces are claimed from (#1516 B1). Written with the
+	// template, so a daemon restart or a template change also restores it.
+	if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName)); err != nil {
 		return err
 	}
 	w.mu.Lock()
