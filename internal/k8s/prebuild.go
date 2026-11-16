@@ -103,6 +103,11 @@ type Prebuilds struct {
 type prebuildState struct {
 	Images   map[string]string `json:"images"`
 	Previous map[string]string `json:"previous,omitempty"`
+	// Latest is per loop the image its workers last ran, which the loop's
+	// IDE workspace template uses. Kept across restarts: otherwise every
+	// daemon start puts the templates back on envbuilder until each loop's
+	// next worker run.
+	Latest map[string]string `json:"latest,omitempty"`
 }
 
 // NewPrebuilds returns a Prebuilds that keeps its images in statePath ("":
@@ -129,6 +134,9 @@ func NewPrebuilds(statePath string) *Prebuilds {
 				if state.Previous != nil {
 					p.previous = state.Previous
 				}
+				if state.Latest != nil {
+					p.latest = state.Latest
+				}
 			}
 		}
 	}
@@ -140,7 +148,7 @@ func (p *Prebuilds) save() error {
 	if p.statePath == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(prebuildState{Images: p.ready, Previous: p.previous}, "", "  ")
+	data, err := json.MarshalIndent(prebuildState{Images: p.ready, Previous: p.previous, Latest: p.latest}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -295,7 +303,7 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 				"component", "k8s", "loop", d.LoopName, "image", image)
 		} else {
 			p.mu.Lock()
-			p.latest[d.LoopName] = image
+			p.setLatest(ctx, d.LoopName, image)
 			p.mu.Unlock()
 			return image, nil
 		}
@@ -304,7 +312,7 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 	p.mu.Lock()
 	fallback := p.previous[baseID]
 	if fallback != "" {
-		p.latest[d.LoopName] = fallback
+		p.setLatest(ctx, d.LoopName, fallback)
 	}
 	if last, ok := p.checked[id]; ok && now.Sub(last) < prebuildRecheck {
 		p.mu.Unlock()
@@ -425,6 +433,18 @@ func (p *Prebuilds) stillThere(ctx context.Context, d *JobDispatcher, id, repo, 
 		slog.WarnContext(ctx, "could not save prebuilt image state", "component", "k8s", "err", err)
 	}
 	return false
+}
+
+// setLatest records image as loop's latest, saving the state when it changed.
+// Called with p.mu held.
+func (p *Prebuilds) setLatest(ctx context.Context, loop, image string) {
+	if p.latest[loop] == image {
+		return
+	}
+	p.latest[loop] = image
+	if err := p.save(); err != nil {
+		slog.WarnContext(ctx, "could not save prebuilt image state", "component", "k8s", "err", err)
+	}
 }
 
 func (p *Prebuilds) markReady(loop, id, baseID, image string) string {
