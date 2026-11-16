@@ -187,13 +187,28 @@ func TestParseCachedImage(t *testing.T) {
 	if got, err := parseCachedImage([]byte(log), repo); err != nil || got != testDigest {
 		t.Fatalf("got %q, %v", got, err)
 	}
+	// stdout and stderr interleave in the container log: a line after the
+	// marker does not hide it.
+	if got, err := parseCachedImage([]byte(log+"=== Running init command as user \"ci\": [\"/bin/sh\"]\n"), repo); err != nil || got != testDigest {
+		t.Fatalf("marker followed by a line: got %q, %v", got, err)
+	}
+	// kaniko reports Docker Hub repositories normalized.
+	for _, c := range []struct{ configured, reported string }{
+		{"docker.io/acme/cache", "index.docker.io/acme/cache"},
+		{"acme/cache", "index.docker.io/acme/cache"},
+		{"cache", "index.docker.io/library/cache"},
+	} {
+		if got, err := parseCachedImage([]byte(cachedImagePrefix+c.reported+"@"+testDigest+"\n"), c.configured); err != nil || got != testDigest {
+			t.Errorf("repo %s reported as %s: got %q, %v", c.configured, c.reported, got, err)
+		}
+	}
 	for _, bad := range []string{
 		"no line at all\n",
 		cachedImagePrefix + "evil.example/x@" + testDigest + "\n",
 		cachedImagePrefix + repo + "@sha256:short\n",
 		cachedImagePrefix + repo + ":latest\n",
-		// Only the last line counts: earlier output can be repo code's.
-		cachedImagePrefix + repo + "@" + testDigest + "\nsomething after it\n",
+		// The last marker line counts.
+		cachedImagePrefix + repo + "@" + testDigest + "\n" + cachedImagePrefix + "evil.example/x@" + testDigest + "\n",
 	} {
 		if got, err := parseCachedImage([]byte(bad), repo); err == nil {
 			t.Errorf("parseCachedImage(%q) = %q, want an error", bad, got)

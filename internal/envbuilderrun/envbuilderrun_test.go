@@ -97,6 +97,20 @@ func TestRunPrintsPushedImageLast(t *testing.T) {
 	}
 }
 
+func TestRunPrintsPushedImageOnStderr(t *testing.T) {
+	// envbuilder logs to stderr; the image line follows it on that stream,
+	// whose order the container log keeps.
+	var stdout, stderr syncBuffer
+	code, err := Run(context.Background(), []string{"sh", "-c", strings.ReplaceAll(pushLines, "'; ", "' >&2; ") + " >&2; echo '=== Running init command' >&2"},
+		Options{Stdout: &stdout, Stderr: &stderr, Grace: time.Minute})
+	if err != nil || code != 0 {
+		t.Fatalf("code %d err %v", code, err)
+	}
+	if lastLine(stderr.String()) != ImagePrefix+pushedRef || strings.Contains(stdout.String(), ImagePrefix) {
+		t.Fatalf("stdout %q stderr %q", stdout.String(), stderr.String())
+	}
+}
+
 func TestRunNoImageLineWithoutPush(t *testing.T) {
 	_, out, _ := run(t, context.Background(), "echo '#2: Pushed "+pushedRef+"'; exit 0", time.Minute)
 	if strings.Contains(out, ImagePrefix) {

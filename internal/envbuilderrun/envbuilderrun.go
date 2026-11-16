@@ -16,8 +16,8 @@
 // grace period to exit, kills it if it does not, and reports success either
 // way.
 //
-// Run then prints the pushed image as the last line of its output,
-// "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>", for the daemon to record.
+// Run then prints the pushed image, "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>",
+// on stderr after envbuilder's output, for the daemon to record.
 //
 // The hang's cause, found on node p16 (Ubuntu 26.04.1, AppArmor 5.0.2): every
 // container process there carries the stacked label
@@ -116,7 +116,9 @@ func Run(ctx context.Context, argv []string, opts Options) (int, error) {
 	code, err := supervise(ctx, cmd, argv[0], exited, pushed, watch, opts)
 	if code == 0 {
 		if ref := watch.image(); ref != "" {
-			_, _ = fmt.Fprintf(opts.Stdout, "%s%s\n", ImagePrefix, ref)
+			// stderr, the stream envbuilder logs to, so the line follows its
+			// output in the container log.
+			_, _ = fmt.Fprintf(opts.Stderr, "%s%s\n", ImagePrefix, ref)
 		}
 	}
 	return code, err

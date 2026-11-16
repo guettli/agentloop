@@ -41,7 +41,8 @@ import (
 // log and records it in its own state file
 // — the only record it trusts. The registry tag it also sets
 // (prebuilt-<loop>-<key>) exists to keep a garbage collector off the image,
-// which envbuilder pushes untagged; the cache repo's push credential is in
+// which has no tag of its own (kaniko moves the repo's :latest with every
+// push); the cache repo's push credential is in
 // every devcontainer worker, so a tag could be moved by any of them and is
 // never read back.
 
@@ -559,23 +560,44 @@ func (d *JobDispatcher) collectPrebuild(ctx context.Context, reg *registryClient
 
 var digestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// parseCachedImage reads the "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>" line
-// that ends the build log and returns the digest. Only the log's last line
-// counts: the supervisor writes it after envbuilder is gone, while anything
-// earlier could be repo code's output. An image in any other repo is
-// refused: the daemon runs only what was pushed to its cache repo.
+// parseCachedImage finds the last "ENVBUILDER_CACHED_IMAGE=<repo>@<digest>"
+// line in the build log and returns the digest. The supervisor writes it after
+// envbuilder's output; a line repo code printed could at most name another
+// image in the cache repo, which the cache push credential in the same Pod
+// lets it overwrite anyway. An image in any other repo is refused: the daemon
+// runs only what was pushed to its cache repo.
 func parseCachedImage(log []byte, repo string) (string, error) {
-	lines := strings.Split(strings.TrimRight(string(log), "\r\n"), "\n")
-	line := strings.TrimSpace(lines[len(lines)-1])
-	ref, ok := strings.CutPrefix(line, cachedImagePrefix)
-	if !ok {
-		return "", fmt.Errorf("the log does not end with a %s line", cachedImagePrefix)
+	var ref string
+	for _, line := range strings.Split(string(log), "\n") {
+		if r, ok := strings.CutPrefix(strings.TrimSpace(line), cachedImagePrefix); ok {
+			ref = r
+		}
+	}
+	if ref == "" {
+		return "", fmt.Errorf("no %s line", cachedImagePrefix)
 	}
 	got, digest, ok := strings.Cut(ref, "@")
-	if !ok || got != repo || !digestRE.MatchString(digest) {
+	if !ok || normalizeRepo(got) != normalizeRepo(repo) || !digestRE.MatchString(digest) {
 		return "", fmt.Errorf("unexpected cached image %q (want %s@sha256:…)", ref, repo)
 	}
 	return digest, nil
+}
+
+// normalizeRepo spells a repository the way kaniko reports a push
+// (go-containerregistry's name.Repository.Name): Docker Hub as
+// index.docker.io, with library/ for an official image.
+func normalizeRepo(repo string) string {
+	host, path, ok := strings.Cut(repo, "/")
+	if !ok || (!strings.ContainsAny(host, ".:") && host != "localhost") {
+		host, path = "index.docker.io", repo
+	}
+	if host == "docker.io" {
+		host = "index.docker.io"
+	}
+	if host == "index.docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	return host + "/" + path
 }
 
 // registryFor returns a client with the cache Secret's credentials.
