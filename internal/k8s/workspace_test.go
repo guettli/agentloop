@@ -279,7 +279,8 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 			}
 			kept = append(kept, e)
 		}
-		c0["env"] = kept
+		// The sshd feature's root step (#1516 A4).
+		c0["env"] = append(kept, envVar("ENVBUILDER_SETUP_SCRIPT", workspaceSetupScript))
 	} else {
 		argv := workspaceArgv()
 		c0["command"] = []any{argv[0]}
@@ -736,5 +737,32 @@ func TestDropHostAccessKeepsDefaultCapabilities(t *testing.T) {
 	}
 	if a := got("containers", 0); !reflect.DeepEqual(a, []any{"cap_chown", "CAP_SETUID", "Kill"}) {
 		t.Errorf("container add = %v, want [cap_chown CAP_SETUID Kill]", a)
+	}
+}
+
+// TestWorkspaceSSHPortAndSetupScript: the sshd port is declared once, also
+// when the template already has it, and the sshd root step runs before a
+// setup script the template already has (#1516 A4).
+func TestWorkspaceSSHPortAndSetupScript(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	c0 := env.Template["containers"].([]any)[0].(map[string]any)
+	c0["ports"] = []any{map[string]any{"name": "ssh", "containerPort": int64(2222)}}
+	c0["env"] = append(c0["env"].([]any), map[string]any{"name": "ENVBUILDER_SETUP_SCRIPT", "value": "echo mine"})
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := spec["containers"].([]any)[0].(map[string]any)
+	if ports := ws["ports"].([]any); len(ports) != 1 {
+		t.Errorf("ports = %v, want the template's one", ports)
+	}
+	var setup []string
+	for _, raw := range ws["env"].([]any) {
+		if e := raw.(map[string]any); e["name"] == "ENVBUILDER_SETUP_SCRIPT" {
+			setup = append(setup, e["value"].(string))
+		}
+	}
+	if len(setup) != 1 || setup[0] != workspaceSetupScript+"; echo mine" {
+		t.Errorf("ENVBUILDER_SETUP_SCRIPT = %q, want ours then the template's", setup)
 	}
 }

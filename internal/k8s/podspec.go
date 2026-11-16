@@ -493,13 +493,61 @@ func buildWorkspacePodSpec(ctx context.Context, env podEnv) (PodSpec, error) {
 	podSpec["restartPolicy"] = "Always"
 	if containers, _ := podSpec["containers"].([]any); len(containers) > 0 {
 		if c0, _ := containers[0].(map[string]any); c0 != nil {
-			ports, _ := c0["ports"].([]any)
-			c0["ports"] = append(ports, map[string]any{
-				"name": workspaceSSHPortName, "containerPort": int64(devcontainersshd.Port), "protocol": "TCP",
-			})
+			addWorkspaceSSHPort(c0)
+			if wsEnv.Devcontainer {
+				addWorkspaceSetupScript(c0)
+			}
 		}
 	}
 	return podSpec, nil
+}
+
+// addWorkspaceSSHPort declares the sshd port on the workspace container,
+// unless the template already declares that port or name (a duplicate would
+// make the API server reject the SandboxTemplate).
+func addWorkspaceSSHPort(c0 map[string]any) {
+	ports, _ := c0["ports"].([]any)
+	for _, raw := range ports {
+		p, _ := raw.(map[string]any)
+		if p["name"] == workspaceSSHPortName || fmt.Sprint(p["containerPort"]) == fmt.Sprint(devcontainersshd.Port) {
+			return
+		}
+	}
+	c0["ports"] = append(ports, map[string]any{
+		"name": workspaceSSHPortName, "containerPort": int64(devcontainersshd.Port), "protocol": "TCP",
+	})
+}
+
+// workspaceSetupScript is envbuilder's setup script for a devcontainer
+// workspace: the sshd feature's root step (devcontainersshd.Prepare), when the
+// image has it. envbuilder runs it as root, with the workspace user as
+// TARGET_USER, before it switches to that user for the init script. A failure
+// is logged and does not stop the workspace.
+var workspaceSetupScript = fmt.Sprintf(
+	`if [ -x %[1]s ]; then %[1]s || echo "agentloop-sshd-prepare failed with $?" >&2; fi`,
+	devcontainersshd.Prepare)
+
+// addWorkspaceSetupScript sets ENVBUILDER_SETUP_SCRIPT on the workspace
+// container, running workspaceSetupScript before a setup script the template
+// already has.
+func addWorkspaceSetupScript(c0 map[string]any) {
+	envs, _ := c0["env"].([]any)
+	for _, raw := range envs {
+		e, _ := raw.(map[string]any)
+		if e["name"] != "ENVBUILDER_SETUP_SCRIPT" {
+			continue
+		}
+		if v, ok := e["value"].(string); ok && e["valueFrom"] == nil {
+			if v == "" {
+				e["value"] = workspaceSetupScript
+			} else {
+				e["value"] = workspaceSetupScript + "; " + v
+			}
+		}
+		// A valueFrom script is the operator's; leave it alone.
+		return
+	}
+	c0["env"] = append(envs, envVar("ENVBUILDER_SETUP_SCRIPT", workspaceSetupScript))
 }
 
 // workspaceSSHPortName names the workspace container's sshd port.

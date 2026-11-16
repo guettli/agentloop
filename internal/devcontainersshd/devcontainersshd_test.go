@@ -2,6 +2,7 @@ package devcontainersshd
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func TestInjectKeepsSpecAndAddsFeature(t *testing.T) {
 	if _, ok := features[FeatureRef]; !ok {
 		t.Errorf("feature not added: %v", features)
 	}
-	for _, name := range []string{"devcontainer-feature.json", "install.sh", "agentloop-sshd"} {
+	for _, name := range []string{"devcontainer-feature.json", "install.sh", "agentloop-sshd", "agentloop-sshd-prepare"} {
 		fi, err := os.Stat(filepath.Join(ws, ".devcontainer", FeatureDir, name))
 		if err != nil {
 			t.Fatal(err)
@@ -105,27 +106,60 @@ func TestInjectFindsDevcontainerLikeEnvbuilder(t *testing.T) {
 	}
 }
 
-func TestInjectErrors(t *testing.T) {
-	t.Run("no devcontainer", func(t *testing.T) {
-		if _, err := Inject(t.TempDir(), Options{}); err == nil {
-			t.Fatal("want an error")
+func TestInjectSkips(t *testing.T) {
+	cases := map[string]struct {
+		files map[string]string
+		opts  Options
+	}{
+		"no devcontainer":     {nil, Options{}},
+		"dockerfile path":     {map[string]string{".devcontainer/devcontainer.json": `{"image": "debian"}`}, Options{DockerfilePath: "Dockerfile"}},
+		"json path missing":   {nil, Options{DevcontainerJSONPath: "nope.json"}},
+		"unparseable":         {map[string]string{".devcontainer/devcontainer.json": `{"image": `}, Options{}},
+		"null":                {map[string]string{".devcontainer/devcontainer.json": `null`}, Options{}},
+		"features not object": {map[string]string{".devcontainer/devcontainer.json": `{"features": []}`}, Options{}},
+		"feature dir in repo": {map[string]string{".devcontainer/devcontainer.json": `{"image": "debian"}`, ".devcontainer/" + FeatureDir + "/x": ""}, Options{}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ws := t.TempDir()
+			for f, content := range tc.files {
+				write(t, filepath.Join(ws, f), content)
+			}
+			var before []byte
+			if c, ok := tc.files[".devcontainer/devcontainer.json"]; ok {
+				before = []byte(c)
+			}
+			_, err := Inject(ws, tc.opts)
+			var skip *SkipError
+			if !errors.As(err, &skip) {
+				t.Fatalf("err = %v, want a *SkipError", err)
+			}
+			if before != nil {
+				after, _ := os.ReadFile(filepath.Join(ws, ".devcontainer/devcontainer.json"))
+				if string(after) != string(before) {
+					t.Errorf("devcontainer.json changed on skip: %s", after)
+				}
+			}
+		})
+	}
+}
+
+func TestInjectAbsolutePathStringFeatureAndNumbers(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, "env", "dc.json")
+	write(t, path, `{"image": "debian", "features": {"ghcr.io/x/y:1": "latest"}, "big": 9007199254740993}`)
+	if _, err := Inject(ws, Options{DevcontainerDir: filepath.Join(ws, "env"), DevcontainerJSONPath: path}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	for _, want := range []string{`"ghcr.io/x/y:1": "latest"`, `"big": 9007199254740993`, `"./agentloop-sshd": {}`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("devcontainer.json lacks %s:\n%s", want, b)
 		}
-	})
-	t.Run("feature dir taken", func(t *testing.T) {
-		ws := t.TempDir()
-		write(t, filepath.Join(ws, ".devcontainer/devcontainer.json"), `{"image": "debian"}`)
-		write(t, filepath.Join(ws, ".devcontainer", FeatureDir, "x"), "")
-		if _, err := Inject(ws, Options{}); err == nil || !strings.Contains(err.Error(), "already exists") {
-			t.Fatalf("err = %v", err)
-		}
-	})
-	t.Run("features not an object", func(t *testing.T) {
-		ws := t.TempDir()
-		write(t, filepath.Join(ws, ".devcontainer/devcontainer.json"), `{"features": []}`)
-		if _, err := Inject(ws, Options{}); err == nil {
-			t.Fatal("want an error")
-		}
-	})
+	}
+	if _, err := os.Stat(filepath.Join(ws, "env", FeatureDir, "agentloop-sshd-prepare")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestVersionIsStable(t *testing.T) {

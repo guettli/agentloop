@@ -43,6 +43,10 @@
               {
                 "name": "ENVBUILDER_FALLBACK_IMAGE",
                 "value": "ghcr.io/acme/dev:1"
+              },
+              {
+                "name": "ENVBUILDER_SETUP_SCRIPT",
+                "value": "if [ -x /usr/local/libexec/agentloop-sshd-prepare ]; then /usr/local/libexec/agentloop-sshd-prepare || echo \"agentloop-sshd-prepare failed with $?\" \u003e\u00262; fi"
               }
             ],
             "envFrom": [

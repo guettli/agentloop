@@ -775,3 +775,33 @@ func TestPrebuildWithoutCloneHasNoSSHDInit(t *testing.T) {
 		}
 	}
 }
+
+// TestPrebuildSSHDInitSeesDevcontainerSettings: the sshd init container gets
+// the build container's devcontainer location settings, from env and envFrom.
+func TestPrebuildSSHDInitSeesDevcontainerSettings(t *testing.T) {
+	tmpl := workspaceTestTemplate()
+	c0 := tmpl["containers"].([]any)[0].(map[string]any)
+	c0["env"] = append(c0["env"].([]any),
+		map[string]any{"name": "ENVBUILDER_DEVCONTAINER_DIR", "value": "env"},
+		map[string]any{"name": "ENVBUILDER_DOCKERFILE_PATH", "value": "Dockerfile"},
+	)
+	c0["envFrom"] = append(c0["envFrom"].([]any), map[string]any{"configMapRef": map[string]any{"name": "devcontainer-settings"}})
+	d := &JobDispatcher{
+		Namespace: "agentloop", LoopName: "acme", Template: tmpl,
+		AgentloopBinary: "/agentloop-bin/agentloop", DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1",
+		Devcontainer: true, EnvbuilderCacheRepo: "registry.example:5000/agentloop-devcontainer",
+		EnvbuilderCacheSecret: "agentloop-zot-push", GRPC: workspaceTestGRPC,
+	}
+	job, err := d.buildPrebuildJob(context.Background(), "p", "k", agent.DevcontainerRef{Key: "k", Commit: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshd := containerByName(t, job.Spec.Template.Spec, "initContainers", sshdInitContainer)
+	names := envNames(sshd)
+	if names["ENVBUILDER_DEVCONTAINER_DIR"] != "env" || names["ENVBUILDER_DOCKERFILE_PATH"] != "Dockerfile" || len(names) != 2 {
+		t.Errorf("%s env = %v", sshdInitContainer, names)
+	}
+	if js, _ := json.Marshal(sshd["envFrom"]); !strings.Contains(string(js), "devcontainer-settings") {
+		t.Errorf("%s envFrom = %s, want the build container's ConfigMap", sshdInitContainer, js)
+	}
+}

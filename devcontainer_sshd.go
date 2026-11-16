@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -23,6 +24,13 @@ func runDevcontainerSSHD(args []string) int {
 		return 2
 	}
 	path, err := devcontainersshd.Inject(args[0], devcontainersshd.OptionsFromEnv())
+	var skip *devcontainersshd.SkipError
+	if errors.As(err, &skip) {
+		// envbuilder builds without devcontainer.json; so does the prebuild,
+		// and the image has no sshd.
+		fmt.Fprintln(os.Stderr, err)
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

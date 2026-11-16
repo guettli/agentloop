@@ -12,6 +12,7 @@
 package devcontainersshd
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -37,8 +38,16 @@ const (
 	FeatureRef = "./" + FeatureDir
 )
 
-// Launcher is the program the feature installs; a workspace runs it.
+// Launcher is the program the feature installs; a workspace runs it as its
+// main process, as the workspace user.
 const Launcher = "/usr/local/bin/agentloop-sshd"
+
+// Prepare is the root step the feature installs; a workspace runs it as
+// envbuilder's setup script, before Launcher. It makes the account changes
+// sshd needs at start rather than at build time, because envbuilder installs
+// features in name order and the repo's own features, which may still create
+// the user, run after this one.
+const Prepare = "/usr/local/libexec/agentloop-sshd-prepare"
 
 // Port is the port the launcher's sshd listens on by default.
 const Port = 2222
@@ -65,12 +74,14 @@ func Version() string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// Options locate devcontainer.json as envbuilder does: DevcontainerDir and
-// DevcontainerJSONPath are ENVBUILDER_DEVCONTAINER_DIR and
-// ENVBUILDER_DEVCONTAINER_JSON_PATH, empty when unset.
+// Options locate devcontainer.json as envbuilder does: DevcontainerDir,
+// DevcontainerJSONPath and DockerfilePath are ENVBUILDER_DEVCONTAINER_DIR,
+// ENVBUILDER_DEVCONTAINER_JSON_PATH and ENVBUILDER_DOCKERFILE_PATH, empty
+// when unset.
 type Options struct {
 	DevcontainerDir      string
 	DevcontainerJSONPath string
+	DockerfilePath       string
 }
 
 // OptionsFromEnv reads Options from envbuilder's environment variables.
@@ -78,32 +89,52 @@ func OptionsFromEnv() Options {
 	return Options{
 		DevcontainerDir:      os.Getenv("ENVBUILDER_DEVCONTAINER_DIR"),
 		DevcontainerJSONPath: os.Getenv("ENVBUILDER_DEVCONTAINER_JSON_PATH"),
+		DockerfilePath:       os.Getenv("ENVBUILDER_DOCKERFILE_PATH"),
 	}
 }
+
+// SkipError reports why Inject left the checkout alone. envbuilder carries on
+// in each of these cases (it builds a Dockerfile directly, or falls back to
+// its default image), so the prebuild should too, just without sshd.
+type SkipError struct{ Reason string }
+
+func (e *SkipError) Error() string { return "devcontainersshd: not adding sshd: " + e.Reason }
+
+func skip(format string, args ...any) error { return &SkipError{Reason: fmt.Sprintf(format, args...)} }
 
 // Inject adds the agentloop-sshd feature to the devcontainer of the checkout
 // in workspace and returns the devcontainer.json it changed. The file is
 // rewritten as plain JSON (comments and trailing commas are dropped), which
-// envbuilder reads just as well.
+// envbuilder reads just as well. A *SkipError means there is no
+// devcontainer.json to add it to that envbuilder would build; other errors
+// are failures.
 func Inject(workspace string, opts Options) (string, error) {
+	if opts.DockerfilePath != "" {
+		return "", skip("ENVBUILDER_DOCKERFILE_PATH is set, envbuilder does not read devcontainer.json")
+	}
 	jsonPath, dir, err := findDevcontainerJSON(workspace, opts)
 	if err != nil {
-		return "", err
+		return "", skip("%v", err)
 	}
 	raw, err := os.ReadFile(jsonPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", skip("%s does not exist", jsonPath)
+	}
 	if err != nil {
 		return "", fmt.Errorf("devcontainersshd: %w", err)
 	}
 	std, err := hujson.Standardize(raw)
 	if err != nil {
-		return "", fmt.Errorf("devcontainersshd: parse %s: %w", jsonPath, err)
+		return "", skip("parse %s: %v", jsonPath, err)
 	}
 	var spec map[string]any
-	if err := json.Unmarshal(std, &spec); err != nil {
-		return "", fmt.Errorf("devcontainersshd: parse %s: %w", jsonPath, err)
+	dec := json.NewDecoder(bytes.NewReader(std))
+	dec.UseNumber() // keep numbers as written
+	if err := dec.Decode(&spec); err != nil {
+		return "", skip("parse %s: %v", jsonPath, err)
 	}
 	if spec == nil {
-		return "", fmt.Errorf("devcontainersshd: %s is not a JSON object", jsonPath)
+		return "", skip("%s is not a JSON object", jsonPath)
 	}
 	features := map[string]any{}
 	switch f := spec["features"].(type) {
@@ -111,14 +142,14 @@ func Inject(workspace string, opts Options) (string, error) {
 	case map[string]any:
 		features = f
 	default:
-		return "", fmt.Errorf("devcontainersshd: %s: features is not an object", jsonPath)
+		return "", skip("%s: features is not an object", jsonPath)
 	}
 	features[FeatureRef] = map[string]any{}
 	spec["features"] = features
 
 	target := filepath.Join(dir, FeatureDir)
 	if _, err := os.Lstat(target); err == nil {
-		return "", fmt.Errorf("devcontainersshd: %s already exists in the repo", target)
+		return "", skip("%s already exists in the repo", target)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("devcontainersshd: %w", err)
 	}
@@ -154,7 +185,7 @@ func writeFeature(target string) error {
 			return fmt.Errorf("devcontainersshd: %w", err)
 		}
 		mode := os.FileMode(0o644)
-		if name == "install.sh" || name == FeatureDir {
+		if name != "devcontainer-feature.json" {
 			mode = 0o755
 		}
 		if err := os.WriteFile(filepath.Join(target, name), b, mode); err != nil {

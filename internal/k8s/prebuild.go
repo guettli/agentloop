@@ -716,8 +716,9 @@ const sshdInitContainer = "devcontainer-sshd"
 // carries sshd for IDE workspaces (package devcontainersshd). It runs binary
 // (the injected agentloop) in clone-repo's image with clone-repo's mounts, so
 // it may write the checkout, and gets the build container's
-// ENVBUILDER_DEVCONTAINER_DIR / _JSON_PATH to find the same devcontainer.json
-// envbuilder builds. Without clone-repo (no RunStore clone: envbuilder clones
+// ENVBUILDER_DEVCONTAINER_DIR / _JSON_PATH / ENVBUILDER_DOCKERFILE_PATH (and
+// envFrom) to find the same devcontainer.json envbuilder builds, or to see that
+// it builds none. Without clone-repo (no RunStore clone: envbuilder clones
 // by itself) there is no checkout to add it to; the image is built without
 // sshd, and workspaces on it run without one.
 func addSSHDInit(spec PodSpec, binary string) error {
@@ -747,12 +748,18 @@ func addSSHDInit(spec PodSpec, binary string) error {
 	var pass []any
 	for _, raw := range envs {
 		e, _ := raw.(map[string]any)
-		if name, _ := e["name"].(string); name == "ENVBUILDER_DEVCONTAINER_DIR" || name == "ENVBUILDER_DEVCONTAINER_JSON_PATH" {
+		switch e["name"] {
+		case "ENVBUILDER_DEVCONTAINER_DIR", "ENVBUILDER_DEVCONTAINER_JSON_PATH", "ENVBUILDER_DOCKERFILE_PATH":
 			pass = append(pass, e)
 		}
 	}
 	if len(pass) > 0 {
 		init["env"] = pass
+	}
+	// The same settings may come from the build container's envFrom (the
+	// workspace environment keeps only ConfigMaps there).
+	if envFrom, ok := build["envFrom"]; ok {
+		init["envFrom"] = envFrom
 	}
 	spec["initContainers"] = append(inits, init)
 	return nil

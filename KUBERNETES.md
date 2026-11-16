@@ -753,6 +753,8 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
   devcontainer mode, the envbuilder init script). An image without it, or an
   sshd that exits, leaves the container up on `sleep infinity`.
   `restartPolicy` is `Always`, and the container declares port `ssh` (2222).
+  In devcontainer mode `ENVBUILDER_SETUP_SCRIPT` first runs the sshd
+  feature's root step.
 - **Nothing that belongs to one agent run:** no `AGENTLOOP_ISSUE_*` env vars,
   no issue-level Secrets, no worker `terminationGracePeriodSeconds`. Paths are
   under `/data/workspace`.
@@ -898,24 +900,33 @@ Every prebuilt image also carries an OpenSSH server for IDE workspaces
 local devcontainer feature `agentloop-sshd` next to the repo's
 `devcontainer.json` (found as envbuilder finds it, honouring
 `ENVBUILDER_DEVCONTAINER_DIR` / `_JSON_PATH`) and adds it to its `features`.
-The clone is the prebuild's own, so the repo is not changed. The feature
-(`internal/devcontainersshd/feature/`):
+The clone is the prebuild's own, so the repo is not changed. Where envbuilder
+reads no `devcontainer.json` (`ENVBUILDER_DOCKERFILE_PATH` set, none found, or
+one it cannot parse) the step logs why and the image is built without sshd.
 
-- installs `openssh-server` (apt, apk, dnf, microdnf or yum) and removes the
-  host keys the package generated;
-- unlocks the remote user's account (`!` → `*` in `/etc/shadow`): sshd refuses
-  key logins to a locked account;
-- removes the `tty` group: an unprivileged sshd hands the pty to that group
-  and fails with `chown(/dev/pts/N, uid, 5): Operation not permitted`;
-- installs `/usr/local/bin/agentloop-sshd`.
+The feature (`internal/devcontainersshd/feature/`) installs `openssh-server`
+(apt, apk, dnf, microdnf or yum; host keys the package generated are removed)
+and two scripts:
 
-`agentloop-sshd` runs sshd in the foreground as the calling user, no root
-needed, on `$AGENTLOOP_SSHD_PORT` (2222): public keys only, from
-`$HOME/.ssh/authorized_keys` (the workspace's `HOME`, `/data/home`, not the
-home in `/etc/passwd`); a per-workspace host key under
-`$HOME/.agentloop-sshd/`; sftp via `internal-sftp`; TCP forwarding on. Sessions
-get the container's environment (`SetEnv`), so a developer's shell has the
-agent's `HOME`, `PATH`, `GOCACHE` and so on.
+- `/usr/local/libexec/agentloop-sshd-prepare`, the workspace's
+  `ENVBUILDER_SETUP_SCRIPT` (run as root before envbuilder switches to the
+  workspace user, before a setup script the template has). It unlocks that
+  user's account (`!` → `*` in `/etc/shadow`; sshd refuses key logins to a
+  locked account), removes the `tty` group (an unprivileged sshd hands the pty
+  to it and fails with `chown(/dev/pts/N, uid, 5): Operation not permitted`)
+  and creates `/run/sshd`. This happens at start, not at build: envbuilder
+  installs features in name order, so the repo's own features, which may still
+  create the user, run after this one.
+- `/usr/local/bin/agentloop-sshd`, the workspace's main process. It runs sshd
+  in the foreground as the workspace user, no root needed, on
+  `$AGENTLOOP_SSHD_PORT` (2222): public keys only, from
+  `$HOME/.ssh/authorized_keys` (the workspace's `HOME`, `/data/home`, not the
+  home in `/etc/passwd`); a per-workspace host key under
+  `$HOME/.agentloop-sshd/`; sftp via `internal-sftp`; TCP forwarding on.
+  Sessions get the container's environment (`SetEnv`; values with a newline,
+  `"` or `\` are left out), so a developer's shell has the agent's `HOME`,
+  `PATH`, `GOCACHE` and so on. An sshd older than OpenSSH 7.8 runs without
+  `SetEnv`.
 
 Nothing puts keys into `authorized_keys` yet; that comes with the SSH gateway
 (#1516, B2). Without a RunStore clone (envbuilder clones by itself) there is no
