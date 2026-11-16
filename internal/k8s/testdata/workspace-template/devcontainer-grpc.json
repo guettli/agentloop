@@ -159,7 +159,7 @@
             "command": [
               "sh",
               "-c",
-              "git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch 'main' -- 'https://forge.example/acme/acme.git' '/data/workspace'"
+              "branch=${AGENTLOOP_WORKSPACE_BRANCH:-'main'} \u0026\u0026 git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch \"$branch\" -- 'https://forge.example/acme/acme.git' '/data/workspace'"
             ],
             "envFrom": [
               {
@@ -218,6 +218,7 @@
         ]
       }
     },
-    "networkPolicyManagement": "Unmanaged"
+    "networkPolicyManagement": "Unmanaged",
+    "envVarsInjectionPolicy": "Overrides"
   }
 }

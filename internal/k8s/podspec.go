@@ -82,6 +82,10 @@ type podRun struct {
 	// CloneEnv is the clone init container's env. A worker's carries the
 	// RunStore endpoint and token its credential helper needs.
 	CloneEnv []any
+	// CloneBranchEnv, when set, names an env var of the clone init container
+	// that overrides the branch to clone (default Clone.HeadBranch). A
+	// workspace's SandboxClaim sets it (#1516 B1).
+	CloneBranchEnv string
 	// Secrets selects which convention Secrets the Pod gets.
 	Secrets secretAudience
 }
@@ -130,6 +134,10 @@ func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.Star
 	}
 }
 
+// WorkspaceBranchEnv is the env var of a workspace's clone-repo init container
+// that picks the branch to check out; a SandboxClaim sets it (#1516 B1).
+const WorkspaceBranchEnv = "AGENTLOOP_WORKSPACE_BRANCH"
+
 // workspaceCloneDir is where a workspace Pod's repo checkout lives, on the
 // Pod's own /data volume.
 const workspaceCloneDir = "/data/workspace"
@@ -157,10 +165,11 @@ func workspaceArgv() []string {
 // cannot authenticate, so that clone works for public repos only.
 func workspaceRun(env podEnv) podRun {
 	return podRun{
-		Argv:    workspaceArgv(),
-		Spec:    agent.StartSpec{CloneDir: workspaceCloneDir},
-		Clone:   env.GRPC,
-		Secrets: workspaceSecrets,
+		CloneBranchEnv: WorkspaceBranchEnv,
+		Argv:           workspaceArgv(),
+		Spec:           agent.StartSpec{CloneDir: workspaceCloneDir},
+		Clone:          env.GRPC,
+		Secrets:        workspaceSecrets,
 	}
 }
 

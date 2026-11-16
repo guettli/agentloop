@@ -799,8 +799,8 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
 
 Limits of this first step:
 
-- **No checkout in plain mode.** `/data/workspace` exists but is empty;
-  cloning into a workspace comes with workspaces in the web UI (#1516, B1).
+- **No checkout in plain mode.** `/data/workspace` exists but is empty, and
+  a workspace cannot pick a branch.
 - **Public repos only in devcontainer mode.** The `clone-repo` init container
   has no RunStore token, so its credential helper cannot authenticate.
 - **Template init containers run without the template's Secrets.** An init
@@ -823,9 +823,45 @@ template is written once more.
 - A failed write is logged as an error every tick and does not stop the
   loop's agents.
 
-Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC for
-`sandboxtemplates.extensions.agents.x-k8s.io` (get, create, update) in its
-namespace.
+Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC in its
+namespace for `extensions.agents.x-k8s.io` `sandboxtemplates` (get, create,
+update), `sandboxwarmpools` (get, create, update) and `sandboxclaims` (get,
+list, create, delete).
+
+#### Workspaces in the web UI and API
+
+A repo's **Workspaces** tab (and `GET/POST /api/v1/repos/{name}/workspaces`,
+`DELETE /api/v1/repos/{name}/workspaces/{workspace}`) creates, lists and stops
+workspaces (#1516, B1). Next to each template the daemon keeps a
+`SandboxWarmPool` of the same name with no replicas; a workspace is a
+`SandboxClaim` against it (named `ws-<loop>-<random>`, labelled
+`agentloop.io/workspace=true`, owner and branch in annotations). With an empty
+pool the agent-sandbox controller creates the workspace's Sandbox and Pod from
+the template when the claim appears, and deletes them with the claim, their
+owner. Listing and deleting only ever touch claims with agentloop's labels.
+
+- **Branch.** The template's `clone-repo` init container clones
+  `${AGENTLOOP_WORKSPACE_BRANCH:-<base branch>}`; a claim for another branch
+  sets that variable on `clone-repo` (the template allows claims to set env
+  vars, `envVarsInjectionPolicy: Overrides`). `Overrides` lets a claim set
+  or replace any env var of any container in the workspace Pod, so only the
+  daemon's ServiceAccount may create SandboxClaims in its namespace: grant
+  `sandboxclaims` create to no one else there.
+  Branch names are checked against a conservative subset of git's rules. The
+  environment is the loop's prebuilt image, built from the base branch's
+  `.devcontainer/`, whatever branch is checked out.
+- **Status.** A workspace is ready when the claim's `Ready` condition is.
+  While it is not, a container stuck in its Pod is reported instead of the
+  controller's generic reason, e.g. `clone-repo: CrashLoopBackOff` with
+  `fatal: Remote branch … not found`.
+- **Stop** deletes the claim (with a UID precondition, so it is exactly the
+  claim checked to be the loop's workspace), and the Pod and everything not
+  pushed is gone.
+- Creating a workspace before the loop's pool exists (the daemon writes it on
+  the loop's next tick) answers 409. A failed agent-sandbox call answers 502;
+  the details are in the daemon log. 503 means workspaces are not enabled.
+- Any signed-in user may create and stop workspaces; an API token needs the
+  `act` scope (listing: `read`).
 
 ### Prebuilt devcontainer images
 

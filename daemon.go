@@ -394,6 +394,17 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("bootstrap tokens: %w", err)
 			}
 
+			client, err := k8s.NewInClusterClient()
+			if err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			// IDE workspaces (#1516 B1): SandboxClaims against the pools the
+			// scheduler keeps next to each loop's workspace template.
+			var workspaceMgr webui.WorkspaceManager
+			if workspaces {
+				workspaceMgr = k8sWorkspaces{client: client}
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:                  rpID,
 				RPDisplayName:         rpName,
@@ -431,6 +442,7 @@ func newDaemonCmd() *cobra.Command {
 				// leaves the forge in a clean state; a failure here is logged
 				// but never fails the delete.
 				RepoOffboarder: newRepoOffboarder(webhookBaseURL, webhookSecret),
+				Workspaces:     workspaceMgr,
 			})
 			if err != nil {
 				return err
@@ -476,11 +488,6 @@ func newDaemonCmd() *cobra.Command {
 					}
 				}
 			}()
-
-			client, err := k8s.NewInClusterClient()
-			if err != nil {
-				return fmt.Errorf("daemon: %w", err)
-			}
 
 			// Job-completion wake (issue #1287): a k8s watch streams worker Job
 			// events and wakes the owning loop the moment a Job reaches a

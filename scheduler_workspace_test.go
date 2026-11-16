@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -100,9 +101,15 @@ func TestSchedulerFactoryEnsuresWorkspaceTemplate(t *testing.T) {
 				}
 				return
 			}
-			want := "POST /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates"
-			if len(calls) != 2 || calls[1] != want {
-				t.Fatalf("SandboxTemplate requests = %v, want a GET then %q", calls, want)
+			// The template, then the pool workspaces are claimed from (B1).
+			want := []string{
+				"GET /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates/agentloop-workspace-acme",
+				"POST /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates",
+				"GET /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxwarmpools/agentloop-workspace-acme",
+				"POST /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxwarmpools",
+			}
+			if fmt.Sprint(calls) != fmt.Sprint(want) {
+				t.Fatalf("agent-sandbox requests = %v, want %v", calls, want)
 			}
 		})
 	}

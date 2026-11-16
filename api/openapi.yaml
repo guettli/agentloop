@@ -62,6 +62,11 @@ tags:
       `internal/configdb.Store`. Writes go through the same `Store` the tick
       engine reads, so an edit is reflected on the next tick with no reload
       dance (issue #684).
+  - name: workspaces
+    description: |
+      IDE workspaces of a repo's loop: agent-sandbox SandboxClaims against
+      the loop's SandboxWarmPool, running the loop's worker environment
+      (#1516 B1). Needs `--workspace-templates`.
   - name: changelog
     description: |
       Read-only view of the git log embedded at image build time plus the
@@ -2113,6 +2118,120 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+  /api/v1/repos/{name}/workspaces:
+    get:
+      operationId: listRepoWorkspaces
+      tags: [workspaces]
+      summary: List the repo's IDE workspaces.
+      description: |
+        Every IDE workspace of the repo's loop (an agent-sandbox SandboxClaim
+        agentloop created, #1516 B1), newest first, with its readiness.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      responses:
+        "200":
+          description: The repo's workspaces.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Workspace"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+    post:
+      operationId: createRepoWorkspace
+      tags: [workspaces]
+      summary: Create an IDE workspace for the repo.
+      description: |
+        Claims a new workspace from the loop's SandboxWarmPool. It starts
+        with the loop's worker environment and a checkout of `branch` (the
+        loop's base branch when empty; a branch needs a devcontainer loop,
+        whose workspaces clone the repo). Readiness follows in
+        `listRepoWorkspaces`.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkspaceCreate"
+      responses:
+        "201":
+          description: The new workspace.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Workspace"
+        "400":
+          description: The branch name is invalid, or the loop's workspaces have no checkout.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The loop's workspace pool is not set up yet (it is written on the loop's next tick).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/repos/{name}/workspaces/{workspace}:
+    delete:
+      operationId: deleteRepoWorkspace
+      tags: [workspaces]
+      summary: Stop and remove an IDE workspace.
+      description: |
+        Deletes the workspace's SandboxClaim; the Sandbox and its Pod go with
+        it. Everything in the workspace that was not pushed is lost.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
   /api/v1/repos/{name}/prompts:
     get:
       operationId: listRepoPrompts
@@ -2365,6 +2484,21 @@ components:
         The SPA opens the connect-token panel on `forge-not-connected`; on
         `issue-closed` it reloads and swaps the Actions card for the Reopen
         button, since a closed issue only exposes Reopen.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WorkspacesUnavailable:
+      description: |
+        IDE workspaces are not enabled on this daemon (`--workspace-templates`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WorkspacesBackendError:
+      description: |
+        The cluster's agent-sandbox API failed; the details are in the daemon
+        log.
       content:
         application/json:
           schema:
@@ -2758,6 +2892,44 @@ components:
             Must be non-empty and parseable, and must still declare every
             tool a prompt's `tool:` names.
 
+    Workspace:
+      type: object
+      description: An IDE workspace of a repo's loop (#1516 B1).
+      additionalProperties: false
+      required: [name, branch, owner, createdAt, ready, reason, message, sandbox]
+      properties:
+        name:
+          type: string
+          description: Workspace name, unique in the namespace.
+        branch:
+          type: string
+          description: Checked-out branch; empty for the loop's base branch.
+        owner:
+          type: string
+          description: User who created the workspace.
+        createdAt:
+          type: string
+          format: date-time
+        ready:
+          type: boolean
+          description: The workspace's Pod is running and ready.
+        reason:
+          type: string
+          description: Short readiness reason from agent-sandbox (`Pending` before the controller reported).
+        message:
+          type: string
+          description: Readiness details from agent-sandbox.
+        sandbox:
+          type: string
+          description: Name of the Sandbox and its Pod; empty until created.
+    WorkspaceCreate:
+      type: object
+      description: Body of `POST /api/v1/repos/{name}/workspaces`.
+      additionalProperties: false
+      properties:
+        branch:
+          type: string
+          description: Branch to check out; empty or absent for the loop's base branch.
     RepoWebhookUpdate:
       type: object
       description: |

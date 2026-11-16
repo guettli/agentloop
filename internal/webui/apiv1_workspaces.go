@@ -1,0 +1,133 @@
+package webui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+
+	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/k8s"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// WorkspaceManager creates, lists and deletes a loop's IDE workspaces
+// (#1516 B1). The daemon wires the agent-sandbox implementation when
+// --workspace-templates is on; nil disables the workspace endpoints (503).
+type WorkspaceManager interface {
+	List(ctx context.Context, loop string) ([]k8s.Workspace, error)
+	Create(ctx context.Context, loop, branch, owner string) (*k8s.Workspace, error)
+	Delete(ctx context.Context, loop, name string) error
+}
+
+// workspaceBackendError answers a failed agent-sandbox call; the details
+// (API paths, namespace, server messages) go to the daemon log only.
+const workspaceBackendError = "the cluster's agent-sandbox API failed; see the daemon log"
+
+// ListRepoWorkspaces lists the repo's loop's workspaces.
+func (h *apiHandler) ListRepoWorkspaces(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	if !h.workspaceRepo(w, r, name) {
+		return
+	}
+	list, err := h.s.cfg.Workspaces.List(r.Context(), name)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "list workspaces", "component", "webui", "repo", name, "err", err)
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
+		return
+	}
+	out := make([]apiv1.Workspace, 0, len(list))
+	for _, ws := range list {
+		out = append(out, toAPIWorkspace(ws))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// CreateRepoWorkspace claims a new workspace for the caller.
+func (h *apiHandler) CreateRepoWorkspace(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	if !h.workspaceRepo(w, r, name) {
+		return
+	}
+	var body apiv1.WorkspaceCreate
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	branch := ""
+	if body.Branch != nil {
+		branch = *body.Branch
+	}
+	user, _ := h.s.authenticatedUser(r)
+	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, branch, user)
+	if errors.Is(err, k8s.ErrInvalidBranch) {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, k8s.ErrWorkspacesNotReady) {
+		writeJSONError(w, http.StatusConflict, "the loop's workspace pool is not set up yet; try again after the loop's next tick")
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "create workspace", "component", "webui", "repo", name, "err", err)
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
+		return
+	}
+	slog.InfoContext(r.Context(), "workspace created", "component", "webui", "repo", name, "workspace", ws.Name, "branch", branch, "owner", user)
+	writeJSON(w, http.StatusCreated, toAPIWorkspace(*ws))
+}
+
+// DeleteRepoWorkspace deletes one of the repo's workspaces.
+func (h *apiHandler) DeleteRepoWorkspace(w http.ResponseWriter, r *http.Request, name apiv1.RepoName, workspace string) {
+	if !h.workspaceRepo(w, r, name) {
+		return
+	}
+	err := h.s.cfg.Workspaces.Delete(r.Context(), name, workspace)
+	if errors.Is(err, k8s.ErrWorkspaceNotFound) {
+		writeJSONError(w, http.StatusNotFound, "workspace "+workspace+" not found")
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "delete workspace", "component", "webui", "repo", name, "workspace", workspace, "err", err)
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
+		return
+	}
+	user, _ := h.s.authenticatedUser(r)
+	slog.InfoContext(r.Context(), "workspace deleted", "component", "webui", "repo", name, "workspace", workspace, "by", user)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// workspaceRepo answers 503 when workspaces are off and 404 for an unknown
+// repo, and reports whether the handler may go on.
+func (h *apiHandler) workspaceRepo(w http.ResponseWriter, r *http.Request, name string) bool {
+	if h.s.cfg.Workspaces == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "IDE workspaces are not enabled on this daemon (--workspace-templates)")
+		return false
+	}
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return false
+	}
+	_, err := h.s.cfg.ConfigDB.LoadOne(r.Context(), name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return false
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	return true
+}
+
+func toAPIWorkspace(ws k8s.Workspace) apiv1.Workspace {
+	return apiv1.Workspace{
+		Name:      ws.Name,
+		Branch:    ws.Branch,
+		Owner:     ws.Owner,
+		CreatedAt: ws.Created,
+		Ready:     ws.Ready,
+		Reason:    ws.Reason,
+		Message:   ws.Message,
+		Sandbox:   ws.Sandbox,
+	}
+}
