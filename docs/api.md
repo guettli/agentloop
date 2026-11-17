@@ -68,6 +68,7 @@ Bearer tokens carry one or more scopes:
 | `read`   | every `GET` under `/api/v1`                                            |
 | `act`    | additionally, every mutating endpoint (`POST`/`DELETE`/…)               |
 | `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
+| `ssh`    | the SSH tunnel to the token owner's IDE workspaces only (`agentloop ssh-proxy`) |
 
 `config` exists for automation that should edit loop configuration and nothing
 else. `act` still gates 28 endpoints, three of which escalate — it mints successor tokens,
@@ -92,7 +93,15 @@ that repo's Secret mounted, on the next tick. It bounds the blast radius
 substantially; it does not remove it. A credential that must not reach a worker's
 secrets at all needs a scope over the prompt endpoints alone.
 
-Cookie sessions always behave as if every scope is granted.
+`ssh` is for the token `agentloop ssh-proxy` keeps on a developer's machine
+(the Web UI's Workspaces tab mints one): it opens
+`GET /api/v1/repos/{name}/workspaces/{workspace}/ssh` to the owner's own
+workspaces and nothing else that mutates. `act` implies `ssh`. Like every
+token it also carries `read`.
+
+Cookie sessions always behave as if every scope is granted, except on the SSH
+tunnel, which refuses them: a web page could otherwise open it with a user's
+cookie.
 
 Missing-credential responses are `401`; scope-mismatch responses are `403`.
 Revoked and expired tokens are indistinguishable from unknown tokens — both

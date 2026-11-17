@@ -66,7 +66,12 @@ tags:
     description: |
       IDE workspaces of a repo's loop: agent-sandbox SandboxClaims against
       the loop's SandboxWarmPool, running the loop's worker environment
-      (#1516 B1). Needs `--workspace-templates`.
+      (#1516 B1). Needs `--workspace-templates`. SSH access goes through
+      `connectRepoWorkspaceSSH` (#1516 B2).
+  - name: ssh-keys
+    description: |
+      The caller's SSH public keys. A new IDE workspace authorizes its
+      owner's keys (#1516 B2).
   - name: changelog
     description: |
       Read-only view of the git log embedded at image build time plus the
@@ -2232,6 +2237,145 @@ paths:
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
 
+  /api/v1/repos/{name}/workspaces/{workspace}/ssh:
+    get:
+      operationId: connectRepoWorkspaceSSH
+      tags: [workspaces]
+      summary: Tunnel an SSH connection to the workspace (WebSocket).
+      description: |
+        Upgrades to a WebSocket and relays its binary messages to and from
+        the workspace's sshd (port 2222). The SSH session itself runs
+        end-to-end between the client and that sshd, which accepts the keys
+        its owner had stored when the workspace was created. Meant as an
+        OpenSSH `ProxyCommand`: `agentloop ssh-proxy <repo> <workspace>`.
+
+        Only an API token of the workspace's owner with the `ssh` scope (or
+        `act`, which implies it) may connect; a browser session cookie is
+        refused (403), so no web page can open the tunnel with a user's
+        cookie.
+      security:
+        - bearerAuth: [ssh]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "101":
+          description: Switched to the WebSocket protocol; the tunnel is open.
+        "400":
+          description: Not a WebSocket upgrade request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The workspace is not ready yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/ssh-keys:
+    get:
+      operationId: listSSHKeys
+      tags: [ssh-keys]
+      summary: List the caller's SSH public keys.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: The caller's keys, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SSHKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: addSSHKey
+      tags: [ssh-keys]
+      summary: Store an SSH public key for the caller.
+      description: |
+        Workspaces created afterwards accept the key; running workspaces
+        keep the keys they started with.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SSHKeyCreate"
+      responses:
+        "201":
+          description: The stored key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SSHKey"
+        "400":
+          description: Not one OpenSSH public key line, or it carries options.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The key is already stored, or the caller has the maximum number of keys.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/ssh-keys/{id}:
+    delete:
+      operationId: deleteSSHKey
+      tags: [ssh-keys]
+      summary: Remove one of the caller's SSH public keys.
+      description: Running workspaces keep accepting it until they are stopped.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Key id (`SSHKey.id`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/v1/repos/{name}/prompts:
     get:
       operationId: listRepoPrompts
@@ -2531,7 +2675,8 @@ components:
         `DELETE /api/v1/tokens/{id}`. The plaintext starts with `agl_`; it
         is shown to the operator exactly once at creation and only its
         SHA-256 hash is persisted. Tokens carry one or more scopes:
-        `read` (all GET endpoints) and `act` (mutating endpoints).
+        `read` (all GET endpoints) and `act` (mutating endpoints), plus the
+        narrow `config` and `ssh` (see `TokenScope`).
 
   schemas:
     Error:
@@ -2922,6 +3067,43 @@ components:
         sandbox:
           type: string
           description: Name of the Sandbox and its Pod; empty until created.
+        sshKeys:
+          type: integer
+          description: Number of the owner's SSH keys the workspace accepts (set at creation).
+        sshUser:
+          type: string
+          description: |
+            Login name for SSH, read from the workspace's sshd. Absent while
+            the workspace is not ready, or when its image predates SSH access.
+    SSHKey:
+      type: object
+      description: An SSH public key of the caller (#1516 B2).
+      additionalProperties: false
+      required: [id, fingerprint, authorizedKey, addedAt]
+      properties:
+        id:
+          type: string
+          description: Key id for `DELETE /api/v1/ssh-keys/{id}`.
+        fingerprint:
+          type: string
+          description: SHA256 fingerprint as `ssh-keygen -l` prints it.
+        authorizedKey:
+          type: string
+          description: The key as one authorized_keys line.
+        comment:
+          type: string
+        addedAt:
+          type: string
+          format: date-time
+    SSHKeyCreate:
+      type: object
+      description: Body of `POST /api/v1/ssh-keys`.
+      additionalProperties: false
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`.
     WorkspaceCreate:
       type: object
       description: Body of `POST /api/v1/repos/{name}/workspaces`.
@@ -5349,7 +5531,7 @@ components:
 
     TokenScope:
       type: string
-      enum: [read, act, config]
+      enum: [read, act, config, ssh]
       description: |
         `read` covers every safe GET on `/api/v1`; `act` is additionally
         required for any mutating endpoint. New tokens always include
@@ -5367,6 +5549,10 @@ components:
         environment of the process a worker runs — so writing one is indirect
         code execution in a Pod with that repo's Secret mounted, one tick
         later. It bounds the blast radius substantially; it does not remove it.
+
+        `ssh` only opens the SSH tunnel to the token owner's IDE workspaces
+        (`connectRepoWorkspaceSSH`), for the token `agentloop ssh-proxy`
+        keeps on a developer's machine. `act` implies `ssh`.
 
     TokenView:
       type: object

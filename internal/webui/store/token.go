@@ -40,10 +40,15 @@ const TokenPlaintextPrefix = "agl_"
 // requirements ("act OR config") collapse to whichever is written last.
 // Without the implication, retagging those endpoints would break every
 // existing act token.
+//
+// TokenScopeSSH only opens the SSH tunnel to the owner's IDE workspaces
+// (#1516 B2), for the token `agentloop ssh-proxy` keeps on a developer's
+// machine. act implies ssh, the same way as config.
 const (
 	TokenScopeRead   = "read"
 	TokenScopeAct    = "act"
 	TokenScopeConfig = "config"
+	TokenScopeSSH    = "ssh"
 )
 
 // tokenIDPattern restricts the public token ID alphabet so a path traversal in
@@ -345,7 +350,7 @@ func normaliseScopes(in []string) ([]string, error) {
 	seen := map[string]bool{TokenScopeRead: true}
 	for _, s := range in {
 		switch s {
-		case TokenScopeRead, TokenScopeAct, TokenScopeConfig:
+		case TokenScopeRead, TokenScopeAct, TokenScopeConfig, TokenScopeSSH:
 			seen[s] = true
 		default:
 			return nil, fmt.Errorf("unknown token scope %q", s)

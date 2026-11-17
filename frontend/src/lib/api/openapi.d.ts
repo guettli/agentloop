@@ -1239,6 +1239,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{name}/workspaces/{workspace}/ssh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tunnel an SSH connection to the workspace (WebSocket).
+         * @description Upgrades to a WebSocket and relays its binary messages to and from
+         *     the workspace's sshd (port 2222). The SSH session itself runs
+         *     end-to-end between the client and that sshd, which accepts the keys
+         *     its owner had stored when the workspace was created. Meant as an
+         *     OpenSSH `ProxyCommand`: `agentloop ssh-proxy <repo> <workspace>`.
+         *
+         *     Only an API token of the workspace's owner with the `ssh` scope (or
+         *     `act`, which implies it) may connect; a browser session cookie is
+         *     refused (403), so no web page can open the tunnel with a user's
+         *     cookie.
+         */
+        get: operations["connectRepoWorkspaceSSH"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the caller's SSH public keys. */
+        get: operations["listSSHKeys"];
+        put?: never;
+        /**
+         * Store an SSH public key for the caller.
+         * @description Workspaces created afterwards accept the key; running workspaces
+         *     keep the keys they started with.
+         */
+        post: operations["addSSHKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ssh-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove one of the caller's SSH public keys.
+         * @description Running workspaces keep accepting it until they are stopped.
+         */
+        delete: operations["deleteSSHKey"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}/prompts": {
         parameters: {
             query?: never;
@@ -1603,6 +1674,30 @@ export interface components {
             message: string;
             /** @description Name of the Sandbox and its Pod; empty until created. */
             sandbox: string;
+            /** @description Number of the owner's SSH keys the workspace accepts (set at creation). */
+            sshKeys?: number;
+            /**
+             * @description Login name for SSH, read from the workspace's sshd. Absent while
+             *     the workspace is not ready, or when its image predates SSH access.
+             */
+            sshUser?: string;
+        };
+        /** @description An SSH public key of the caller (#1516 B2). */
+        SSHKey: {
+            /** @description Key id for `DELETE /api/v1/ssh-keys/{id}`. */
+            id: string;
+            /** @description SHA256 fingerprint as `ssh-keygen -l` prints it. */
+            fingerprint: string;
+            /** @description The key as one authorized_keys line. */
+            authorizedKey: string;
+            comment?: string;
+            /** Format: date-time */
+            addedAt: string;
+        };
+        /** @description Body of `POST /api/v1/ssh-keys`. */
+        SSHKeyCreate: {
+            /** @description One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`. */
+            key: string;
         };
         /** @description Body of `POST /api/v1/repos/{name}/workspaces`. */
         WorkspaceCreate: {
@@ -3263,9 +3358,13 @@ export interface components {
          *     environment of the process a worker runs — so writing one is indirect
          *     code execution in a Pod with that repo's Secret mounted, one tick
          *     later. It bounds the blast radius substantially; it does not remove it.
+         *
+         *     `ssh` only opens the SSH tunnel to the token owner's IDE workspaces
+         *     (`connectRepoWorkspaceSSH`), for the token `agentloop ssh-proxy`
+         *     keeps on a developer's machine. `act` implies `ssh`.
          * @enum {string}
          */
-        TokenScope: "read" | "act" | "config";
+        TokenScope: "read" | "act" | "config" | "ssh";
         /**
          * @description Metadata for one persisted API token. The plaintext is never echoed —
          *     only the hash is stored, and only `TokenCreated` surfaces the
@@ -5727,6 +5826,145 @@ export interface operations {
             404: components["responses"]["NotFound"];
             502: components["responses"]["WorkspacesBackendError"];
             503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    connectRepoWorkspaceSSH: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switched to the WebSocket protocol; the tunnel is open. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a WebSocket upgrade request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The workspace is not ready yet. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    listSSHKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's keys, oldest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SSHKey"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    addSSHKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SSHKeyCreate"];
+            };
+        };
+        responses: {
+            /** @description The stored key. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SSHKey"];
+                };
+            };
+            /** @description Not one OpenSSH public key line, or it carries options. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description The key is already stored, or the caller has the maximum number of keys. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteSSHKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Key id (`SSHKey.id`). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listRepoPrompts: {

@@ -13,12 +13,18 @@ import (
 )
 
 // WorkspaceManager creates, lists and deletes a loop's IDE workspaces
-// (#1516 B1). The daemon wires the agent-sandbox implementation when
-// --workspace-templates is on; nil disables the workspace endpoints (503).
+// (#1516 B1) and finds a workspace's sshd (B2). The daemon wires the
+// agent-sandbox implementation when --workspace-templates is on; nil disables
+// the workspace endpoints (503).
 type WorkspaceManager interface {
 	List(ctx context.Context, loop string) ([]k8s.Workspace, error)
-	Create(ctx context.Context, loop, branch, owner string) (*k8s.Workspace, error)
+	// Create claims a workspace whose sshd accepts sshKeys
+	// (authorized_keys lines).
+	Create(ctx context.Context, loop, branch, owner string, sshKeys []string) (*k8s.Workspace, error)
 	Delete(ctx context.Context, loop, name string) error
+	// SSHTarget returns the workspace and its sshd's address; errors are
+	// k8s.ErrWorkspaceNotFound, k8s.ErrWorkspaceNotReady or a backend error.
+	SSHTarget(ctx context.Context, loop, name string) (*k8s.Workspace, string, error)
 }
 
 // workspaceBackendError answers a failed agent-sandbox call; the details
@@ -58,7 +64,16 @@ func (h *apiHandler) CreateRepoWorkspace(w http.ResponseWriter, r *http.Request,
 		branch = *body.Branch
 	}
 	user, _ := h.s.authenticatedUser(r)
-	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, branch, user)
+	stored, err := h.s.cfg.Store.ListSSHKeys(user)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "read SSH keys: "+err.Error())
+		return
+	}
+	keys := make([]string, 0, len(stored))
+	for _, k := range stored {
+		keys = append(keys, k.AuthorizedKey)
+	}
+	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, branch, user, keys)
 	if errors.Is(err, k8s.ErrInvalidBranch) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -129,5 +144,7 @@ func toAPIWorkspace(ws k8s.Workspace) apiv1.Workspace {
 		Reason:    ws.Reason,
 		Message:   ws.Message,
 		Sandbox:   ws.Sandbox,
+		SshKeys:   &ws.SSHKeys,
+		SshUser:   strPtrOrNil(ws.SSHUser),
 	}
 }

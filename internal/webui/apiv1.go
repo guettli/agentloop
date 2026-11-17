@@ -89,7 +89,7 @@ func (p *principal) hasScope(scope string) bool {
 		if s == scope {
 			return true
 		}
-		if scope == store.TokenScopeConfig && s == store.TokenScopeAct {
+		if (scope == store.TokenScopeConfig || scope == store.TokenScopeSSH) && s == store.TokenScopeAct {
 			return true
 		}
 	}
