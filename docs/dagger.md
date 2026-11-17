@@ -58,5 +58,5 @@ The `golangci-lint` pin is duplicated as a `golangciVersion` constant in
 
 The pipeline is just Go. To add a new check, write a new exported method on
 the `Agentloop` struct in `.dagger/main.go`, then add it to the `Check` fan-out
-so CI picks it up. After every edit, run `dagger develop` from `.dagger/` to
-regenerate the engine bindings.
+so CI picks it up. There is no codegen step to run: the engine regenerates the
+bindings whenever it loads the module (`dagger develop` is gone since Dagger 1.0).
