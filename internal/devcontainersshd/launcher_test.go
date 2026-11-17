@@ -113,6 +113,23 @@ func TestLauncherAuthorizedKeysAndUserBanner(t *testing.T) {
 	}
 }
 
+// TestLauncherBannerPrefersUSER: $USER wins when it is the running uid
+// (two passwd entries can share it), and is ignored otherwise.
+func TestLauncherBannerPrefersUSER(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := runLauncher(t, true, "USER=root")
+	if u.Uid != "0" && !strings.Contains(cfg, "agentloop-user="+u.Username+"\n") {
+		t.Errorf("foreign $USER used:\n%s", cfg)
+	}
+	cfg = runLauncher(t, true, "USER="+u.Username)
+	if !strings.Contains(cfg, "agentloop-user="+u.Username+"\n") {
+		t.Errorf("$USER not used:\n%s", cfg)
+	}
+}
+
 func TestLauncherWithoutSetEnvSupport(t *testing.T) {
 	cfg := runLauncher(t, false, "GOCACHE=/cache/go")
 	if strings.Contains(cfg, "\nSetEnv") || !strings.Contains(cfg, "Port 2222") {
