@@ -123,7 +123,7 @@ func TestCreateWorkspace(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	ctx := context.Background()
 	keys := []string{"ssh-ed25519 AAAAa alice@a", "ssh-ed25519 AAAAb"}
-	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", "feature/x", "alice", keys)
+	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Branch: "feature/x", Owner: "alice", SSHKeys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestCreateWorkspace(t *testing.T) {
 
 	// The base branch needs no env, and so no clone-repo.
 	f2, c2 := newFakeClaimAPI(t, false)
-	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob", nil)
+	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "bob", SSHKeys: nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,15 +156,33 @@ func TestCreateWorkspace(t *testing.T) {
 		t.Errorf("default-branch claim sets env: %s", body)
 	}
 	// A branch without a checkout to put it in is refused before any claim.
-	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "feature/x", "bob", nil); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "feature/x", Owner: "bob", SSHKeys: nil}); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("branch without clone-repo: err = %v", err)
 	}
-	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", "--upload-pack=x", "bob", nil); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Branch: "--upload-pack=x", Owner: "bob", SSHKeys: nil}); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("option-like branch: err = %v", err)
 	}
-	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob", []string{"ssh-ed25519 AAAA\ncommand=x"}); err == nil {
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "bob", SSHKeys: []string{"ssh-ed25519 AAAA\ncommand=x"}}); err == nil {
 		t.Error("key with a line break accepted")
 	}
+	// The git proxy credentials go to clone-repo, and only when there is one.
+	w3, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Owner: "alice", GitURL: "https://al/workspace-git/acme", GitToken: "123.mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := json.Marshal(f.claims[w3.Name])
+	if want := `"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_GIT_URL","value":"https://al/workspace-git/acme"},` +
+		`{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_GIT_TOKEN","value":"123.mac"}]`; !strings.Contains(string(body3), want) {
+		t.Errorf("claim lacks %s: %s", want, body3)
+	}
+	w4, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Owner: "bob", GitURL: "https://al/workspace-git/acme", GitToken: "123.mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := json.Marshal(f2.claims[w4.Name]); strings.Contains(string(body), "GIT_TOKEN") {
+		t.Errorf("token given to a workspace without clone-repo: %s", body)
+	}
+	delete(f2.claims, w4.Name)
 	if len(f2.claims) != 1 {
 		t.Errorf("claims = %d, want only the default-branch one", len(f2.claims))
 	}
@@ -262,7 +280,7 @@ func TestValidBranch(t *testing.T) {
 func TestCreateWorkspaceWithoutPool(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	f.noPool = true
-	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", "", "alice", nil); !errors.Is(err, ErrWorkspacesNotReady) {
+	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "alice", SSHKeys: nil}); !errors.Is(err, ErrWorkspacesNotReady) {
 		t.Fatalf("err = %v, want ErrWorkspacesNotReady", err)
 	}
 	if len(f.claims) != 0 {

@@ -237,12 +237,35 @@ func (c sandboxClaim) workspace() Workspace {
 	return w
 }
 
-// CreateWorkspace claims a new workspace of loopName for owner, checking out
-// branch ("" = the loop's base branch). A branch needs the template's
-// clone-repo init container (devcontainer mode with RunStore clone); other
-// workspaces have no checkout to put it in. sshKeys (authorized_keys lines)
-// are the keys the workspace's sshd accepts.
-func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, branch, owner string, sshKeys []string) (*Workspace, error) {
+// WorkspaceRequest is what a new workspace is created with.
+type WorkspaceRequest struct {
+	// Branch is the branch to check out; "" is the loop's base branch.
+	Branch string
+	// Owner is the user the workspace belongs to.
+	Owner string
+	// SSHKeys are the authorized_keys lines the workspace's sshd accepts.
+	SSHKeys []string
+	// GitURL and GitToken, when set, make clone-repo clone through the
+	// daemon's read-only git proxy (#1516 B3) instead of from the forge
+	// directly, so private repos clone without a forge credential in the
+	// Pod. GitToken is a short-lived token for this one repo.
+	GitURL   string
+	GitToken string
+}
+
+// WorkspaceGitURLEnv and WorkspaceGitTokenEnv are the clone-repo env vars a
+// claim sets to clone through the daemon's git proxy.
+const (
+	WorkspaceGitURLEnv   = "AGENTLOOP_WORKSPACE_GIT_URL"
+	WorkspaceGitTokenEnv = "AGENTLOOP_WORKSPACE_GIT_TOKEN"
+)
+
+// CreateWorkspace claims a new workspace of loopName for req.Owner. A branch
+// needs the template's clone-repo init container (devcontainer mode with
+// RunStore clone); other workspaces have no checkout to put it in. The git
+// proxy credentials go to clone-repo only, and only when there is one.
+func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName string, req WorkspaceRequest) (*Workspace, error) {
+	branch, owner, sshKeys := req.Branch, req.Owner, req.SSHKeys
 	if !ValidBranch(branch) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidBranch, branch)
 	}
@@ -253,15 +276,22 @@ func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, b
 		return nil, fmt.Errorf("k8s: get SandboxWarmPool %s: %w", poolPath, err)
 	}
 	var env []claimEnv
-	if branch != "" {
+	if branch != "" || req.GitURL != "" {
 		hasClone, err := templateHasInit(ctx, client, namespace, WorkspaceTemplateName(loopName), "clone-repo")
 		if err != nil {
 			return nil, err
 		}
-		if !hasClone {
+		if !hasClone && branch != "" {
 			return nil, fmt.Errorf("%w: loop %s's workspaces have no checkout to switch to %q (only devcontainer loops clone)", ErrInvalidBranch, loopName, branch)
 		}
-		env = []claimEnv{{ContainerName: "clone-repo", Name: WorkspaceBranchEnv, Value: branch}}
+		if hasClone && branch != "" {
+			env = append(env, claimEnv{ContainerName: "clone-repo", Name: WorkspaceBranchEnv, Value: branch})
+		}
+		if hasClone && req.GitURL != "" {
+			env = append(env,
+				claimEnv{ContainerName: "clone-repo", Name: WorkspaceGitURLEnv, Value: req.GitURL},
+				claimEnv{ContainerName: "clone-repo", Name: WorkspaceGitTokenEnv, Value: req.GitToken})
+		}
 	}
 	for _, k := range sshKeys {
 		if strings.ContainsAny(k, "\r\n") {

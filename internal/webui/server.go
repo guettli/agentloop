@@ -303,6 +303,10 @@ type Server struct {
 	claudeAuth *claudeAuth
 	geminiAuth *geminiAuth
 
+	// workspaceGitTransport, when set, carries the workspace git proxy's
+	// upstream requests (tests point it at a TLS test server).
+	workspaceGitTransport http.RoundTripper
+
 	// pollerMu guards poller against concurrent read/write between the
 	// goroutine that owns RunEventPoller and request handlers that read the
 	// cached dashboard snapshot off it (issue #908).
@@ -495,6 +499,10 @@ func (s *Server) routes() {
 	// /webhooks the same way: it authenticates itself via the loop's shared
 	// secret rather than a session cookie.
 	s.mux.HandleFunc("POST /alerts/{loop}", s.handleAlert)
+
+	// The workspace git proxy (#1516 B3) authenticates itself with the
+	// short-lived per-repo token a workspace's clone-repo carries.
+	s.mux.HandleFunc(workspaceGitPrefix+"{repo}/{op...}", s.handleWorkspaceGit)
 
 	// /metrics is intentionally unauthenticated: Prometheus scrapers do not
 	// carry session cookies. The operator binds the listener to localhost or

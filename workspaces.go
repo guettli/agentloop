@@ -14,8 +14,8 @@ func (k k8sWorkspaces) List(ctx context.Context, loop string) ([]k8s.Workspace, 
 	return k8s.ListWorkspaces(ctx, k.client, k.client.Namespace, loop)
 }
 
-func (k k8sWorkspaces) Create(ctx context.Context, loop, branch, owner string, sshKeys []string) (*k8s.Workspace, error) {
-	return k8s.CreateWorkspace(ctx, k.client, k.client.Namespace, loop, branch, owner, sshKeys)
+func (k k8sWorkspaces) Create(ctx context.Context, loop string, req k8s.WorkspaceRequest) (*k8s.Workspace, error) {
+	return k8s.CreateWorkspace(ctx, k.client, k.client.Namespace, loop, req)
 }
 
 func (k k8sWorkspaces) SSHTarget(ctx context.Context, loop, name string) (*k8s.Workspace, string, error) {
