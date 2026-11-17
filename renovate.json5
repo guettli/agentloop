@@ -82,6 +82,17 @@
       depNameTemplate: "clickhouse/clickhouse-server",
       datasourceTemplate: "docker",
     },
+    // Dagger CLI pin (.github/workflows/ci.yml DAGGER_VERSION). Picked up via
+    // the `# renovate:` comment above it. Betas are git tags, not GitHub
+    // releases, hence github-tags; versioning=semver keeps the -beta.N suffix
+    // (the regex default, semver-coerced, drops it).
+    {
+      customType: "regex",
+      fileMatch: ["^\\.github/workflows/ci\\.yml$"],
+      matchStrings: [
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s+versioning=(?<versioning>\\S+)\\s+extractVersion=(?<extractVersion>\\S+)\\s*\\n\\s*[A-Z_]+:\\s*\"(?<currentValue>[^\"]+)\"",
+      ],
+    },
   ],
 
   // Group updates whenever the same version is pinned in more than
@@ -94,16 +105,25 @@
       matchPackageNames: ["/^golang\\.org\\/x\\//"],
       groupName: "golang.org/x",
     },
-    // golang.org/x/* modules share a release cadence; bumping them
-    // separately just creates noise.
-    {
-      matchPackageNames: ["/^golang\\.org\\/x\\//"],
-      groupName: "golang.org/x",
-    },
     // Lock-file refreshes are low risk and gated by CI.
     {
       matchUpdateTypes: ["lockFileMaintenance"],
       automerge: true,
+    },
+    // Dagger: the CLI must equal the shared engine on tc, which gitops bumps
+    // (its own "dagger lock-step" PR, merged FIRST, restarts the engine). This
+    // PR is never automerged: merge it after the gitops one, then re-run CI.
+    // allowedVersions drops the registry-only -gpu variants, which semver
+    // ranks above plain betas. Keep this rule LAST so no later rule overrides
+    // it (repoconfig_test.go).
+    {
+      matchDepNames: ["dagger/dagger"],
+      groupName: "dagger lock-step",
+      versioning: "semver",
+      allowedVersions: "/^[0-9]+\\.[0-9]+\\.[0-9]+(-(beta|rc)\\.[0-9]+)?$/",
+      automerge: false,
+      prConcurrentLimit: 0,
+      prHourlyLimit: 0,
     },
   ],
 }

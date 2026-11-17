@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=^v(?<version>.+)$
   DAGGER_VERSION: "1.0.0-beta.27"
 
 jobs:
@@ -82,9 +83,9 @@ jobs:
       # `call:` here produced a no-op `dagger call -m .dagger` that just
       # listed functions while CI reported success.
       #
-      # DAGGER_VERSION must equal the engine tag pinned in
-      # gitops: ansible/tc/systemd/system/dagger-engine.service -- CLI and
-      # engine are lock-stepped and a mismatch fails the handshake.
+      # DAGGER_VERSION must equal the shared engine on tc, pinned in gitops:
+      # k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml. Renovate
+      # bumps it in a "dagger lock-step" PR; merge the gitops one first.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         with:
