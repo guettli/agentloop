@@ -9,6 +9,7 @@
   import QuestionsForm from "../lib/QuestionsForm.svelte";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
   import Chat from "../lib/Chat.svelte";
+  import Takeover from "../lib/Takeover.svelte";
   import AttachmentButton from "../lib/AttachmentButton.svelte";
   import { appendSnippet } from "../lib/attachments";
 
@@ -257,6 +258,11 @@
   // Whether a live agent currently owns this issue — actions that move the
   // issue are disabled while it does, matching the loop's own locking.
   let running = $derived(!!detail && detail.issue.hasLock && detail.issue.lockLive);
+  // A developer can take the issue over once the agent's PR is open (#1516
+  // B3); the server checks the rest (agent finished, PR feedback on).
+  let canTakeOver = $derived(
+    !closed && !!detail?.issue.codePRNumber && detail?.issue.codePRState === "open" && !isNeedSupervisor,
+  );
   // Whether an agent has parked a question here waiting for a chat reply.
   // The parking flow tags the issue with a `loop/<prompt>-waiting` label
   // (see `parkForChat` in internal/loop/chat_flow.go); the Chat composer is
@@ -636,6 +642,8 @@
       </div>
     {/if}
   </div>
+
+  <Takeover {loop} {number} {running} {canTakeOver} />
 
   {#if showQuestions}
     <div id="questions" class="card" style="margin-top:1rem">

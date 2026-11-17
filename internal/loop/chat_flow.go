@@ -164,6 +164,11 @@ func (r *Runner) resumeParkedChats(ctx context.Context) error {
 // resumeOneChat is the per-issue body of resumeParkedChats, split out so
 // tests can drive it directly.
 func (r *Runner) resumeOneChat(ctx context.Context, n int) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(n) {
+		return nil
+	}
 	cs := r.chatStoreFor(n)
 	th, msgs, err := cs.Load()
 	if err != nil {

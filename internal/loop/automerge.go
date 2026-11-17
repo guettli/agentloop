@@ -97,6 +97,11 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 }
 
 func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(issue.Number) {
+		return nil
+	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
 	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
 	if err != nil {
