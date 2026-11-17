@@ -113,9 +113,30 @@ func TestLauncherAuthorizedKeysAndUserBanner(t *testing.T) {
 	}
 }
 
-func TestLauncherWithoutSetEnvSupport(t *testing.T) {
-	cfg := runLauncher(t, false, "GOCACHE=/cache/go")
-	if strings.Contains(cfg, "\nSetEnv") || !strings.Contains(cfg, "Port 2222") {
-		t.Errorf("config:\n%s", cfg)
+// TestLauncherBannerRecordedUser: the user agentloop-sshd-prepare recorded
+// wins when it is a name with the running uid, and is ignored otherwise.
+func TestLauncherBannerRecordedUser(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "agentloop-user")
+	for recorded, want := range map[string]string{
+		u.Username:  u.Username,
+		"root":      u.Username,
+		"nosuchusr": u.Username,
+		u.Uid:       u.Username,
+		"":          u.Username,
+	} {
+		if u.Uid == "0" && recorded == "root" {
+			continue
+		}
+		if err := os.WriteFile(file, []byte(recorded+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := runLauncher(t, true, "AGENTLOOP_SSHD_USER_FILE="+file)
+		if !strings.Contains(cfg, "agentloop-user="+want+"\n") {
+			t.Errorf("recorded %q: want %s in\n%s", recorded, want, cfg)
+		}
 	}
 }

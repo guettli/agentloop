@@ -1010,7 +1010,10 @@ and two scripts:
   `SetEnv`.
 
 The keys come from AgentLoop (see *SSH into a workspace*), and the version
-banner names the login user. Without a RunStore clone (envbuilder clones by itself) there is no
+banner names the login user. The feature is added with the option
+`contentHash` set to the hash of its files: envbuilder's layer cache keys a
+local feature's install step on its `RUN` line only, so without it a changed
+feature would reuse the previous install layer. Without a RunStore clone (envbuilder clones by itself) there is no
 checkout to add the feature to, and the image has no sshd.
 
 Flags:

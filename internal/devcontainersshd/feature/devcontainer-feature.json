@@ -2,5 +2,12 @@
   "id": "agentloop-sshd",
   "version": "1.0.0",
   "name": "agentloop sshd",
-  "description": "OpenSSH server for agentloop IDE workspaces, started as the remote user on port 2222 by agentloop-sshd (agentloop#1516 A4). Added by agentloop's devcontainer prebuild; not part of the repo."
+  "description": "OpenSSH server for agentloop IDE workspaces, started as the remote user on port 2222 by agentloop-sshd (agentloop#1516 A4). Added by agentloop's devcontainer prebuild; not part of the repo.",
+  "options": {
+    "contentHash": {
+      "type": "string",
+      "default": "",
+      "description": "Hash of this feature's files, set by agentloop. envbuilder's layer cache keys a local feature's install step on its RUN line only, not on the files; the hash in that line makes a changed feature rebuild."
+    }
+  }
 }
