@@ -152,7 +152,7 @@ func TestInjectAbsolutePathStringFeatureAndNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
-	for _, want := range []string{`"ghcr.io/x/y:1": "latest"`, `"big": 9007199254740993`, `"./agentloop-sshd": {}`} {
+	for _, want := range []string{`"ghcr.io/x/y:1": "latest"`, `"big": 9007199254740993`, `"./agentloop-sshd": {`, `"contentHash": "` + Version() + `"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("devcontainer.json lacks %s:\n%s", want, b)
 		}
@@ -166,5 +166,23 @@ func TestVersionIsStable(t *testing.T) {
 	a, b := Version(), Version()
 	if a != b || len(a) != 16 {
 		t.Fatalf("Version() = %q, then %q", a, b)
+	}
+}
+
+// TestFeatureDeclaresInjectedOptions: envbuilder fails the build on an
+// option the feature does not declare.
+func TestFeatureDeclaresInjectedOptions(t *testing.T) {
+	b, err := feature.ReadFile("feature/devcontainer-feature.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Options map[string]any `json:"options"`
+	}
+	if err := json.Unmarshal(b, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := spec.Options["contentHash"]; !ok {
+		t.Errorf("devcontainer-feature.json does not declare contentHash: %s", b)
 	}
 }

@@ -144,7 +144,10 @@ func Inject(workspace string, opts Options) (string, error) {
 	default:
 		return "", skip("%s: features is not an object", jsonPath)
 	}
-	features[FeatureRef] = map[string]any{}
+	// The hash becomes part of envbuilder's RUN line for the feature, the
+	// only thing kaniko's layer cache keys that step on: without it, a
+	// changed feature would reuse the old install layer.
+	features[FeatureRef] = map[string]any{"contentHash": Version()}
 	spec["features"] = features
 
 	target := filepath.Join(dir, FeatureDir)
