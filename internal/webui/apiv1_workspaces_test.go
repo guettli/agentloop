@@ -17,19 +17,29 @@ import (
 type fakeWorkspaces struct {
 	list    []k8s.Workspace
 	created []string // "loop branch owner"
+	keys    [][]string
 	deleted []string // "loop name"
 	err     error
+	// target answers SSHTarget.
+	target    *k8s.Workspace
+	targetErr error
+	addr      string
+}
+
+func (f *fakeWorkspaces) SSHTarget(_ context.Context, loop, name string) (*k8s.Workspace, string, error) {
+	return f.target, f.addr, f.targetErr
 }
 
 func (f *fakeWorkspaces) List(_ context.Context, loop string) ([]k8s.Workspace, error) {
 	return f.list, f.err
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, loop, branch, owner string) (*k8s.Workspace, error) {
+func (f *fakeWorkspaces) Create(_ context.Context, loop, branch, owner string, keys []string) (*k8s.Workspace, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	f.created = append(f.created, loop+" "+branch+" "+owner)
+	f.keys = append(f.keys, keys)
 	return &k8s.Workspace{Name: "ws-" + loop + "-abcdef", Loop: loop, Branch: branch, Owner: owner, Reason: "Pending"}, nil
 }
 

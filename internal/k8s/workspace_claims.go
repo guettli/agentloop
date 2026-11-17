@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,7 +21,8 @@ import (
 // SandboxTemplate (WorkspaceTemplates keeps both). The pool has no replicas:
 // the controller creates each workspace's Sandbox from the template when it is
 // claimed ("cold path") and deletes it with the claim, its owner. The claim
-// sets the branch for the template's clone-repo init container.
+// sets the branch for the template's clone-repo init container and the
+// owner's SSH keys for the worker container's sshd (B2, workspace_ssh.go).
 
 const (
 	sandboxWarmPoolAPIVersion = "extensions.agents.x-k8s.io/v1beta1"
@@ -33,6 +36,9 @@ const (
 	// created a workspace and which branch it checked out.
 	workspaceOwnerAnnotation  = "agentloop.io/workspace-owner"
 	workspaceBranchAnnotation = "agentloop.io/workspace-branch"
+	// workspaceSSHKeysAnnotation records how many of the owner's SSH keys the
+	// workspace was given.
+	workspaceSSHKeysAnnotation = "agentloop.io/workspace-ssh-keys"
 	// workspaceClaimLabel marks claims agentloop created; listing and deleting
 	// select on it, so other claims in the namespace are never touched.
 	workspaceClaimLabel = "agentloop.io/workspace"
@@ -118,6 +124,11 @@ type Workspace struct {
 	Message string
 	// Sandbox is the Sandbox (and Pod) name once the controller made it.
 	Sandbox string
+	// SSHKeys is how many of the owner's SSH keys the workspace accepts.
+	SSHKeys int
+	// SSHUser is the login name of the workspace's sshd, read from its
+	// banner; "" while not ready or for an image without it.
+	SSHUser string
 }
 
 // ErrWorkspaceNotFound is returned for a workspace that does not exist in
@@ -212,6 +223,7 @@ func (c sandboxClaim) workspace() Workspace {
 		Sandbox: c.Status.Sandbox.Name,
 		Reason:  "Pending",
 	}
+	w.SSHKeys, _ = strconv.Atoi(c.Metadata.Annotations[workspaceSSHKeysAnnotation])
 	if c.Metadata.CreationTimestamp != nil {
 		w.Created = *c.Metadata.CreationTimestamp
 	}
@@ -228,8 +240,9 @@ func (c sandboxClaim) workspace() Workspace {
 // CreateWorkspace claims a new workspace of loopName for owner, checking out
 // branch ("" = the loop's base branch). A branch needs the template's
 // clone-repo init container (devcontainer mode with RunStore clone); other
-// workspaces have no checkout to put it in.
-func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, branch, owner string) (*Workspace, error) {
+// workspaces have no checkout to put it in. sshKeys (authorized_keys lines)
+// are the keys the workspace's sshd accepts.
+func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, branch, owner string, sshKeys []string) (*Workspace, error) {
 	if !ValidBranch(branch) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidBranch, branch)
 	}
@@ -250,6 +263,16 @@ func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, b
 		}
 		env = []claimEnv{{ContainerName: "clone-repo", Name: WorkspaceBranchEnv, Value: branch}}
 	}
+	for _, k := range sshKeys {
+		if strings.ContainsAny(k, "\r\n") {
+			return nil, fmt.Errorf("k8s: SSH key with a line break")
+		}
+	}
+	if len(sshKeys) > 0 {
+		// No container name: agent-sandbox gives it to the template's first
+		// container, the workspace's (podspec puts the sidecar after it).
+		env = append(env, claimEnv{Name: WorkspaceAuthorizedKeysEnv, Value: strings.Join(sshKeys, "\n")})
+	}
 	suffix := make([]byte, 3)
 	if _, err := rand.Read(suffix); err != nil {
 		return nil, err
@@ -263,10 +286,14 @@ func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, b
 		APIVersion: sandboxClaimAPIVersion,
 		Kind:       sandboxClaimKind,
 		Metadata: claimMeta{
-			Name:        name,
-			Namespace:   namespace,
-			Labels:      workspaceClaimLabels(loopName),
-			Annotations: map[string]string{workspaceOwnerAnnotation: owner, workspaceBranchAnnotation: branch},
+			Name:      name,
+			Namespace: namespace,
+			Labels:    workspaceClaimLabels(loopName),
+			Annotations: map[string]string{
+				workspaceOwnerAnnotation:   owner,
+				workspaceBranchAnnotation:  branch,
+				workspaceSSHKeysAnnotation: strconv.Itoa(len(sshKeys)),
+			},
 		},
 		Spec: sandboxClaimSpec{WarmPoolRef: nameRef{Name: WorkspacePoolName(loopName)}, Env: env},
 	}
@@ -312,14 +339,24 @@ func ListWorkspaces(ctx context.Context, client *Client, namespace, loopName str
 	if err := client.do(ctx, http.MethodGet, path, nil, &list); err != nil {
 		return nil, fmt.Errorf("k8s: list SandboxClaims: %w", err)
 	}
-	out := make([]Workspace, 0, len(list.Items))
-	for _, c := range list.Items {
-		w := c.workspace()
-		if !w.Ready && w.Sandbox != "" {
-			explainWorkspacePod(ctx, client, namespace, &w)
+	out := make([]Workspace, len(list.Items))
+	var wg sync.WaitGroup
+	for i, c := range list.Items {
+		out[i] = c.workspace()
+		w := &out[i]
+		switch {
+		case !w.Ready && w.Sandbox != "":
+			explainWorkspacePod(ctx, client, namespace, w)
+		case w.Ready && w.Sandbox != "":
+			// Probing dials each Pod; do them side by side.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fillSSHUser(ctx, client, namespace, w)
+			}()
 		}
-		out = append(out, w)
 	}
+	wg.Wait()
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].Created.Equal(out[j].Created) {
 			return out[i].Created.After(out[j].Created)

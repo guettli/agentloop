@@ -3,6 +3,7 @@ package devcontainersshd
 import (
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,8 +58,8 @@ func TestLauncherConfig(t *testing.T) {
 	)
 	home := ""
 	for _, line := range strings.Split(cfg, "\n") {
-		if strings.HasPrefix(line, "AuthorizedKeysFile ") {
-			home = strings.TrimSuffix(strings.TrimPrefix(line, "AuthorizedKeysFile "), "/.ssh/authorized_keys")
+		if f := strings.Fields(line); len(f) == 3 && f[0] == "AuthorizedKeysFile" {
+			home = strings.TrimSuffix(f[1], "/.ssh/authorized_keys")
 		}
 	}
 	if home == "" || !strings.HasSuffix(home, "/home") {
@@ -75,6 +76,40 @@ func TestLauncherConfig(t *testing.T) {
 		if strings.Contains(cfg, bad) {
 			t.Errorf("config contains %s:\n%s", bad, cfg)
 		}
+	}
+}
+
+func TestLauncherAuthorizedKeysAndUserBanner(t *testing.T) {
+	keys := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA a@x\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB b@y"
+	cfg := runLauncher(t, true, "AGENTLOOP_SSHD_AUTHORIZED_KEYS="+keys)
+	var file string
+	for _, line := range strings.Split(cfg, "\n") {
+		if f := strings.Fields(line); len(f) == 3 && f[0] == "AuthorizedKeysFile" {
+			file = f[2]
+		}
+	}
+	if file == "" {
+		t.Fatalf("no second AuthorizedKeysFile:\n%s", cfg)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != keys+"\n" {
+		t.Errorf("authorized keys = %q", got)
+	}
+	if fi, _ := os.Stat(file); fi.Mode().Perm() != 0o600 {
+		t.Errorf("authorized keys mode %v", fi.Mode())
+	}
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cfg, "\nVersionAddendum agentloop-user="+u.Username+"\n") {
+		t.Errorf("no user banner for %s:\n%s", u.Username, cfg)
+	}
+	if strings.Contains(cfg, "AAAAC3") {
+		t.Errorf("keys leaked into the config:\n%s", cfg)
 	}
 }
 

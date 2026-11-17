@@ -137,5 +137,10 @@ func (stubServer) UpdateRepoPrompt(http.ResponseWriter, *http.Request, string, s
 func (stubServer) ListRepoWorkspaces(http.ResponseWriter, *http.Request, string)          {}
 func (stubServer) CreateRepoWorkspace(http.ResponseWriter, *http.Request, string)         {}
 func (stubServer) DeleteRepoWorkspace(http.ResponseWriter, *http.Request, string, string) {}
+func (stubServer) ConnectRepoWorkspaceSSH(http.ResponseWriter, *http.Request, string, string) {
+}
+func (stubServer) ListSSHKeys(http.ResponseWriter, *http.Request)          {}
+func (stubServer) AddSSHKey(http.ResponseWriter, *http.Request)            {}
+func (stubServer) DeleteSSHKey(http.ResponseWriter, *http.Request, string) {}
 func (stubServer) DeleteRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
 }

@@ -863,6 +863,51 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
 - Any signed-in user may create and stop workspaces; an API token needs the
   `act` scope (listing: `read`).
 
+#### SSH into a workspace
+
+`ssh` reaches a workspace through the daemon over HTTPS (#1516, B2); there is
+no SSH port on the cluster's edge and no gateway service:
+
+```
+ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo>/workspaces/<ws>/ssh
+    ─▶ daemon (token, owner) ─TCP─▶ <workspace Pod IP>:2222 (sshd)
+```
+
+- **Keys.** Users store public keys in the Workspaces tab (`/api/v1/ssh-keys`;
+  files under `<webui dir>/ssh-keys/`). A new workspace gets its owner's keys:
+  the claim sets `AGENTLOOP_SSHD_AUTHORIZED_KEYS` on the template's first
+  container, and `agentloop-sshd` writes them to
+  `$HOME/.agentloop-sshd/authorized_keys`, next to `$HOME/.ssh/authorized_keys`.
+  A running workspace keeps the keys it started with.
+- **Tunnel.** The endpoint upgrades to a WebSocket and copies bytes to the Pod's
+  sshd. SSH runs end to end between the client and that sshd; the daemon sees
+  only ciphertext. It takes only a bearer token with the `ssh` (or `act`) scope
+  of the workspace's owner; browser cookies are refused. The daemon dials the
+  Pod IP directly, so it needs network access to the nodes the workspaces run
+  on (on the guettli fleet the Liqo node p16 is reachable from vps).
+- **Login name.** sshd without root only lets its own user log in. The
+  launcher adds `agentloop-user=<login>` to the version banner
+  (`VersionAddendum`); the daemon reads it once per Pod and the Web UI puts it
+  into the `~/.ssh/config` block it shows for each ready workspace:
+
+  ```
+  Host ws-acme-1a2b3c
+    User vscode
+    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com acme ws-acme-1a2b3c
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile ~/.ssh/known_hosts_agentloop
+    ServerAliveInterval 30
+  ```
+- **Client.** `agentloop ssh-proxy` reads the token from `--token-file`,
+  `$AGENTLOOP_TOKEN`, or `~/.config/agentloop/token` (an IDE often starts `ssh`
+  without the shell's environment). The Web UI mints a 90-day `ssh` token.
+- **Network.** Nothing limits port 2222 to the daemon yet: anything that can
+  reach a workspace Pod (other Pods, agent workers included) can reach its
+  sshd, which accepts only the owner's keys. A NetworkPolicy in the daemon's
+  namespace would not help on the guettli fleet: workspaces run on Liqo
+  virtual nodes, and Liqo 1.2 does not reflect NetworkPolicies to the remote
+  cluster. It needs a policy in each remote cluster's offloaded namespace.
+
 ### Prebuilt devcontainer images
 
 In devcontainer mode a worker normally runs coder/envbuilder, which builds the
@@ -964,8 +1009,8 @@ and two scripts:
   `PATH`, `GOCACHE` and so on. An sshd older than OpenSSH 7.8 runs without
   `SetEnv`.
 
-Nothing puts keys into `authorized_keys` yet; that comes with the SSH gateway
-(#1516, B2). Without a RunStore clone (envbuilder clones by itself) there is no
+The keys come from AgentLoop (see *SSH into a workspace*), and the version
+banner names the login user. Without a RunStore clone (envbuilder clones by itself) there is no
 checkout to add the feature to, and the image has no sshd.
 
 Flags:

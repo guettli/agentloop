@@ -1,9 +1,11 @@
 <script lang="ts">
   // IDE workspaces of one repo's loop (#1516 B1): create one for a branch,
   // watch it become ready, stop it. A workspace is an agent-sandbox
-  // SandboxClaim; stopping deletes it with its Pod.
+  // SandboxClaim; stopping deletes it with its Pod. SSH goes through
+  // `agentloop ssh-proxy` (B2); the SSH button shows the ~/.ssh/config block.
   import { onDestroy } from "svelte";
   import { api, ApiError, type Workspace } from "./api/client";
+  import SSHAccess from "./SSHAccess.svelte";
 
   let { repo }: { repo: string } = $props();
 
@@ -15,6 +17,8 @@
   let creating = $state(false);
   let stopping = $state<Record<string, boolean>>({});
   let confirmStop = $state<Workspace | null>(null);
+  let showSSH = $state<Workspace | null>(null);
+  let keyCount = $state<number | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   // generation identifies the current repo's polling loop: a response for an
   // earlier repo, or one arriving after the tab closed, is dropped and does
@@ -89,6 +93,19 @@
     }
   }
 
+  // sshConfig is the ~/.ssh/config block for ws. Workspace names are unique,
+  // so accept-new pins each workspace's host key under its own name.
+  function sshConfig(ws: Workspace): string {
+    return [
+      `Host ${ws.name}`,
+      `  User ${ws.sshUser ?? "<login>"}`,
+      `  ProxyCommand agentloop ssh-proxy --server ${location.origin} ${repo} ${ws.name}`,
+      `  StrictHostKeyChecking accept-new`,
+      `  UserKnownHostsFile ~/.ssh/known_hosts_agentloop`,
+      `  ServerAliveInterval 30`,
+    ].join("\n");
+  }
+
   function age(iso: string): string {
     const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
     if (s < 60) return `${s}s`;
@@ -118,8 +135,7 @@
   <p class="muted" style="margin:0.25rem 0 0.75rem">
     An IDE workspace runs the loop's worker environment (the same image the
     agents use) with a checkout of the chosen branch. Stopping it deletes the
-    Pod and everything in it that was not pushed. SSH access follows with the
-    SSH gateway.
+    Pod and everything in it that was not pushed.
   </p>
   {#if unavailable}
     <p class="muted">{unavailable}</p>
@@ -139,6 +155,9 @@
         {creating ? "Creating…" : "Create workspace"}
       </button>
     </form>
+    {#if keyCount === 0}
+      <p class="muted">You have no SSH keys yet: add one under <em>SSH access</em> below before creating a workspace you want to log in to.</p>
+    {/if}
     {#if error}<p class="error">{error}</p>{/if}
     {#if !loaded}
       <p class="muted">Loading…</p>
@@ -174,7 +193,10 @@
                 {/if}
               </td>
               <td class="muted">{age(ws.createdAt)}</td>
-              <td style="text-align:right">
+              <td style="text-align:right;white-space:nowrap">
+                {#if ws.ready}
+                  <button type="button" onclick={() => (showSSH = ws)}>SSH</button>
+                {/if}
                 <button type="button" disabled={stopping[ws.name]} onclick={() => (confirmStop = ws)}>
                   {stopping[ws.name] ? "Stopping…" : "Stop"}
                 </button>
@@ -186,6 +208,34 @@
     {/if}
   {/if}
 </div>
+
+{#if !unavailable}
+  <SSHAccess onKeysChanged={(n) => (keyCount = n)} />
+{/if}
+
+{#if showSSH}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="SSH to workspace">
+    <div class="modal">
+      <h3 style="margin-top:0">SSH to <code>{showSSH.name}</code></h3>
+      {#if showSSH.owner !== "" && showSSH.sshKeys === 0}
+        <p class="error">This workspace was created without SSH keys; add a key and create a new workspace.</p>
+      {/if}
+      {#if !showSSH.sshUser}
+        <p class="muted">The workspace's sshd did not report its login name (still starting, or an image from before SSH access); replace <code>&lt;login&gt;</code>.</p>
+      {/if}
+      <p>Add to <code>~/.ssh/config</code>:</p>
+      <pre class="block">{sshConfig(showSSH)}</pre>
+      <p>
+        Then <code>ssh {showSSH.name}</code>, or in VS Code <em>Remote-SSH: Connect to Host…</em>
+        and pick <code>{showSSH.name}</code>. Needs the <code>agentloop</code> binary and an
+        <code>ssh</code> token (see <em>SSH access</em>). Only the workspace's owner can connect.
+      </p>
+      <div class="row" style="justify-content:flex-end">
+        <button type="button" onclick={() => (showSSH = null)}>Close</button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if confirmStop}
   <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm stop workspace">
@@ -201,6 +251,11 @@
 {/if}
 
 <style>
+  .block {
+    white-space: pre;
+    overflow-x: auto;
+    user-select: all;
+  }
   .stuck {
     font-size: 0.85em;
     margin-top: 0.25rem;
