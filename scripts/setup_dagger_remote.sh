@@ -65,7 +65,7 @@ for attempt in 1 2 3 4 5; do
     fi
     if [ "$attempt" -eq 5 ]; then
         echo "::error::SSH tunnel to the Dagger engine is not accepting connections on localhost:8080."
-        echo "::error::Check dagger-engine on the remote host (gitops: ansible/tc/systemd/system/dagger-engine.service)."
+        echo "::error::Check dagger-engine on the remote host (gitops: k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml)."
         exit 1
     fi
     echo "::warning::tunnel attempt $attempt failed; retrying in $((attempt * 5))s"
@@ -85,4 +85,4 @@ echo "Dagger tunnel up: _EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080"
 # "asCollection" on type "TypeDef"` (#1518) -- which reads like a broken module,
 # not a version pin. There is no fallback. Keep DAGGER_VERSION in ci.yml in
 # lock-step with the engine tag pinned in
-# gitops: ansible/tc/systemd/system/dagger-engine.service.
+# gitops: k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml.
