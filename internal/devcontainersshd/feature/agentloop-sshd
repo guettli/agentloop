@@ -41,13 +41,20 @@ if [ ! -f "$key" ]; then
 fi
 keys="$dir/authorized_keys"
 (umask 077 && printf '%s\n' "${AGENTLOOP_SSHD_AUTHORIZED_KEYS:-}" >"$keys")
-# The login name: $USER (envbuilder sets the devcontainer's user) when it
-# has our uid; id -un would print the first passwd entry with that uid, and
-# images often have two (ubuntu and the devcontainer user share 1000).
+# The login name: the user agentloop-sshd-prepare recorded (envbuilder's
+# TARGET_USER) when it is a name with our uid. id -un prints the first passwd
+# entry with that uid, and images often have two (ubuntu and the devcontainer
+# user share 1000).
 user="$(id -un 2>/dev/null || id -u)"
-if [ -n "${USER:-}" ] && [ "$(id -u "$USER" 2>/dev/null)" = "$(id -u)" ]; then
-	user="$USER"
-fi
+named="$(head -n 1 "${AGENTLOOP_SSHD_USER_FILE:-/run/sshd/agentloop-user}" 2>/dev/null || true)"
+case "$named" in
+'' | [0-9]* | *[!A-Za-z0-9._-]*) ;;
+*)
+	if [ "$(id -u "$named" 2>/dev/null)" = "$(id -u)" ]; then
+		user="$named"
+	fi
+	;;
+esac
 
 config="$dir/sshd_config"
 write_config() {
