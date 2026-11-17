@@ -71,8 +71,8 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 
 	// Same resource as internal/tracing: WithFromEnv picks up
 	// OTEL_RESOURCE_ATTRIBUTES, which is where the deployment sets
-	// tenant=agentloop — the attribute the otelhouse gateway's row policies
-	// key on.
+	// tenant=agentloop — the attribute ClickHouse row policies (where
+	// configured) key on.
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),

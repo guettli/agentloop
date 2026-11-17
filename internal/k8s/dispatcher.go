@@ -177,7 +177,7 @@ type JobDispatcher struct {
 	// Devcontainer turns on devcontainer worker mode: container[0] is replaced
 	// with coder/envbuilder, which builds the repo's .devcontainer/devcontainer.json
 	// in-cluster and runs the agentloop worker inside the result. See
-	// overlayDevcontainerWorker.
+	// overlayDevcontainer.
 	Devcontainer bool
 
 	// EnvbuilderImage is the coder/envbuilder image used in devcontainer mode.
@@ -190,6 +190,18 @@ type JobDispatcher struct {
 	// so the layer cache is on cluster-wide out of the box. Bump the ref to force
 	// a fresh build.
 	EnvbuilderCacheRepo string
+
+	// EnvbuilderCacheSecret is the kubernetes.io/dockerconfigjson Secret with
+	// push/pull access to EnvbuilderCacheRepo. Empty means ghcr-pull.
+	EnvbuilderCacheSecret string
+
+	// Prebuilds, when non-nil, runs devcontainer workers from prebuilt images
+	// (prebuild.go, #1516 A3); see UseDevcontainer. Shared by all dispatchers.
+	Prebuilds *Prebuilds
+
+	// prebuiltImage is the prebuilt image of this loop's devcontainer, or ""
+	// to build it with envbuilder as before.
+	prebuiltImage string
 
 	// GRPC, when non-nil, makes this loop's worker Pods PV-free (issue #1089):
 	// the dispatcher tells each worker to route its file I/O over gRPC to the
@@ -1108,13 +1120,14 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 	d.liveCache.put(name, v, d.now().Add(d.PollInterval))
 }
 
-// overlayWorkerCommand returns a copy of base with the first container's
-// command + args set to "agentloop run-issue …" and the per-issue env added.
-// When workerImage is non-empty it also replaces container[0].image (the
-// per-loop override); otherwise the template's image is kept. Everything else
-// (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
-// untouched so the operator's PodSpec is the source of truth.
-func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+// overlayPlain returns a copy of base with the first container's command +
+// args set to run's main process (for a worker: "agentloop run-issue …") and
+// run's env added. When workerImage is non-empty it also replaces
+// container[0].image (the per-loop override); otherwise the template's image
+// is kept, else the daemon's. Everything else (volumes, securityContext,
+// resources, env_from, imagePullSecrets, …) is left untouched so the
+// operator's PodSpec is the source of truth.
+func overlayPlain(base PodSpec, workerImage, defaultImage string, run podRun) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -1141,8 +1154,8 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 	} else if img, _ := c0["image"].(string); img == "" && defaultImage != "" {
 		c0["image"] = defaultImage
 	}
-	c0["command"] = []string{binary}
-	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath, grpc)
+	c0["command"] = []string{run.Argv[0]}
+	c0["args"] = run.Argv[1:]
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
 	}
@@ -1162,23 +1175,60 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 		}
 	}
 	envs, _ := c0["env"].([]any)
-	extra := issueEnv(issue)
-	if grpc != nil {
-		extra = append(extra, runstoreEnv(grpc)...)
-	}
-	c0["env"] = append(envs, extra...)
-	ensurePrepDataDirs(clone, spec)
+	c0["env"] = append(envs, run.Env...)
+	ensurePrepDataDirs(clone, run.Spec)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
 }
 
-// overlayDevcontainerWorker is the devcontainer-mode counterpart of
-// overlayWorkerCommand. Instead of running the agentloop binary directly, it
-// turns container[0] into coder/envbuilder: envbuilder reads
+// devcontainerImages are the images and registry settings of a devcontainer
+// Pod (see overlayDevcontainer).
+type devcontainerImages struct {
+	// Envbuilder is the coder/envbuilder image that builds the devcontainer.
+	Envbuilder string
+	// Fallback becomes ENVBUILDER_FALLBACK_IMAGE (a repo without .devcontainer/).
+	Fallback string
+	// Default is the image of containers that name none (the daemon's own).
+	Default string
+	// CacheRepo is the envbuilder layer-cache repo; empty disables the cache.
+	CacheRepo string
+	// CacheSecret is the dockerconfigjson Secret for CacheRepo; empty means
+	// ghcr-pull.
+	CacheSecret string
+	// Prebuilt, when set, is a prebuilt image of this devcontainer to run
+	// instead of building it.
+	Prebuilt string
+}
+
+func (img devcontainerImages) cacheSecret() string {
+	if img.CacheSecret != "" {
+		return img.CacheSecret
+	}
+	return ghcrPullSecretName
+}
+
+// addImagePullSecret adds name to spec's imagePullSecrets unless present.
+func addImagePullSecret(spec PodSpec, name string) {
+	list, _ := spec["imagePullSecrets"].([]any)
+	for _, raw := range list {
+		if ref, _ := raw.(map[string]any); ref != nil && ref["name"] == name {
+			return
+		}
+	}
+	spec["imagePullSecrets"] = append(list, map[string]any{"name": name})
+}
+
+// prebuiltEnvbuilderBinary is where envbuilder puts itself in every image it
+// pushes (ENVBUILDER_PUSH_IMAGE), so the image can be run without a rebuild.
+const prebuiltEnvbuilderBinary = "/.envbuilder/bin/envbuilder"
+
+// overlayDevcontainer is the devcontainer-mode counterpart of overlayPlain.
+// Instead of running run's main process directly, it turns container[0] into
+// coder/envbuilder: envbuilder reads
 // <CloneDir>/.devcontainer/devcontainer.json, builds it in-cluster (daemonless,
-// kaniko-style) into the container's own root filesystem, then execs the
-// agentloop worker inside the built environment. The agentloop binary, mounted
+// kaniko-style) into the container's own root filesystem, then execs run's
+// main process inside the built environment. The agentloop binary, mounted
 // from a shared emptyDir by the init-container, survives the build (mounted
 // volumes are not part of the built rootfs) and runs as before.
 //
@@ -1193,14 +1243,21 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 // fallbackImage, when set, becomes ENVBUILDER_FALLBACK_IMAGE so a repo with no
 // .devcontainer/ still produces a usable worker.
 //
-// cacheRepo, when set, enables the envbuilder layer cache (issue #1189): built
-// layers are pushed to the repo (ENVBUILDER_CACHE_REPO + ENVBUILDER_PUSH_IMAGE)
-// so the next run with a content-identical .devcontainer pulls cached layers
-// instead of rebuilding from scratch. Push/pull auth reuses the ghcr-pull
-// Secret, wired via DOCKER_CONFIG on the writable /data volume (see the
+// img.CacheRepo, when set, enables the envbuilder layer cache (issue #1189):
+// built layers are pushed to the repo (ENVBUILDER_CACHE_REPO +
+// ENVBUILDER_PUSH_IMAGE) so the next run with a content-identical
+// .devcontainer pulls cached layers instead of rebuilding from scratch.
+// Push/pull auth comes from the img.CacheSecret dockerconfigjson Secret, wired
+// via DOCKER_CONFIG on the writable /data volume (see the
 // envbuilder-docker-config init container below) rather than a Secret file
 // mount, which envbuilder's temp-remount of "/" breaks on (#1187).
-func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+//
+// img.Prebuilt, when set, is an image envbuilder built and pushed earlier for
+// this exact devcontainer (prebuild.go, #1516 A3). The container then runs
+// that image with the envbuilder binary it carries as entrypoint: envbuilder
+// finds its marker file, skips the build, and runs the lifecycle scripts and
+// the init script as usual. No layer cache and no cache credential are needed.
+func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImages, run podRun) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -1218,7 +1275,7 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	// untouched — and envbuilder rebuilds "/" and temp-remounts everything it
 	// finds, which fails on a read-only mount. Drop those too (#1405).
 	volumes, _ := clone["volumes"].([]any)
-	stripReadOnlyMountsForDevcontainer(ctx, c0, volumes, issue)
+	stripReadOnlyMountsForDevcontainer(ctx, c0, volumes, run.Issue)
 
 	// The image for the helper init containers below. The template may pin it;
 	// otherwise use the image this daemon runs (#476). The previous hardcoded
@@ -1227,14 +1284,25 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	// than the daemon dispatching it.
 	templateImage, _ := c0["image"].(string)
 	if templateImage == "" {
-		templateImage = defaultImage
+		templateImage = img.Default
 	}
 	home := envValue(c0["env"], "HOME")
-	c0["image"] = envbuilderImage
-	// envbuilder is the image entrypoint; a command/args overlay would replace
-	// it and skip the build, so make sure neither is set.
 	delete(c0, "command")
 	delete(c0, "args")
+	cacheRepo := img.CacheRepo
+	if img.Prebuilt != "" {
+		c0["image"] = img.Prebuilt
+		c0["command"] = []string{prebuiltEnvbuilderBinary}
+		cacheRepo = ""
+		// The prebuilt image lives in the (private) cache repo: let the
+		// kubelet pull it with the cache Secret. imagePullSecrets never reach
+		// a container, so this hands no credential to the Pod.
+		addImagePullSecret(clone, img.cacheSecret())
+	} else {
+		// envbuilder is the image entrypoint; a command/args overlay would
+		// replace it and skip the build, so neither is set.
+		c0["image"] = img.Envbuilder
+	}
 	// The build writes the rootfs over "/", which requires root.
 	c0["securityContext"] = map[string]any{"runAsUser": int64(0)}
 
@@ -1243,20 +1311,17 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	if home != "" {
 		script.WriteString("export HOME=" + shellQuote(home) + "; ")
 	}
-	script.WriteString("exec " + shellJoin(append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...)))
+	script.WriteString("exec " + shellJoin(run.Argv))
 
 	envs, _ := c0["env"].([]any)
-	envs = append(envs, issueEnv(issue)...)
-	if grpc != nil {
-		envs = append(envs, runstoreEnv(grpc)...)
-	}
+	envs = append(envs, run.Env...)
 	envs = append(envs,
-		envVar("ENVBUILDER_WORKSPACE_FOLDER", spec.CloneDir),
+		envVar("ENVBUILDER_WORKSPACE_FOLDER", run.Spec.CloneDir),
 		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
 		envVar("ENVBUILDER_INIT_SCRIPT", script.String()),
 	)
-	if fallbackImage != "" {
-		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
+	if img.Fallback != "" {
+		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", img.Fallback))
 	}
 	if cacheRepo != "" {
 		// CACHE_REPO + PUSH_IMAGE is the layer-reuse pattern for our single-pod
@@ -1292,19 +1357,36 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
 	}
-	if grpc != nil {
+	if grpc := run.Clone; grpc != nil {
+		branch := shellQuote(grpc.HeadBranch)
+		prefix := ""
+		if run.CloneBranchEnv != "" {
+			// branch=${VAR:-'main'} then "$branch": an assignment removes the
+			// default's quotes (inside "${...}" they would stay), and the
+			// variable's value is never re-parsed, so a claim's branch cannot
+			// inject a command.
+			prefix = fmt.Sprintf("branch=${%s:-%s} && ", run.CloneBranchEnv, shellQuote(grpc.HeadBranch))
+			branch = `"$branch"`
+		}
 		cloneCmd := fmt.Sprintf("git clone --branch %s -- %s %s",
-			shellQuote(grpc.HeadBranch),
+			branch,
 			shellQuote(grpc.RepoURL),
-			shellQuote(spec.CloneDir),
+			shellQuote(run.Spec.CloneDir),
 		)
 		if grpc.CredentialHelper != "" {
 			cloneCmd = fmt.Sprintf("git -c credential.helper= -c credential.helper=%s clone --branch %s -- %s %s",
 				shellQuote(grpc.CredentialHelper),
-				shellQuote(grpc.HeadBranch),
+				branch,
 				shellQuote(grpc.RepoURL),
-				shellQuote(spec.CloneDir),
+				shellQuote(run.Spec.CloneDir),
 			)
+		}
+		cloneCmd = prefix + cloneCmd
+		if run.CloneCommit != "" {
+			// Build exactly the commit the caller keyed the build on, not
+			// whatever the branch points at by the time this Pod starts.
+			cloneCmd += fmt.Sprintf(" && git -C %s checkout -q --detach %s",
+				shellQuote(run.Spec.CloneDir), shellQuote(run.CloneCommit))
 		}
 		cloneImage := templateImage
 		if cloneImage == "" {
@@ -1325,8 +1407,10 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 				map[string]any{"name": "data", "mountPath": "/data"},
 				map[string]any{"name": "bin", "mountPath": "/agentloop-bin"},
 			},
-			"env":                      runstoreEnv(grpc),
 			"terminationMessagePolicy": "FallbackToLogsOnError",
+		}
+		if len(run.CloneEnv) > 0 {
+			cloneInit["env"] = run.CloneEnv
 		}
 		if envFrom, ok := c0["envFrom"]; ok {
 			cloneInit["envFrom"] = envFrom
@@ -1355,7 +1439,7 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 					shellQuote(envbuilderDockerConfigDir), shellQuote(envbuilderDockerConfigDir)),
 			},
 			"env": []any{
-				envVarSecretKeyRef("DOCKERCONFIGJSON", ghcrPullSecretName, ".dockerconfigjson"),
+				envVarSecretKeyRef("DOCKERCONFIGJSON", img.cacheSecret(), ".dockerconfigjson"),
 			},
 			"volumeMounts": []any{
 				map[string]any{"name": "data", "mountPath": "/data"},
@@ -1375,13 +1459,13 @@ func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbui
 				// Init containers that name no image inherit the daemon's, same
 				// as container[0]. They exist to copy the agentloop binary and
 				// prep /data, so they want exactly this image (#476).
-				if img, _ := ic["image"].(string); img == "" && defaultImage != "" {
-					ic["image"] = defaultImage
+				if name, _ := ic["image"].(string); name == "" && img.Default != "" {
+					ic["image"] = img.Default
 				}
 			}
 		}
 	}
-	ensurePrepDataDirs(clone, spec)
+	ensurePrepDataDirs(clone, run.Spec)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
@@ -1435,7 +1519,7 @@ func (d *JobDispatcher) envbuilderImage() string {
 }
 
 // envbuilderCacheRepo returns the configured envbuilder layer-cache repo or the
-// shared default. Non-empty enables the layer cache in overlayDevcontainerWorker.
+// shared default. Non-empty enables the layer cache in overlayDevcontainer.
 func (d *JobDispatcher) envbuilderCacheRepo() string {
 	if d.EnvbuilderCacheRepo != "" {
 		return d.EnvbuilderCacheRepo
@@ -1594,7 +1678,7 @@ func (c *liveCache) put(key string, live bool, expires time.Time) {
 // read-only mount and crash-loops the Pod — #1187 took down every devcontainer
 // repo exactly this way. #1187's fix stopped the dispatcher INJECTING read-only
 // Secret mounts, but it does not cover mounts the shared job template declares
-// on containers[0]: overlayDevcontainerWorker rewrites image/command/env/
+// on containers[0]: overlayDevcontainer rewrites image/command/env/
 // securityContext and never touched volumeMounts, so those passed straight
 // through (#1405).
 //

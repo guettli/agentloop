@@ -78,6 +78,22 @@ type schedulerOpts struct {
 	RunStoreEndpoint string
 	RunStoreToken    string
 
+	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
+	// step with the loop's worker environment, so IDE workspaces run in the
+	// same environment as the agents (#1516, A2). Off unless the daemon's
+	// cluster has agent-sandbox installed.
+	WorkspaceTemplates bool
+
+	// DevcontainerPrebuild runs devcontainer-mode workers and workspaces from
+	// a prebuilt image of the base branch's devcontainer (#1516, A3).
+	DevcontainerPrebuild bool
+
+	// EnvbuilderCacheRepo and EnvbuilderCacheSecret are the registry repo for
+	// envbuilder's layer cache and prebuilt images and the dockerconfigjson
+	// Secret that may push to it. Empty keeps the dispatcher defaults.
+	EnvbuilderCacheRepo   string
+	EnvbuilderCacheSecret string
+
 	// ConfigDB is the v2 "config in the DB" store the tick reads its repo set
 	// from (issue #661). Required: the v1 file loader is gone (issue #687), so
 	// the daemon has no source of truth if this is nil.
@@ -221,11 +237,28 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		slog.InfoContext(ctx, "dispatch RBAC preflight ok",
 			"component", "scheduler", "namespace", client.Namespace)
 	}
+	var workspaces *k8s.WorkspaceTemplates
+	if opts.WorkspaceTemplates {
+		workspaces = k8s.NewWorkspaceTemplates()
+	}
+	var prebuilds *k8s.Prebuilds
+	if opts.DevcontainerPrebuild {
+		// The images survive a daemon restart in the leader's data dir; ""
+		// (no data dir) keeps them in memory only.
+		state := ""
+		if opts.DataDir != "" {
+			state = filepath.Join(opts.DataDir, "prebuilt-devcontainer-images.json")
+		}
+		prebuilds = k8s.NewPrebuilds(state)
+	}
 	return func(r *config.Repo) (agent.Dispatcher, error) {
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)
 		if err != nil {
 			return nil, fmt.Errorf("build dispatcher for loop %s: %w", r.Name, err)
 		}
+		d.EnvbuilderCacheRepo = opts.EnvbuilderCacheRepo
+		d.EnvbuilderCacheSecret = opts.EnvbuilderCacheSecret
+		d.Prebuilds = prebuilds
 		// PV-free workers dial the leader's RunStore: the branch is always the
 		// base branch (the leader resets its clone to base every dispatch; the
 		// agent recovers its PR branch in-session), and the credential helper
@@ -237,6 +270,15 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
 			Token:            opts.RunStoreToken,
+		}
+		if workspaces != nil {
+			// A workspace template that cannot be written must not stop the
+			// loop's agents: log loudly and try again next tick (an unchanged,
+			// already-written template costs no API call).
+			if err := workspaces.Ensure(ctx, d); err != nil {
+				slog.ErrorContext(ctx, "could not update the loop's IDE workspace SandboxTemplate",
+					"component", "scheduler", "loop", r.Name, "template", k8s.WorkspaceTemplateName(r.Name), "err", err)
+			}
 		}
 		return d, nil
 	}, nil

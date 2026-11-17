@@ -1,0 +1,76 @@
+#!/bin/sh
+# agentloop-sshd: runs OpenSSH's sshd in the foreground as the calling user,
+# no root needed (agentloop#1516 A4). Installed by agentloop's devcontainer
+# prebuild; an IDE workspace runs it as its main process, after
+# agentloop-sshd-prepare ran as root.
+#
+# Port: $AGENTLOOP_SSHD_PORT, default 2222. Keys: $HOME/.ssh/authorized_keys,
+# with HOME as this script sees it (a workspace's /data/home), not the home in
+# /etc/passwd that sshd would use. The host key is generated on first start
+# under $AGENTLOOP_SSHD_DIR (default $HOME/.agentloop-sshd) and kept as long
+# as HOME is.
+#
+# Sessions get this script's environment (HOME, PATH, GOCACHE, ...), so a
+# developer's shell sees what the agent sees; sshd would otherwise start them
+# with a bare environment from /etc/passwd. A login shell's profile may still
+# reset some of it (Debian's /etc/profile sets PATH). An sshd older than
+# OpenSSH 7.8 has no SetEnv; it runs without.
+#
+# Public key login only; sftp is sshd's internal-sftp. StrictModes is off: HOME
+# may be a volume the user does not own, and the container has a single user.
+set -eu
+
+port="${AGENTLOOP_SSHD_PORT:-2222}"
+dir="${AGENTLOOP_SSHD_DIR:-$HOME/.agentloop-sshd}"
+sshd="${AGENTLOOP_SSHD_BIN:-/usr/sbin/sshd}"
+if [ ! -x "$sshd" ]; then
+	sshd="$(command -v sshd)"
+fi
+mkdir -p "$dir" "$HOME/.ssh"
+# Best effort: ~/.ssh may have been made by someone else (StrictModes is off).
+chmod 700 "$dir" "$HOME/.ssh" 2>/dev/null || true
+key="$dir/ssh_host_ed25519_key"
+if [ ! -f "$key" ]; then
+	ssh-keygen -q -t ed25519 -N '' -C agentloop-sshd -f "$key"
+fi
+
+config="$dir/sshd_config"
+write_config() {
+	cat >"$config" <<CONFIG
+Port $port
+HostKey $key
+PidFile none
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile $HOME/.ssh/authorized_keys
+StrictModes no
+AllowTcpForwarding yes
+X11Forwarding no
+PrintMotd no
+Subsystem sftp internal-sftp
+CONFIG
+}
+
+# One SetEnv line with every variable sshd_config can carry in double quotes:
+# values with a newline, a double quote or a backslash are left out, as are
+# per-process variables.
+setenv=$(awk 'BEGIN {
+	for (name in ENVIRON) {
+		if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+		if (name ~ /^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM|AWKPATH|AWKLIBPATH|AGENTLOOP_SSHD_.*)$/) continue
+		value = ENVIRON[name]
+		if (value ~ /[\n"\\]/) continue
+		printf " \"%s=%s\"", name, value
+	}
+}')
+
+write_config
+if [ -n "$setenv" ]; then
+	echo "SetEnv$setenv" >>"$config"
+	if ! "$sshd" -t -f "$config" 2>/dev/null; then
+		echo "agentloop-sshd: sshd rejects SetEnv (older than OpenSSH 7.8?); sessions get sshd's default environment" >&2
+		write_config
+	fi
+fi
+exec "$sshd" -D -e -f "$config"

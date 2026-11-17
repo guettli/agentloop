@@ -1,0 +1,154 @@
+package webui
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/k8s"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+type fakeWorkspaces struct {
+	list    []k8s.Workspace
+	created []string // "loop branch owner"
+	deleted []string // "loop name"
+	err     error
+}
+
+func (f *fakeWorkspaces) List(_ context.Context, loop string) ([]k8s.Workspace, error) {
+	return f.list, f.err
+}
+
+func (f *fakeWorkspaces) Create(_ context.Context, loop, branch, owner string) (*k8s.Workspace, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.created = append(f.created, loop+" "+branch+" "+owner)
+	return &k8s.Workspace{Name: "ws-" + loop + "-abcdef", Loop: loop, Branch: branch, Owner: owner, Reason: "Pending"}, nil
+}
+
+func (f *fakeWorkspaces) Delete(_ context.Context, loop, name string) error {
+	if f.err != nil {
+		return f.err
+	}
+	if name == "missing" {
+		return k8s.ErrWorkspaceNotFound
+	}
+	f.deleted = append(f.deleted, loop+" "+name)
+	return nil
+}
+
+func TestAPIv1Workspaces(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	fake := &fakeWorkspaces{list: []k8s.Workspace{{
+		Name: "ws-demo-111111", Loop: "demo", Owner: "alice", Ready: true, Reason: "SandboxReady",
+		Sandbox: "ws-demo-111111", Created: time.Date(2026, 11, 16, 20, 0, 0, 0, time.UTC),
+	}}}
+	s.cfg.Workspaces = fake
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo/workspaces", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	var list []apiv1.Workspace
+	decode(t, w, &list)
+	if len(list) != 1 || list[0].Name != "ws-demo-111111" || !list[0].Ready || list[0].Owner != "alice" {
+		t.Errorf("list = %+v", list)
+	}
+
+	w = authedAPIAs(t, s, "bob", http.MethodPost, "/api/v1/repos/demo/workspaces", `{"branch":"feature/x"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if fmt.Sprint(fake.created) != "[demo feature/x bob]" {
+		t.Errorf("created = %v, want the caller as owner", fake.created)
+	}
+	w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`)
+	if w.Code != http.StatusCreated || fake.created[1] != "demo  alice" {
+		t.Errorf("create default branch: %d %v", w.Code, fake.created)
+	}
+
+	w = authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo/workspaces/ws-demo-111111", "")
+	if w.Code != http.StatusNoContent || fmt.Sprint(fake.deleted) != "[demo ws-demo-111111]" {
+		t.Errorf("delete: %d %v", w.Code, fake.deleted)
+	}
+	if w = authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo/workspaces/missing", ""); w.Code != http.StatusNotFound {
+		t.Errorf("delete missing: %d", w.Code)
+	}
+	if w = authedAPI(t, s, http.MethodGet, "/api/v1/repos/nope/workspaces", ""); w.Code != http.StatusNotFound {
+		t.Errorf("unknown repo: %d", w.Code)
+	}
+
+	fake.err = fmt.Errorf("%w: bad", k8s.ErrInvalidBranch)
+	if w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{"branch":"-x"}`); w.Code != http.StatusBadRequest {
+		t.Errorf("invalid branch: %d", w.Code)
+	}
+	fake.err = fmt.Errorf("%w: demo", k8s.ErrWorkspacesNotReady)
+	if w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`); w.Code != http.StatusConflict {
+		t.Errorf("no pool yet: %d", w.Code)
+	}
+	// A backend failure is 502 (503 means "not enabled" to the UI) and does
+	// not leak the cluster's internals.
+	fake.err = fmt.Errorf("k8s api 500: /apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxclaims: etcd down")
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		target, body := "/api/v1/repos/demo/workspaces", `{}`
+		if m == http.MethodDelete {
+			target, body = target+"/x", ""
+		}
+		if m == http.MethodGet {
+			body = ""
+		}
+		w = authedAPI(t, s, m, target, body)
+		if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "namespaces/agentloop") {
+			t.Errorf("%s backend error: %d %s", m, w.Code, w.Body)
+		}
+	}
+
+	s.cfg.Workspaces = nil
+	if w = authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo/workspaces", ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "workspace-templates") {
+		t.Errorf("disabled: %d %s", w.Code, w.Body)
+	}
+}
+
+// TestAPIv1WorkspacesTokenScopes: a read token may list but not create or
+// delete workspaces.
+func TestAPIv1WorkspacesTokenScopes(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	fake := &fakeWorkspaces{}
+	s.cfg.Workspaces = fake
+	_, raw, err := s.cfg.Store.NewToken("alice", "ro", []string{store.TokenScopeRead}, s.now().Add(time.Hour), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, target, body string) int {
+		var r *http.Request
+		if body == "" {
+			r = httptest.NewRequest(method, target, nil)
+		} else {
+			r = httptest.NewRequest(method, target, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("Authorization", "Bearer "+raw)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := do(http.MethodGet, "/api/v1/repos/demo/workspaces", ""); c != http.StatusOK {
+		t.Errorf("read token list: %d", c)
+	}
+	if c := do(http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`); c != http.StatusForbidden {
+		t.Errorf("read token create: %d", c)
+	}
+	if c := do(http.MethodDelete, "/api/v1/repos/demo/workspaces/x", ""); c != http.StatusForbidden {
+		t.Errorf("read token delete: %d", c)
+	}
+	if len(fake.created)+len(fake.deleted) != 0 {
+		t.Errorf("read token changed workspaces: %v %v", fake.created, fake.deleted)
+	}
+}

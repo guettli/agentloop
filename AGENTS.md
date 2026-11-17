@@ -40,7 +40,7 @@ worker image and enforced by `agentloop doctor --profile worker`.
 
 - **Logs + traces — otelhouse ClickHouse** (native protocol, port 9000, via
   `clickhouse-client`). Credentials are the `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`
-  env vars (distinct from the daemon's own tenant-scoped `CLICKHOUSE_DSN`). Data
+  env vars (distinct from the daemon's own `CLICKHOUSE_DSN`). Data
   lands in `otel_logs` and `otel_traces`:
 
   ```sh
@@ -90,7 +90,7 @@ live rather than only through a pre-generated report.
   - `task deadcode` (`scripts/deadcode.sh`) — **fails on any exported func unreachable from `main()`**; test-only helpers must live in `_test.go`, and anything `main()` can't reach must be deleted or wired up.
   - `task generate-check` if you touched API/openapi or other generated sources.
   - or just `task check` for the lot.
-- **Never bump `DAGGER_VERSION` (`.github/workflows/ci.yml`) ahead of the shared engine.** CI has no engine of its own: it tunnels to the one on tc, pinned in gitops (`ansible/tc/systemd/system/dagger-engine.service`), so the engine is bumped there first and this pin second. A CLI the engine cannot match does not fail as a version problem — the handshake succeeds and the run dies later on an API only one side has (a `1.0.0-beta.27` CLI against the `v0.21.11` engine aborted module loading with `Cannot query field "asCollection" on type "TypeDef"`, #1517/#1518). A green local `task ci` proves nothing here, because locally the CLI provisions its own matching engine. See [docs/dagger.md](docs/dagger.md).
+- **Never bump `DAGGER_VERSION` (`.github/workflows/ci.yml`) ahead of the shared engine.** CI has no engine of its own: it tunnels to the one on tc, pinned in gitops (`k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml`), so the engine is bumped there first and this pin second. A CLI the engine cannot match does not fail as a version problem — the handshake succeeds and the run dies later on an API only one side has (a `1.0.0-beta.27` CLI against the `v0.21.11` engine aborted module loading with `Cannot query field "asCollection" on type "TypeDef"`, #1517/#1518). A green local `task ci` proves nothing here, because locally the CLI provisions its own matching engine. See [docs/dagger.md](docs/dagger.md).
 
 ## Architecture quick-map (skip the re-discovery)
 

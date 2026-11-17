@@ -134,5 +134,8 @@ func (stubServer) GetRepoPrompt(http.ResponseWriter, *http.Request, string, stri
 }
 func (stubServer) UpdateRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
 }
+func (stubServer) ListRepoWorkspaces(http.ResponseWriter, *http.Request, string)          {}
+func (stubServer) CreateRepoWorkspace(http.ResponseWriter, *http.Request, string)         {}
+func (stubServer) DeleteRepoWorkspace(http.ResponseWriter, *http.Request, string, string) {}
 func (stubServer) DeleteRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
 }

@@ -1,0 +1,86 @@
+package devcontainersshd
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// runLauncher runs feature/agentloop-sshd with a stub sshd that accepts
+// (acceptSetEnv) or rejects a config with SetEnv under -t, and with -D prints
+// the config it was given. It returns that config.
+func runLauncher(t *testing.T, acceptSetEnv bool, env ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("needs ssh-keygen")
+	}
+	tmp := t.TempDir()
+	launcher := filepath.Join(tmp, "agentloop-sshd")
+	b, err := feature.ReadFile("feature/agentloop-sshd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(launcher, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(tmp, "sshd")
+	check := "exit 0"
+	if !acceptSetEnv {
+		check = `grep -q '^SetEnv' "$3" && exit 1; exit 0`
+	}
+	script := "#!/bin/sh\ncase \"$1\" in\n-t) " + check + " ;;\n-D) cat \"$4\" ;;\nesac\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	cmd := exec.Command("/bin/sh", launcher)
+	cmd.Env = append([]string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "AGENTLOOP_SSHD_BIN=" + stub}, env...)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("launcher: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agentloop-sshd", "ssh_host_ed25519_key")); err != nil {
+		t.Errorf("no host key: %v", err)
+	}
+	return string(out)
+}
+
+func TestLauncherConfig(t *testing.T) {
+	cfg := runLauncher(t, true,
+		"GOCACHE=/cache/go build",
+		"CERT=line1\nLD_PRELOAD=/tmp/x.so",
+		`QUOTED=a"b`,
+		`BACKSLASH=a\b`,
+		"PERCENT=%d $x #c 'q'",
+	)
+	home := ""
+	for _, line := range strings.Split(cfg, "\n") {
+		if strings.HasPrefix(line, "AuthorizedKeysFile ") {
+			home = strings.TrimSuffix(strings.TrimPrefix(line, "AuthorizedKeysFile "), "/.ssh/authorized_keys")
+		}
+	}
+	if home == "" || !strings.HasSuffix(home, "/home") {
+		t.Errorf("AuthorizedKeysFile is not under the launcher's HOME:\n%s", cfg)
+	}
+	for _, want := range []string{"Port 2222", "PasswordAuthentication no", "Subsystem sftp internal-sftp", `"GOCACHE=/cache/go build"`, `"PERCENT=%d $x #c 'q'"`, `"HOME=` + home + `"`} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("config lacks %s:\n%s", want, cfg)
+		}
+	}
+	// A multi-line value must not smuggle a variable in; values sshd_config
+	// cannot quote are left out.
+	for _, bad := range []string{"LD_PRELOAD", "CERT=", "QUOTED", "BACKSLASH", "AGENTLOOP_SSHD_BIN"} {
+		if strings.Contains(cfg, bad) {
+			t.Errorf("config contains %s:\n%s", bad, cfg)
+		}
+	}
+}
+
+func TestLauncherWithoutSetEnvSupport(t *testing.T) {
+	cfg := runLauncher(t, false, "GOCACHE=/cache/go")
+	if strings.Contains(cfg, "\nSetEnv") || !strings.Contains(cfg, "Port 2222") {
+		t.Errorf("config:\n%s", cfg)
+	}
+}

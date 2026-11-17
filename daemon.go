@@ -48,6 +48,10 @@ func newDaemonCmd() *cobra.Command {
 		webhookBaseURL string
 		runstoreAddr   string
 		debugAddr      string
+		workspaces     bool
+		prebuild       bool
+		cacheRepo      string
+		cacheSecret    string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -218,8 +222,9 @@ func newDaemonCmd() *cobra.Command {
 			// otelhouse gateway, which stamps the tenant from the verified
 			// JWT and writes them into otelhouse's shared ClickHouse with the
 			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
-			// agentloop_ro user (row policies on ResourceAttributes['tenant']
-			// do the isolation). ClickHouse is a soft dependency (issue #1036):
+			// agentloop_ro user. Which rows that user sees is decided in
+			// ClickHouse (row policies on ResourceAttributes['tenant'], or no
+			// row policy at all; see openExplore). ClickHouse is a soft dependency (issue #1036):
 			// if unreachable or unset at startup, the daemon logs a warning
 			// and starts with OTel / query workbench surfaces returning 503.
 			var otelStore *otelstore.ClickHouseStore
@@ -246,7 +251,7 @@ func newDaemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "VICTORIAMETRICS_URL unset; forge API usage panel disabled (503)", "component", "daemon")
 			}
 
-			// The query workbench reads through the same tenant-scoped DSN.
+			// The query workbench reads through the same DSN (see openExplore).
 			var exploreHandler http.Handler
 			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
 				explorer, err := openExplore(ctx, dsn, resolvedData)
@@ -389,6 +394,17 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("bootstrap tokens: %w", err)
 			}
 
+			client, err := k8s.NewInClusterClient()
+			if err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			// IDE workspaces (#1516 B1): SandboxClaims against the pools the
+			// scheduler keeps next to each loop's workspace template.
+			var workspaceMgr webui.WorkspaceManager
+			if workspaces {
+				workspaceMgr = k8sWorkspaces{client: client}
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:                  rpID,
 				RPDisplayName:         rpName,
@@ -426,6 +442,7 @@ func newDaemonCmd() *cobra.Command {
 				// leaves the forge in a clean state; a failure here is logged
 				// but never fails the delete.
 				RepoOffboarder: newRepoOffboarder(webhookBaseURL, webhookSecret),
+				Workspaces:     workspaceMgr,
 			})
 			if err != nil {
 				return err
@@ -472,11 +489,6 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			client, err := k8s.NewInClusterClient()
-			if err != nil {
-				return fmt.Errorf("daemon: %w", err)
-			}
-
 			// Job-completion wake (issue #1287): a k8s watch streams worker Job
 			// events and wakes the owning loop the moment a Job reaches a
 			// terminal state, so a finished run is finalized within seconds
@@ -511,6 +523,14 @@ func newDaemonCmd() *cobra.Command {
 				// (the same token the server above authenticates with).
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
 				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
+				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
+				// in step with its worker environment.
+				WorkspaceTemplates: workspaces,
+				// Prebuilt devcontainer images (#1516, A3) and the registry
+				// envbuilder caches and pushes to.
+				DevcontainerPrebuild:  prebuild,
+				EnvbuilderCacheRepo:   cacheRepo,
+				EnvbuilderCacheSecret: cacheSecret,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
 			if err != nil {
@@ -569,6 +589,10 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on (PV-free workers dial it; issue #1089)")
+	cmd.Flags().BoolVar(&prebuild, "devcontainer-prebuild", false, "build each devcontainer-mode loop's devcontainer once in a prebuild Job, tag the image in the envbuilder cache repo, and run workers and IDE workspaces from it instead of building with envbuilder on every start. Needs pods/log and the cache Secret readable by the daemon")
+	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) for envbuilder's layer cache and prebuilt devcontainer images; empty means "+k8s.DefaultEnvbuilderCacheRepo)
+	cmd.Flags().StringVar(&cacheSecret, "envbuilder-cache-secret", "", "kubernetes.io/dockerconfigjson Secret with push access to --envbuilder-cache-repo; empty means ghcr-pull")
+	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }
@@ -625,11 +649,14 @@ func openOTelStore(ctx context.Context, dsn string) (*otelstore.ClickHouseStore,
 // at /explore behind its session auth.
 //
 // It gets the same CLICKHOUSE_DSN the CI viewer already uses, and that is the
-// whole tenancy story: the DSN is a <tenant>_ro user whose row policies pin it
-// to this tenant's rows, and whose server-side settings profile caps what any
-// single query may cost. That is what makes it safe to hand a tenant arbitrary
-// read-only SQL. agentloop deliberately filters nothing itself — a predicate in
-// Go would look like a security boundary without being one.
+// whole tenancy story: the DSN's ClickHouse user decides which rows a query
+// can see, and its server-side settings profile caps what any single query may
+// cost. otelhouse can pin a <tenant>_ro user to its tenant's rows with row
+// policies; it can also grant it every row (the reference deployment does for
+// agentloop_ro, gitops#1045), and then everyone logged into the Web UI can
+// read every tenant's logs and traces through /explore. agentloop deliberately
+// filters nothing itself — a predicate in Go would look like a security
+// boundary without being one.
 //
 // Saved queries live in their own SQLite file beside the config DB on the
 // tenant's PVC: per-tenant and durable, like everything else in that directory.

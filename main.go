@@ -51,6 +51,12 @@ const dataDirFlagHelp = "/data/agentloop in a Pod; $XDG_CACHE_HOME/agentloop/def
 const globalLockFile = "agentloop.lock"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == envbuilderBuildCmd {
+		os.Exit(runEnvbuilderBuild(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == devcontainerSSHDCmd {
+		os.Exit(runDevcontainerSSHD(os.Args[2:]))
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

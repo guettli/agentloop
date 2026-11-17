@@ -112,8 +112,11 @@ trace across the Pod boundary rather than two unrelated ones.
 
 Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
-read-only `agentloop_ro` user — isolation is ClickHouse row policies on the
-tenant resource attribute, not a private database. The full picture is in
+read-only `agentloop_ro` user. There is no private database: which rows that
+user sees is decided in ClickHouse. Row policies on the tenant resource
+attribute can scope it to its tenant; the reference deployment has none, so the
+CI viewer and `/explore` show every tenant's rows to anyone logged into the Web
+UI. The full picture is in
 [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
@@ -731,6 +734,269 @@ three that bite most often:
   account is logged in" one-liner under "Agent authentication" below; every
   worker inherits that account.
 
+### IDE workspace templates
+
+With `--workspace-templates` the daemon keeps one
+[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
+`SandboxTemplate` per loop, named `agentloop-workspace-<loop>`, in the
+daemon's namespace. Its Pod is built by the same code as the loop's worker
+Pods, from the same Job-template ConfigMap, images, devcontainer setting and
+the loop's `-env` / `-files` Secrets. A developer workspace claimed from it
+therefore runs in the same environment as the agents working on that repo's
+issues (#1516).
+
+The workspace Pod differs from a worker Pod in exactly these fields, and a test
+(`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
+
+- **The main process** is the image's sshd (`/usr/local/bin/agentloop-sshd`,
+  see "SSH in prebuilt images" below) instead of `agentloop run-issue …` (in
+  devcontainer mode, the envbuilder init script). An image without it, or an
+  sshd that exits, leaves the container up on `sleep infinity`.
+  `restartPolicy` is `Always`, and the container declares port `ssh` (2222).
+  In devcontainer mode `ENVBUILDER_SETUP_SCRIPT` first runs the sshd
+  feature's root step.
+- **Nothing that belongs to one agent run:** no `AGENTLOOP_ISSUE_*` env vars,
+  no issue-level Secrets, no worker `terminationGracePeriodSeconds`. Paths are
+  under `/data/workspace`.
+- **No fleet credentials.** A developer gets a shell here, and the template is
+  stored long-lived, so `TestWorkspaceCarriesNoFleetCredentials` checks all of
+  the following in every mode:
+  - The RunStore endpoint and token are left out everywhere, including the
+    `clone-repo` init container.
+  - Every Secret the Job template references itself is dropped, from every
+    container and init container, because sidecars share localhost and
+    volumes with the shell. That covers `envFrom` secretRefs,
+    `valueFrom.secretKeyRef`, env values that interpolate those via
+    `$(VAR)`, and every template volume except `emptyDir`, `configMap`,
+    `downwardAPI`, `image` and `ephemeral`, together with its mounts. So a
+    Secret, a projected SA token, a CSI secret store, a PVC (for example the
+    leader's `repo-data`) or a network share does not reach the shell. In
+    production that is `agentloop-secrets` (forge tokens, the SOPS age key)
+    and `OTLP_JWT`.
+  - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged` and
+    `volumeDevices` are removed, and so are added capabilities outside the
+    Pod Security Standards baseline set (`CHOWN`, `SETUID`, … are kept;
+    `SYS_ADMIN`, `NET_ADMIN`, `NET_RAW` go).
+  - Workspaces get **their own** convention Secrets, never the workers'. The
+    worker levels hold agent credentials (model API keys, a loop's
+    kubeconfig, mail passwords). Put what a workspace may see in these
+    Secrets; each one is optional:
+
+    | Secret | Delivered as | Scope |
+    | --- | --- | --- |
+    | `agentloop-workspace-env` | env vars (envFrom) | every loop's workspaces |
+    | `agentloop-workspace-repo-<loop>-env` | env vars (envFrom) | this loop's workspaces |
+    | `agentloop-workspace-files` | files under `/run/agentloop/secrets/instance/` | every loop (plain mode) |
+    | `agentloop-workspace-repo-<loop>-files` | files under `/run/agentloop/secrets/repo/` | this loop (plain mode) |
+  - No ServiceAccount token is mounted (`automountServiceAccountToken: false`).
+    The loop's ServiceAccount can read Secrets and create Jobs.
+  - hostPath volumes become `emptyDir`s of the same name. A developer then
+    cannot write into a cache (GOCACHE, npm) that agents on the node build from.
+  - No envbuilder layer cache: neither its push credential nor its env vars.
+    A pushed layer would reach every agent build. With
+    `--devcontainer-prebuild` the workspace runs the loop's prebuilt image
+    instead (next section), which needs no credential at all.
+
+Limits of this first step:
+
+- **No checkout in plain mode.** `/data/workspace` exists but is empty, and
+  a workspace cannot pick a branch.
+- **Public repos only in devcontainer mode.** The `clone-repo` init container
+  has no RunStore token, so its credential helper cannot authenticate.
+- **Template init containers run without the template's Secrets.** An init
+  container that needs them, like the `doctor` check in
+  `contrib/k8s/agentloop.yaml`, fails in a workspace, and the workspace does
+  not start. The vps template has no such init container.
+- `networkPolicyManagement` is `Unmanaged`. A policy would be created where
+  the Sandbox object lives, but Liqo runs the Pod on a virtual node's cluster,
+  where it would not be enforced.
+
+**When the template is written.** Only when what agentloop would write
+changes; an unchanged template costs no API call. After a daemon restart each
+template is written once more.
+
+- An update replaces the spec and agentloop's labels. It keeps annotations,
+  finalizers, ownerReferences and labels that others set.
+- A template deleted or edited by hand is repaired on the next restart or the
+  next change of the loop's environment, not before. A removed loop's
+  template is not deleted.
+- A failed write is logged as an error every tick and does not stop the
+  loop's agents.
+
+Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC in its
+namespace for `extensions.agents.x-k8s.io` `sandboxtemplates` (get, create,
+update), `sandboxwarmpools` (get, create, update) and `sandboxclaims` (get,
+list, create, delete).
+
+#### Workspaces in the web UI and API
+
+A repo's **Workspaces** tab (and `GET/POST /api/v1/repos/{name}/workspaces`,
+`DELETE /api/v1/repos/{name}/workspaces/{workspace}`) creates, lists and stops
+workspaces (#1516, B1). Next to each template the daemon keeps a
+`SandboxWarmPool` of the same name with no replicas; a workspace is a
+`SandboxClaim` against it (named `ws-<loop>-<random>`, labelled
+`agentloop.io/workspace=true`, owner and branch in annotations). With an empty
+pool the agent-sandbox controller creates the workspace's Sandbox and Pod from
+the template when the claim appears, and deletes them with the claim, their
+owner. Listing and deleting only ever touch claims with agentloop's labels.
+
+- **Branch.** The template's `clone-repo` init container clones
+  `${AGENTLOOP_WORKSPACE_BRANCH:-<base branch>}`; a claim for another branch
+  sets that variable on `clone-repo` (the template allows claims to set env
+  vars, `envVarsInjectionPolicy: Overrides`). `Overrides` lets a claim set
+  or replace any env var of any container in the workspace Pod, so only the
+  daemon's ServiceAccount may create SandboxClaims in its namespace: grant
+  `sandboxclaims` create to no one else there.
+  Branch names are checked against a conservative subset of git's rules. The
+  environment is the loop's prebuilt image, built from the base branch's
+  `.devcontainer/`, whatever branch is checked out.
+- **Status.** A workspace is ready when the claim's `Ready` condition is.
+  While it is not, a container stuck in its Pod is reported instead of the
+  controller's generic reason, e.g. `clone-repo: CrashLoopBackOff` with
+  `fatal: Remote branch … not found`.
+- **Stop** deletes the claim (with a UID precondition, so it is exactly the
+  claim checked to be the loop's workspace), and the Pod and everything not
+  pushed is gone.
+- Creating a workspace before the loop's pool exists (the daemon writes it on
+  the loop's next tick) answers 409. A failed agent-sandbox call answers 502;
+  the details are in the daemon log. 503 means workspaces are not enabled.
+- Any signed-in user may create and stop workspaces; an API token needs the
+  `act` scope (listing: `read`).
+
+### Prebuilt devcontainer images
+
+In devcontainer mode a worker normally runs coder/envbuilder, which builds the
+repo's `.devcontainer/` into the container before the agent starts. That takes
+minutes on every run, layer cache or not (about 3 minutes for sharedinbox on
+vps). With `--devcontainer-prebuild` the daemon builds each loop's
+devcontainer once and runs workers, and the IDE workspace template, from the
+result (#1516, A3):
+
+1. Every tick, a devcontainer loop computes a key: the git tree SHA of
+   `.devcontainer/` on the base branch, from the leader's clone cache. The key
+   becomes the whole repo tree instead (and changes with every commit) when the
+   build may read files outside the directory: a JSON file in it contains a
+   `..` path segment (`".."`, `"../x"`, `"./.."`), it holds a symlink, or a
+   JSON file is too large to inspect.
+2. The daemon adds the envbuilder image, the cache repo, the fallback image,
+   the template's `ENVBUILDER_*` / `KANIKO_*` env, the version of the sshd
+   feature (below) and the ISO week. The week
+   means base images and devcontainer features are refreshed weekly, as the
+   layer cache's 7-day expiry did before. While the new week's image is being
+   built, workers keep running last week's image of the same devcontainer.
+3. If the daemon has an image for that key, the worker runs it by digest, with
+   its embedded `/.envbuilder/bin/envbuilder` as entrypoint and the cache
+   Secret as `imagePullSecret`. envbuilder finds its marker file, skips the
+   build, and runs the lifecycle and init scripts as usual.
+4. If not, the daemon starts a Job `agentloop-prebuild-<key>-<loop>` and the
+   worker builds with envbuilder as before; nothing waits for a prebuild. Each
+   loop runs one prebuild at a time: while an older key's Job is still running,
+   the new one waits, and finished Jobs of old keys are deleted.
+   - **The Job:** it clones exactly the keyed commit, and the init container
+     `devcontainer-sshd` adds the sshd feature to that clone (below). Its one container,
+     `build`, runs envbuilder with `ENVBUILDER_PUSH_IMAGE` under
+     `agentloop envbuilder-build`, which ends the log with the pushed image
+     (`ENVBUILDER_CACHED_IMAGE=<repo>@<digest>`, on stderr after envbuilder's
+     output). envbuilder's own cache probe
+     (`ENVBUILDER_GET_CACHED_IMAGE`) is not used: it reassembles the image from
+     cached layers and can name a digest that was never pushed. The supervisor
+     also ends the step once the push succeeded when envbuilder then hangs, as
+     it does on nodes where AppArmor blocks signals inside a container (see
+     package `internal/envbuilderrun`).
+   - **When it finishes:** the daemon reads the log's last `ENVBUILDER_CACHED_IMAGE=` line (only an
+     image in the cache repo is accepted) and records the digest in
+     `<data dir>/prebuilt-devcontainer-images.json`. That record is what the
+     daemon trusts. It also tags the digest `prebuilt-<loop>-<key>`, but only
+     so a registry's garbage collector leaves the image alone (it has no tag
+     of its own; kaniko moves the repo's `:latest` with every push). The tag is never read back, because every
+     devcontainer worker holds the push credential and could move it.
+5. Every 10 minutes the daemon checks that a recorded image is still in the
+   registry. A deleted image is dropped and rebuilt instead of failing every
+   run with ImagePullBackOff.
+6. A failed prebuild is logged once and kept, so you can read it. It is
+   deleted and retried after an hour, doubling with each further failure up to
+   a day. So does a Job that cannot be created, and a Job that succeeded but
+   whose log names no image. An error reading the log or setting the tag only
+   delays collecting by a minute.
+
+The prebuild Pod is the loop's devcontainer Pod with the same credential
+removal as an IDE workspace: no template Secrets, no convention Secrets, no
+host access, no ServiceAccount token. It keeps the layer-cache credential,
+since pushing is its job, and only its `clone-repo` init container gets the
+RunStore token, to clone private repos. Repo code runs in it (Dockerfile `RUN`
+steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
+that needs a Secret fails the prebuild, and workers then keep building with
+envbuilder.
+
+#### SSH in prebuilt images
+
+Every prebuilt image also carries an OpenSSH server for IDE workspaces
+(#1516, A4); workers run the same image and never start it. The prebuild's
+`devcontainer-sshd` init container (`agentloop devcontainer-sshd`) writes the
+local devcontainer feature `agentloop-sshd` next to the repo's
+`devcontainer.json` (found as envbuilder finds it, honouring
+`ENVBUILDER_DEVCONTAINER_DIR` / `_JSON_PATH`) and adds it to its `features`.
+The clone is the prebuild's own, so the repo is not changed. Where envbuilder
+reads no `devcontainer.json` (`ENVBUILDER_DOCKERFILE_PATH` set, none found, or
+one it cannot parse) the step logs why and the image is built without sshd.
+
+The feature (`internal/devcontainersshd/feature/`) installs `openssh-server`
+(apt, apk, dnf, microdnf or yum; host keys the package generated are removed)
+and two scripts:
+
+- `/usr/local/libexec/agentloop-sshd-prepare`, the workspace's
+  `ENVBUILDER_SETUP_SCRIPT` (run as root before envbuilder switches to the
+  workspace user, before a setup script the template has). It unlocks that
+  user's account (`!` → `*` in `/etc/shadow`; sshd refuses key logins to a
+  locked account), removes the `tty` group (an unprivileged sshd hands the pty
+  to it and fails with `chown(/dev/pts/N, uid, 5): Operation not permitted`)
+  and creates `/run/sshd`. This happens at start, not at build: envbuilder
+  installs features in name order, so the repo's own features, which may still
+  create the user, run after this one.
+- `/usr/local/bin/agentloop-sshd`, the workspace's main process. It runs sshd
+  in the foreground as the workspace user, no root needed, on
+  `$AGENTLOOP_SSHD_PORT` (2222): public keys only, from
+  `$HOME/.ssh/authorized_keys` (the workspace's `HOME`, `/data/home`, not the
+  home in `/etc/passwd`); a per-workspace host key under
+  `$HOME/.agentloop-sshd/`; sftp via `internal-sftp`; TCP forwarding on.
+  Sessions get the container's environment (`SetEnv`; values with a newline,
+  `"` or `\` are left out), so a developer's shell has the agent's `HOME`,
+  `PATH`, `GOCACHE` and so on. An sshd older than OpenSSH 7.8 runs without
+  `SetEnv`.
+
+Nothing puts keys into `authorized_keys` yet; that comes with the SSH gateway
+(#1516, B2). Without a RunStore clone (envbuilder clones by itself) there is no
+checkout to add the feature to, and the image has no sshd.
+
+Flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--devcontainer-prebuild` | turn the above on |
+| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) for envbuilder's layer cache and the prebuilt images; default `ghcr.io/guettlibot/agentloop-devcontainer-cache` |
+| `--envbuilder-cache-secret` | `kubernetes.io/dockerconfigjson` Secret that may push to that repo; default `ghcr-pull` |
+
+On the guettli fleet the nodes pull `ghcr.io` through a zot mirror that does
+not serve private ghcr repos. The cache repo is therefore a private repo in
+that zot (`registry.wg.thomas-guettler.de:5000/agentloop-devcontainer`), with
+its own push user in the `agentloop-zot-push` Secret.
+
+The daemon needs `get` on the cache Secret, `pods/log`, and `create`, `get`
+and `delete` on Jobs; the vps Role already grants these.
+
+Limits:
+
+- All loops share one cache repo and one push credential, and every
+  devcontainer worker has that credential on `/data`. Code running in one loop
+  could therefore push poisoned layers into the shared layer cache that
+  another loop's build later uses. This was already true before prebuilds.
+  Per-loop (later: per-customer) repos and credentials fix it.
+- A worker runs the image of the base branch's devcontainer. A branch that
+  changes `.devcontainer/` is not built from that change; workers already
+  start from the base branch.
+- Old `prebuilt-*` tags are never deleted.
+- The workspace template picks up a new image one tick after the workers do.
+
 ## Other Kubernetes distributions
 
 The manifest above is plain Kubernetes. Only two things differ between
@@ -798,6 +1064,7 @@ backstop rather than the clock everything runs on:
    This is what takes repo-chat latency from ~10 min of tick lag down to
    seconds plus the agent's own runtime.
 
+
 ### The webhook secret, end to end
 
 There are **two** places a webhook secret can be configured, and they are easy
@@ -847,7 +1114,7 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` scope it), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it; the reference deployment grants it all rows), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 

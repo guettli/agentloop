@@ -1,0 +1,32 @@
+#!/bin/sh
+# agentloop-sshd-prepare: the root step of an IDE workspace's sshd
+# (agentloop#1516 A4). The workspace runs it as envbuilder's setup script
+# (ENVBUILDER_SETUP_SCRIPT), as root, before envbuilder switches to the
+# workspace user ($TARGET_USER) for agentloop-sshd. Idempotent.
+#
+#   - Unlock the user's account for key login: sshd (without PAM) refuses an
+#     account whose password field starts with "!", which useradd leaves;
+#     "*" still allows no password login.
+#   - Remove the "tty" group: an unprivileged sshd hands the pty to that group
+#     and fails with chown(/dev/pts/N, uid, 5): Operation not permitted;
+#     without it OpenSSH uses the user's own group.
+#   - Create /run/sshd, which sshd needs when it does run as root (a
+#     devcontainer without a remote user); a package creates it only at boot.
+set -eu
+
+user="${TARGET_USER:-}"
+if [ -n "$user" ] && [ "$user" != root ] && [ -f /etc/shadow ]; then
+	awk -F: -v OFS=: -v u="$user" '$1 == u && $2 ~ /^!/ { $2 = "*" } { print }' /etc/shadow >/etc/shadow.agentloop
+	cat /etc/shadow.agentloop >/etc/shadow
+	rm -f /etc/shadow.agentloop
+fi
+
+for f in /etc/group /etc/gshadow; do
+	if [ -f "$f" ] && grep -q '^tty:' "$f"; then
+		grep -v '^tty:' "$f" >"$f.agentloop" || true
+		cat "$f.agentloop" >"$f"
+		rm -f "$f.agentloop"
+	fi
+done
+
+install -d -m 0755 /run/sshd

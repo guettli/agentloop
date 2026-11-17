@@ -26,9 +26,10 @@ the exact same container so a green local run implies a green CI run.
 ## CLI / engine version lock-step
 
 CI does not provision an engine: it tunnels to the shared one on tc, pinned in
-gitops (`ansible/tc/systemd/system/dagger-engine.service`). CLI and engine must
-be the exact same version, so **the engine is bumped first and `DAGGER_VERSION`
-second** — never the other way round.
+gitops (`k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml`). CLI
+and engine must be the exact same version, so **the engine is bumped first and
+`DAGGER_VERSION` second** — never the other way round. Renovate raises both as
+a "dagger lock-step" PR; merge the gitops one first.
 
 A mismatch is not reported as one. The tunnel is healthy, the session handshake
 succeeds, and the run fails afterwards on whatever part of the API only one of

@@ -3,11 +3,14 @@ package loop
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 )
 
@@ -173,5 +176,135 @@ func TestDevcontainerActivationReArmsAfterToggleCycled(t *testing.T) {
 	}
 	if calls := n.snapshot(); len(calls) != 2 {
 		t.Fatalf("Notify call count = %d, want 2; calls=%+v", len(calls), calls)
+	}
+}
+
+// devcontainerKeyDispatcher records UseDevcontainer calls.
+type devcontainerKeyDispatcher struct {
+	localTestDispatcher
+	off  bool
+	keys []string
+}
+
+func (d *devcontainerKeyDispatcher) WantsDevcontainerRef() bool { return !d.off }
+
+func (d *devcontainerKeyDispatcher) UseDevcontainer(_ context.Context, ref agent.DevcontainerRef) {
+	d.keys = append(d.keys, ref.Key)
+}
+
+// prepareDevcontainer hands the key to a devcontainer loop's dispatcher, an
+// unknown key as "", and does nothing for a plain loop (#1516 A3).
+func TestPrepareDevcontainer(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		toggle bool
+		key    string
+		err    error
+		want   []string
+	}{
+		{"devcontainer", true, "devcontainer-tree:abc", nil, []string{"devcontainer-tree:abc"}},
+		{"key error", true, "ignored", errors.New("fetch failed"), []string{""}},
+		{"plain loop", false, "devcontainer-tree:abc", nil, nil},
+		{"prebuilds off", true, "devcontainer-tree:abc", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := devcontainerRunner(t, tc.toggle, true, nil)
+			d := &devcontainerKeyDispatcher{off: tc.name == "prebuilds off"}
+			r.Dispatcher = d
+			computed := false
+			r.DevcontainerRef = func(context.Context) (agent.DevcontainerRef, error) {
+				computed = true
+				return agent.DevcontainerRef{Key: tc.key, Commit: "c0ffee"}, tc.err
+			}
+			r.prepareDevcontainer(ctx)
+			if tc.want == nil && computed {
+				t.Error("the ref was computed although nobody wants it (a fetch and a forge call per tick)")
+			}
+			if strings.Join(d.keys, ",") != strings.Join(tc.want, ",") || len(d.keys) != len(tc.want) {
+				t.Errorf("UseDevcontainer keys = %q, want %q", d.keys, tc.want)
+			}
+		})
+	}
+}
+
+// devcontainerKeyAt keys on .devcontainer/ alone, unless devcontainer.json
+// reaches outside it; no .devcontainer/ is "".
+func TestDevcontainerKeyAt(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo")
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q", "-b", "main")
+	commit := func(f, content string) string {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", ".")
+		git("-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", f)
+		return git("rev-parse", "HEAD")
+	}
+	none := commit("README.md", "hi\n")
+	if key, err := devcontainerKeyAt(ctx, dir, none); err != nil || key != "" {
+		t.Fatalf("no .devcontainer: %q, %v", key, err)
+	}
+	c1 := commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}}`)
+	k1, err := devcontainerKeyAt(ctx, dir, c1)
+	if err != nil || !strings.HasPrefix(k1, "devcontainer-tree:") {
+		t.Fatalf("key = %q, %v", k1, err)
+	}
+	cDots := commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}, "postCreateCommand": "echo Installing..."}`)
+	if k, _ := devcontainerKeyAt(ctx, dir, cDots); !strings.HasPrefix(k, "devcontainer-tree:") {
+		t.Errorf("an ellipsis in a command is no parent path: key = %q", k)
+	}
+	commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}}`)
+	c2 := commit("main.go", "package main\n")
+	if k2, _ := devcontainerKeyAt(ctx, dir, c2); k2 != k1 {
+		t.Errorf("a commit outside .devcontainer changed the key: %s -> %s", k1, k2)
+	}
+	for _, cfg := range []string{
+		`{"build": {"dockerfile": "Dockerfile", "context": ".."}}`,
+		`{"build": {"dockerfile": "Dockerfile", "context": "./.."}}`,
+		`{"build": {"dockerfile": "./../Dockerfile"}}`,
+	} {
+		c := commit(".devcontainer/devcontainer.json", cfg)
+		if k, _ := devcontainerKeyAt(ctx, dir, c); !strings.HasPrefix(k, "repo-tree:") {
+			t.Errorf("%s: key = %q, want the repo tree", cfg, k)
+		}
+	}
+	commit(".devcontainer/devcontainer.json", `{"build": {"dockerfile": "Dockerfile"}}`)
+	sub := commit(".devcontainer/py/devcontainer.json", `{"build": {"context": "../.."}}`)
+	if k, _ := devcontainerKeyAt(ctx, dir, sub); !strings.HasPrefix(k, "repo-tree:") {
+		t.Errorf("a sub-folder config reaching outside: key = %q, want the repo tree", k)
+	}
+	git("rm", "-q", ".devcontainer/py/devcontainer.json")
+	git("-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", "rm")
+	if err := os.Symlink("../go.mod", filepath.Join(dir, ".devcontainer", "go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-qm", "symlink")
+	if k, _ := devcontainerKeyAt(ctx, dir, git("rev-parse", "HEAD")); !strings.HasPrefix(k, "repo-tree:") {
+		t.Errorf("a symlink in .devcontainer: key = %q, want the repo tree", k)
+	}
+	k3, _ := devcontainerKeyAt(ctx, dir, git("rev-parse", "HEAD"))
+	c4 := commit("main.go", "package main // changed\n")
+	if k4, _ := devcontainerKeyAt(ctx, dir, c4); k4 == k3 {
+		t.Error("with a repo-root build context, a commit anywhere must change the key")
 	}
 }

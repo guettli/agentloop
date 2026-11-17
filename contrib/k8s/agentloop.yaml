@@ -124,8 +124,9 @@ stringData:
 
   # Read-back DSN for the CI trace viewer (/ci/...) and the forge-API usage
   # panel. It points at otelhouse's SHARED ClickHouse as the read-only
-  # `agentloop_ro` user; isolation is ClickHouse row policies on
-  # ResourceAttributes['tenant'], not a private database.
+  # `agentloop_ro` user, not a private database. Row policies on
+  # ResourceAttributes['tenant'] may scope it to this tenant; without them it
+  # (and so every Web UI user, via /explore) reads every tenant's rows.
   #
   # MANDATORY for `agentloop daemon` and `agentloop serve`: an empty or
   # unopenable DSN is a hard startup failure (issue #646 removed the fallback).
