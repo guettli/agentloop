@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -113,6 +114,33 @@ func TestProbeSSHUser(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("%q: %q, %v; want %q", banner, got, err, want)
 		}
+	}
+}
+
+// TestProbeSSHUserBounded: a Pod streaming bytes without a newline does not
+// make the daemon buffer them.
+func TestProbeSSHUserBounded(t *testing.T) {
+	addr, _ := sshdStub(t, strings.Repeat("x", 1<<20))
+	if user, err := probeSSHUser(context.Background(), addr); err == nil || user != "" {
+		t.Errorf("probe = %q, %v; want an error", user, err)
+	}
+}
+
+// TestListWorkspacesProbeFailureCached: a Pod whose port does not answer is
+// asked once per sshProbeRetry, not on every list.
+func TestListWorkspacesProbeFailureCached(t *testing.T) {
+	dialTo(t, "127.0.0.1:1")
+	f, c := newFakeClaimAPI(t, true)
+	f.claims["ws-acme-aaaaaa"] = readyClaim("ws-acme-aaaaaa", "alice")
+	f.pods = map[string]map[string]any{"ws-acme-aaaaaa": runningPod("pod-dead", "10.44.0.8")}
+	if _, err := ListWorkspaces(context.Background(), c, "agentloop", "acme"); err != nil {
+		t.Fatal(err)
+	}
+	sshUsers.Lock()
+	e := sshUsers.m["pod-dead"]
+	sshUsers.Unlock()
+	if e.retryAfter.IsZero() {
+		t.Errorf("failure not cached: %+v", e)
 	}
 }
 

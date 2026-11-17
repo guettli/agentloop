@@ -43,7 +43,10 @@ const TokenPlaintextPrefix = "agl_"
 //
 // TokenScopeSSH only opens the SSH tunnel to the owner's IDE workspaces
 // (#1516 B2), for the token `agentloop ssh-proxy` keeps on a developer's
-// machine. act implies ssh, the same way as config.
+// machine. act implies ssh, the same way as config. A token asked for with
+// ssh alone does not get read either, and authenticates on the tunnel only
+// (SSHOnly; webui's authenticatedPrincipal enforces it), so a stolen laptop
+// token reaches nothing but its owner's workspaces.
 const (
 	TokenScopeRead   = "read"
 	TokenScopeAct    = "act"
@@ -344,9 +347,18 @@ func (s *Store) tokenPath(id string) string {
 }
 
 // normaliseScopes returns the deduplicated, validated scope set. "read" is
-// always added; unknown scopes are an error so a typo cannot silently widen a
+// always added, except to a token asked for with ssh alone (TokenScopeSSH); unknown scopes are an error so a typo cannot silently widen a
 // token's privileges.
 func normaliseScopes(in []string) ([]string, error) {
+	if len(in) > 0 {
+		sshOnly := true
+		for _, s := range in {
+			sshOnly = sshOnly && s == TokenScopeSSH
+		}
+		if sshOnly {
+			return []string{TokenScopeSSH}, nil
+		}
+	}
 	seen := map[string]bool{TokenScopeRead: true}
 	for _, s := range in {
 		switch s {
@@ -362,6 +374,12 @@ func normaliseScopes(in []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// SSHOnly reports whether scopes are exactly the ssh scope: such a token
+// authenticates on the SSH tunnel endpoint and nowhere else.
+func SSHOnly(scopes []string) bool {
+	return len(scopes) == 1 && scopes[0] == TokenScopeSSH
 }
 
 func hashToken(plaintext string) string {

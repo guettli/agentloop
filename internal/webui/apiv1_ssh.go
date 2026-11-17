@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,6 +91,10 @@ func toAPISSHKey(k store.SSHKey) apiv1.SSHKey {
 	}
 }
 
+// sshTunnelPath matches ConnectRepoWorkspaceSSH's path, the only place an
+// ssh-only token authenticates (store.SSHOnly).
+var sshTunnelPath = regexp.MustCompile(`^/api/v1/repos/[^/]+/workspaces/[^/]+/ssh$`)
+
 // ConnectRepoWorkspaceSSH relays a WebSocket to the workspace's sshd. Only
 // the workspace owner's API token may open it: a cookie would let any web
 // page the user visits open the tunnel (cross-site WebSocket hijacking),
@@ -97,6 +103,10 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 	p, ok := h.s.authenticatedPrincipal(r)
 	if !ok || p.viaCookie {
 		writeJSONError(w, http.StatusForbidden, "the SSH tunnel needs an API token with the ssh scope (agentloop ssh-proxy); a browser session cannot open it")
+		return
+	}
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		writeJSONError(w, http.StatusBadRequest, "not a WebSocket upgrade; use agentloop ssh-proxy")
 		return
 	}
 	if !h.workspaceRepo(w, r, name) {

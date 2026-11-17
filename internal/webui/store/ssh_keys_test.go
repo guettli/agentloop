@@ -50,6 +50,19 @@ func TestParseSSHKey(t *testing.T) {
 	}
 }
 
+func TestSSHOnlyTokenScopes(t *testing.T) {
+	if got, _ := normaliseScopes([]string{TokenScopeSSH}); !SSHOnly(got) {
+		t.Errorf("ssh alone = %v, want only ssh", got)
+	}
+	got, _ := normaliseScopes([]string{TokenScopeSSH, TokenScopeAct})
+	if SSHOnly(got) || len(got) != 3 {
+		t.Errorf("ssh+act = %v, want read too", got)
+	}
+	if got, _ := normaliseScopes(nil); SSHOnly(got) || len(got) != 1 {
+		t.Errorf("default = %v", got)
+	}
+}
+
 func TestSSHKeyStore(t *testing.T) {
 	s := New(t.TempDir())
 	now := time.Now()

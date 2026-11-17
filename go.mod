@@ -3,6 +3,7 @@ module github.com/guettli/agentloop
 go 1.26.3
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/containrrr/shoutrrr v0.8.0
 	github.com/creack/pty v1.1.24
 	github.com/getkin/kin-openapi v0.127.0
@@ -48,7 +49,6 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/coder/websocket v1.8.15 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/davidmz/go-pageant v1.0.2 // indirect
 	github.com/dprotaso/go-yit v0.0.0-20220510233725-9ba8df137936 // indirect

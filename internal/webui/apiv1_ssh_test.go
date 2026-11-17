@@ -189,14 +189,41 @@ func TestAPIv1WorkspaceSSHTunnel(t *testing.T) {
 		}
 	}
 
-	// The ssh scope opens the tunnel and nothing else that mutates.
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/repos/demo/workspaces", strings.NewReader(`{}`))
+	// An ssh-only token authenticates on the tunnel and nowhere else: not
+	// on reads, not on generated mutations, not on hand-registered routes
+	// that only check for some principal.
+	for _, tc := range []struct{ method, target, body string }{
+		{http.MethodGet, "/api/v1/repos/demo/workspaces", ""},
+		{http.MethodGet, "/api/v1/ssh-keys", ""},
+		{http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`},
+		{http.MethodPost, "/api/v1/gemini-auth/key", `{"key":"x"}`},
+		{http.MethodGet, "/api/v1/claude-auth", ""},
+		{http.MethodGet, "/api/v1/repos/demo/workspaces/ws-demo-111111/ssh/x", ""},
+	} {
+		var r *http.Request
+		if tc.body == "" {
+			r = httptest.NewRequest(tc.method, tc.target, nil)
+		} else {
+			r = httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("Authorization", "Bearer "+sshToken)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusNotFound {
+			t.Errorf("ssh-only token on %s %s: %d, want 401", tc.method, tc.target, rec.Code)
+		}
+		if rec.Code == http.StatusNotFound && tc.target != "/api/v1/repos/demo/workspaces/ws-demo-111111/ssh/x" {
+			t.Errorf("%s %s: 404", tc.method, tc.target)
+		}
+	}
+	// A plain GET (no upgrade) is answered without touching the cluster.
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/repos/demo/workspaces/ws-demo-111111/ssh", nil)
 	r.Header.Set("Authorization", "Bearer "+sshToken)
-	r.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, r)
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("ssh token creates a workspace: %d", rec.Code)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ssh-proxy") {
+		t.Errorf("plain GET: %d %s", rec.Code, rec.Body)
 	}
 
 	alice := bearer(sshToken)

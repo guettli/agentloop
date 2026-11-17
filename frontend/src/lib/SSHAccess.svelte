@@ -116,12 +116,17 @@
   <h4 style="margin:0.75rem 0 0.25rem">Token for ssh-proxy</h4>
   <p class="muted" style="margin:0 0 0.5rem">
     <code>agentloop ssh-proxy</code> needs an API token with the
-    <code>ssh</code> scope: it opens tunnels to your own workspaces and
-    changes nothing else. It is valid for {tokenDays} days and shown only once.
+    <code>ssh</code> scope. It works on the SSH tunnel to your own workspaces
+    and nowhere else in AgentLoop, not even for reading. It is valid for
+    {tokenDays} days and shown only once.
   </p>
   {#if token}
-    <p>Save it on your machine:</p>
-    <pre class="block">mkdir -p ~/.config/agentloop && umask 077 && echo '{token}' &gt; ~/.config/agentloop/token</pre>
+    <pre class="block">{token}</pre>
+    <p>
+      Save it on your machine without putting it into your shell history: run
+      the command below, paste the token, press Enter and then Ctrl-D.
+    </p>
+    <pre class="block">mkdir -p ~/.config/agentloop && (umask 077 && cat &gt; ~/.config/agentloop/token)</pre>
   {:else}
     <button type="button" onclick={mint} disabled={minting}>{minting ? "Creating…" : "Create token"}</button>
   {/if}

@@ -3344,7 +3344,8 @@ export interface components {
         /**
          * @description `read` covers every safe GET on `/api/v1`; `act` is additionally
          *     required for any mutating endpoint. New tokens always include
-         *     `read`; the operator opts in to the rest.
+         *     `read` (except an `ssh`-only token, below); the operator opts in to
+         *     the rest.
          *
          *     `config` is a narrow slice of `act`, for automation that should edit
          *     loop configuration and nothing else: it covers the acpx-config and
@@ -3359,9 +3360,11 @@ export interface components {
          *     code execution in a Pod with that repo's Secret mounted, one tick
          *     later. It bounds the blast radius substantially; it does not remove it.
          *
-         *     `ssh` only opens the SSH tunnel to the token owner's IDE workspaces
+         *     `ssh` opens the SSH tunnel to the token owner's IDE workspaces
          *     (`connectRepoWorkspaceSSH`), for the token `agentloop ssh-proxy`
-         *     keeps on a developer's machine. `act` implies `ssh`.
+         *     keeps on a developer's machine. A token requested with `ssh` alone
+         *     gets no `read` and is refused (401) everywhere but that endpoint.
+         *     `act` implies `ssh`.
          * @enum {string}
          */
         TokenScope: "read" | "act" | "config" | "ssh";

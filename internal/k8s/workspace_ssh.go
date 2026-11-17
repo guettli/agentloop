@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -89,7 +90,7 @@ var sshUserRE = regexp.MustCompile(`^SSH-2\.0-\S+ .*\bagentloop-user=([a-z_][a-z
 // probeSSHUser reads the sshd's version banner and returns the login name
 // in it ("" without one: an image from before B2).
 func probeSSHUser(ctx context.Context, addr string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	conn, err := DialSSH(ctx, addr)
 	if err != nil {
@@ -99,7 +100,8 @@ func probeSSHUser(ctx context.Context, addr string) (string, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(dl)
 	}
-	line, err := bufio.NewReaderSize(conn, 256).ReadString('\n')
+	// The Pod controls what it sends: read at most one short line.
+	line, err := bufio.NewReaderSize(io.LimitReader(conn, 256), 256).ReadString('\n')
 	if err != nil {
 		return "", fmt.Errorf("read sshd banner: %w", err)
 	}
@@ -110,11 +112,20 @@ func probeSSHUser(ctx context.Context, addr string) (string, error) {
 }
 
 // sshUsers caches probeSSHUser per Pod UID: a Pod's user does not change,
-// and the Web UI lists workspaces every few seconds.
+// and the Web UI lists workspaces every few seconds. A failed probe is
+// cached for sshProbeRetry, so a Pod that does not answer does not slow
+// every list down.
 var sshUsers = struct {
 	sync.Mutex
-	m map[string]string
-}{m: map[string]string{}}
+	m map[string]sshUserEntry
+}{m: map[string]sshUserEntry{}}
+
+type sshUserEntry struct {
+	user       string
+	retryAfter time.Time // zero: final
+}
+
+const sshProbeRetry = time.Minute
 
 // fillSSHUser sets w.SSHUser for a ready workspace. Best effort: a Pod or
 // sshd that does not answer leaves it empty and is asked again next time.
@@ -124,18 +135,20 @@ func fillSSHUser(ctx context.Context, client *Client, namespace string, w *Works
 		return
 	}
 	sshUsers.Lock()
-	user, ok := sshUsers.m[pod.Metadata.UID]
+	e, ok := sshUsers.m[pod.Metadata.UID]
 	sshUsers.Unlock()
-	if !ok {
-		if user, err = probeSSHUser(ctx, sshAddr(pod.Status.PodIP)); err != nil {
-			return
+	if !ok || (!e.retryAfter.IsZero() && time.Now().After(e.retryAfter)) {
+		user, err := probeSSHUser(ctx, sshAddr(pod.Status.PodIP))
+		e = sshUserEntry{user: user}
+		if err != nil {
+			e.retryAfter = time.Now().Add(sshProbeRetry)
 		}
 		sshUsers.Lock()
 		if len(sshUsers.m) > 1000 {
-			sshUsers.m = map[string]string{}
+			sshUsers.m = map[string]sshUserEntry{}
 		}
-		sshUsers.m[pod.Metadata.UID] = user
+		sshUsers.m[pod.Metadata.UID] = e
 		sshUsers.Unlock()
 	}
-	w.SSHUser = user
+	w.SSHUser = e.user
 }

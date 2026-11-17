@@ -41,7 +41,7 @@ if [ ! -f "$key" ]; then
 fi
 keys="$dir/authorized_keys"
 (umask 077 && printf '%s\n' "${AGENTLOOP_SSHD_AUTHORIZED_KEYS:-}" >"$keys")
-user="$(id -un)"
+user="$(id -un 2>/dev/null || id -u)"
 
 config="$dir/sshd_config"
 write_config() {
@@ -75,12 +75,25 @@ setenv=$(awk 'BEGIN {
 	}
 }')
 
-write_config
-if [ -n "$setenv" ]; then
-	echo "SetEnv$setenv" >>"$config"
+# try_option appends a line the running sshd may not know, and drops it
+# again when sshd -t rejects the config.
+try_option() {
+	cp "$config" "$config.ok"
+	echo "$1" >>"$config"
 	if ! "$sshd" -t -f "$config" 2>/dev/null; then
-		echo "agentloop-sshd: sshd rejects SetEnv (older than OpenSSH 7.8?); sessions get sshd's default environment" >&2
-		write_config
+		mv "$config.ok" "$config"
+		return 1
 	fi
+	rm -f "$config.ok"
+}
+
+write_config
+# Every tunnel reaches sshd from the daemon's one address; OpenSSH 9.8's
+# per-source penalties would lock the owner out after a few failed or
+# aborted logins. Older sshd has no such option and no such penalties.
+try_option "PerSourcePenalties no" || true
+if [ -n "$setenv" ]; then
+	try_option "SetEnv$setenv" ||
+		echo "agentloop-sshd: sshd rejects SetEnv (older than OpenSSH 7.8?); sessions get sshd's default environment" >&2
 fi
 exec "$sshd" -D -e -f "$config"
