@@ -2,12 +2,14 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -136,7 +138,7 @@ func TestWorkspaceGitProxy(t *testing.T) {
 		"other repo":       s.mintWorkspaceGitToken("other", now),
 		"tampered expiry":  "9999999999." + strings.SplitN(token, ".", 2)[1],
 		"expired":          s.mintWorkspaceGitToken("demo", now.Add(-2*workspaceGitTokenTTL)),
-		"bearer from past": s.mintWorkspaceGitToken("demo", now.Add(-workspaceGitTokenTTL)),
+		"expires now":      s.mintWorkspaceGitToken("demo", now.Add(-workspaceGitTokenTTL)),
 	}
 	for name, tok := range refused {
 		req := httptest.NewRequest(http.MethodGet, workspaceGitPrefix+"demo/info/refs?service=git-upload-pack", nil)
@@ -202,5 +204,193 @@ func TestWorkspaceGitProxyForgeRefuses(t *testing.T) {
 	s.ServeHTTP(w, req)
 	if w.Code != http.StatusBadGateway || w.Header().Get("WWW-Authenticate") != "" {
 		t.Errorf("forge 401: %d %v, want 502 without a challenge", w.Code, w.Header())
+	}
+}
+
+// The clone-repo command of the workspace template (the golden file the k8s
+// package checks), run for real: through the proxy, with a hostile branch,
+// and falling back to the direct clone when the proxy refuses.
+func TestWorkspaceCloneCommand(t *testing.T) {
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "forge")
+	bare := filepath.Join(root, "x", "y.git")
+	work := filepath.Join(tmp, "work")
+	for _, d := range []string{bare, work} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(t, bare, "init", "-q", "--bare")
+	mustGit(t, work, "init", "-q", "-b", "main")
+	for i := range 5 {
+		if err := os.WriteFile(filepath.Join(work, "f"), []byte(strconv.Itoa(i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, work, "add", ".")
+		mustGit(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c")
+	}
+	mustGit(t, work, "push", "-q", bare, "main")
+	forge := newGitForge(t, root)
+	t.Setenv("FORGE_TOKEN", "forge-secret")
+	s, store := newTestServerWithConfigDB(t)
+	s.cfg.TokenEncKey = make([]byte, 32)
+	s.workspaceGitTransport = forge.srv.Client().Transport
+	repo, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeURL := forge.srv.URL + "/x/y.git"
+	repo.Config.RepoURL = forgeURL
+	if err := store.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var seen []string
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Content-Encoding")+"|"+r.Header.Get("Git-Protocol"))
+		mu.Unlock()
+		s.ServeHTTP(w, r)
+	}))
+	t.Cleanup(daemon.Close)
+	proxyURL := daemon.URL + workspaceGitPrefix + "demo"
+
+	golden, err := os.ReadFile("../k8s/testdata/workspace-template/devcontainer-grpc.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tpl struct {
+		Spec struct {
+			PodTemplate struct {
+				Spec struct {
+					InitContainers []struct {
+						Name    string   `json:"name"`
+						Command []string `json:"command"`
+					} `json:"initContainers"`
+				} `json:"spec"`
+			} `json:"podTemplate"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(golden, &tpl); err != nil {
+		t.Fatal(err)
+	}
+	var script string
+	for _, c := range tpl.Spec.PodTemplate.Spec.InitContainers {
+		if c.Name == "clone-repo" {
+			script = c.Command[len(c.Command)-1]
+		}
+	}
+	if script == "" {
+		t.Fatal("no clone-repo in the golden template")
+	}
+	// The golden clones the fixture forge into /data/workspace.
+	dst := filepath.Join(tmp, "clone")
+	script = strings.ReplaceAll(script, "'/data/workspace'", "'"+dst+"'")
+	script = strings.ReplaceAll(script, "'https://forge.example/acme/acme.git'", "'"+forgeURL+"'")
+	run := func(env ...string) (string, error) {
+		c := exec.Command("sh", "-c", script)
+		c.Env = append(os.Environ(), "HOME="+tmp, "GIT_CONFIG_NOSYSTEM=1", "GIT_SSL_NO_VERIFY=1")
+		c.Env = append(c.Env, env...)
+		out, err := c.CombinedOutput()
+		return string(out), err
+	}
+	token := s.mintWorkspaceGitToken("demo", s.now())
+
+	pwned := filepath.Join(tmp, "pwned")
+	if _, err := run("AGENTLOOP_WORKSPACE_BRANCH=main$(touch "+pwned+")", "AGENTLOOP_WORKSPACE_GIT_URL="+proxyURL, "AGENTLOOP_WORKSPACE_GIT_TOKEN="+token); err == nil {
+		t.Error("clone of a hostile branch name succeeded")
+	}
+	if _, err := os.Stat(pwned); err == nil {
+		t.Fatal("branch name injected a command")
+	}
+
+	// Through the proxy: origin points at the forge again, the token is
+	// nowhere in the checkout's config.
+	if out, err := run("AGENTLOOP_WORKSPACE_GIT_URL="+proxyURL, "AGENTLOOP_WORKSPACE_GIT_TOKEN="+token); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	if out, _ := runGit(t, dst, nil, "rev-parse", "--abbrev-ref", "@{upstream}"); strings.TrimSpace(out) != "origin/main" {
+		t.Errorf("upstream = %q", out)
+	}
+	cfg, _ := runGit(t, dst, nil, "config", "--list", "--local")
+	if !strings.Contains(cfg, "remote.origin.url="+forgeURL) || strings.Contains(cfg, token) || strings.Contains(cfg, "workspace-git") {
+		t.Errorf("checkout config:\n%s", cfg)
+	}
+
+	// A fetch with much local history sends gzip bodies; protocol v2 and v0
+	// both pass the proxy.
+	for i := range 300 {
+		if err := os.WriteFile(filepath.Join(dst, "g"), []byte(strconv.Itoa(i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, dst, "add", ".")
+		mustGit(t, dst, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "l")
+	}
+	if err := os.WriteFile(filepath.Join(work, "h"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, work, "add", ".")
+	mustGit(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "r")
+	mustGit(t, work, "push", "-q", bare, "main")
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+	for _, proto := range []string{"2", "0"} {
+		if out, err := runGit(t, dst, cloneEnv(token), "-c", "protocol.version="+proto, "-c", "credential.helper=", "fetch", "-q", proxyURL, "main"); err != nil {
+			t.Fatalf("fetch v%s: %v\n%s", proto, err, out)
+		}
+	}
+	mu.Lock()
+	joined := strings.Join(seen, " ")
+	mu.Unlock()
+	if !strings.Contains(joined, "gzip|") || !strings.Contains(joined, "version=2") {
+		t.Errorf("requests %v: want a gzip body and a protocol v2 request", seen)
+	}
+
+	// An expired token: the proxy refuses, the command falls back to the
+	// direct clone (which here has no forge credential, like a workspace)
+	// and fails cleanly instead of prompting.
+	if err := os.RemoveAll(dst); err != nil {
+		t.Fatal(err)
+	}
+	expired := s.mintWorkspaceGitToken("demo", s.now().Add(-2*workspaceGitTokenTTL))
+	out, err := run("AGENTLOOP_WORKSPACE_GIT_URL="+proxyURL, "AGENTLOOP_WORKSPACE_GIT_TOKEN="+expired, "GIT_TERMINAL_PROMPT=0", "FORGE_TOKEN=")
+	if err == nil {
+		t.Fatalf("clone with an expired token succeeded:\n%s", out)
+	}
+	mu.Lock()
+	n := len(seen)
+	mu.Unlock()
+	if n == 0 {
+		t.Error("the proxy was not tried first")
+	}
+	forge.mu.Lock()
+	last := forge.auth[len(forge.auth)-1]
+	forge.mu.Unlock()
+	if last != "" {
+		t.Errorf("the direct fallback sent %q to the forge, want no credential", last)
+	}
+}
+
+// A forge redirect is not passed on to the workspace.
+func TestWorkspaceGitProxyRedirect(t *testing.T) {
+	forge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://elsewhere.example/x", http.StatusMovedPermanently)
+	}))
+	t.Cleanup(forge.Close)
+	s, store := newTestServerWithConfigDB(t)
+	s.cfg.TokenEncKey = make([]byte, 32)
+	s.workspaceGitTransport = forge.Client().Transport
+	repo, _ := store.LoadOne(context.Background(), "demo")
+	repo.Config.RepoURL = forge.URL + "/x/y.git"
+	if err := store.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, workspaceGitPrefix+"demo/info/refs?service=git-upload-pack&service=git-receive-pack", nil)
+	req.Header.Set("Authorization", "Bearer "+s.mintWorkspaceGitToken("demo", s.now()))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" {
+		t.Errorf("forge redirect: %d %v, want 502 without Location", w.Code, w.Header())
 	}
 }

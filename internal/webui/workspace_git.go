@@ -17,7 +17,6 @@ import (
 	"github.com/guettli/agentloop/internal/auth"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/gitcred"
-	"github.com/guettli/agentloop/internal/loop"
 )
 
 // Read-only git proxy for workspace clones (#1516 B3). A workspace Pod has no
@@ -35,10 +34,16 @@ const workspaceGitPrefix = "/workspace-git/"
 // only has to outlive scheduling, the image pull and clone-repo's retries.
 const workspaceGitTokenTTL = time.Hour
 
-// workspaceGitURL is the clone URL a workspace of repo uses. The public URL,
-// because a workspace may run on another cluster.
-func workspaceGitURL(repo string) string {
-	return loop.UILinkBaseURL + workspaceGitPrefix + url.PathEscape(repo)
+// workspaceGitURL is the clone URL a workspace of repo uses: the daemon's
+// first configured browser origin, because a workspace may run on another
+// cluster. "" without an https origin, and then there is no proxy.
+func (s *Server) workspaceGitURL(repo string) string {
+	for _, o := range s.cfg.Origins {
+		if strings.HasPrefix(o, "https://") {
+			return strings.TrimSuffix(o, "/") + workspaceGitPrefix + url.PathEscape(repo)
+		}
+	}
+	return ""
 }
 
 // workspaceGitKey derives the proxy's HMAC key from the token encryption key,
@@ -130,12 +135,15 @@ func (s *Server) handleWorkspaceGit(w http.ResponseWriter, r *http.Request) {
 		Transport: s.workspaceGitTransport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL = target.JoinPath(op)
-			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			pr.Out.URL.RawQuery = ""
+			if op == "info/refs" {
+				pr.Out.URL.RawQuery = "service=git-upload-pack"
+			}
 			pr.Out.Host = target.Host
 			// Only what git's fetch needs goes upstream: no cookies, and the
 			// workspace token is replaced by the daemon's forge token.
 			keep := http.Header{}
-			for _, h := range []string{"Accept", "Accept-Encoding", "Content-Type", "Content-Encoding", "Content-Length", "Git-Protocol", "User-Agent"} {
+			for _, h := range []string{"Accept", "Accept-Encoding", "Content-Type", "Content-Encoding", "Git-Protocol", "User-Agent"} {
 				if v := pr.In.Header.Values(h); len(v) > 0 {
 					keep[h] = v
 				}
@@ -148,8 +156,11 @@ func (s *Server) handleWorkspaceGit(w http.ResponseWriter, r *http.Request) {
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Set-Cookie")
 			// A forge 401/403 would make git prompt for credentials that the
-			// workspace does not have; report it as the proxy's failure.
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			// workspace does not have, and a redirect would send git (with
+			// its token header) straight to the forge: report both as the
+			// proxy's failure.
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+				(resp.StatusCode >= 300 && resp.StatusCode < 400) {
 				return fmt.Errorf("forge answered %s", resp.Status)
 			}
 			return nil

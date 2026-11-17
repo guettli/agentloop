@@ -74,9 +74,8 @@ func (h *apiHandler) CreateRepoWorkspace(w http.ResponseWriter, r *http.Request,
 		keys = append(keys, k.AuthorizedKey)
 	}
 	req := k8s.WorkspaceRequest{Branch: branch, Owner: user, SSHKeys: keys}
-	if tok := h.s.mintWorkspaceGitToken(name, h.s.now()); tok != "" {
-		req.GitURL = workspaceGitURL(name)
-		req.GitToken = tok
+	if u, tok := h.s.workspaceGitURL(name), h.s.mintWorkspaceGitToken(name, h.s.now()); u != "" && tok != "" {
+		req.GitURL, req.GitToken = u, tok
 	}
 	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, req)
 	if errors.Is(err, k8s.ErrInvalidBranch) {

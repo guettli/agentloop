@@ -90,9 +90,10 @@ func TestAPIv1Workspaces(t *testing.T) {
 		t.Errorf("git proxy without a key: %+v", r)
 	}
 	s.cfg.TokenEncKey = make([]byte, 32)
+	s.cfg.Origins = []string{"http://localhost:8080", "https://al.example/"}
 	w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`)
 	r := fake.reqs[len(fake.reqs)-1]
-	if w.Code != http.StatusCreated || r.GitURL != workspaceGitURL("demo") || !s.checkWorkspaceGitToken("demo", r.GitToken, s.now()) {
+	if w.Code != http.StatusCreated || r.GitURL != "https://al.example/workspace-git/demo" || !s.checkWorkspaceGitToken("demo", r.GitToken, s.now()) {
 		t.Errorf("create with git proxy: %d %+v", w.Code, r)
 	}
 	fake.created = fake.created[:2]
