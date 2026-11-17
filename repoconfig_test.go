@@ -1,0 +1,63 @@
+package main
+
+import (
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// Renovate reads the FIRST config file it finds, and renovate.json beats
+// renovate.json5. From 2026-08-29 to 2026-11-17 both files existed, so the
+// commented renovate.json5 was silently ignored. Keep exactly one.
+func TestRenovateSingleConfigFile(t *testing.T) {
+	for _, f := range []string{"renovate.json", ".renovaterc", ".renovaterc.json", ".renovaterc.json5", ".github/renovate.json", ".github/renovate.json5", ".gitlab/renovate.json", ".gitlab/renovate.json5"} {
+		if _, err := os.Stat(f); err == nil {
+			t.Errorf("%s exists: Renovate would read it instead of renovate.json5", f)
+		}
+	}
+	if _, err := os.Stat("renovate.json5"); err != nil {
+		t.Errorf("renovate.json5: %v", err)
+	}
+}
+
+// The Dagger CLI in CI must equal the shared engine on tc. Renovate bumps it
+// via the `# renovate:` comment directly above DAGGER_VERSION and the
+// "dagger lock-step" rule (semver versioning for -beta.N, an allowedVersions
+// filter against the registry's -gpu tags, never automerged, last rule).
+func TestRenovateDaggerLockStep(t *testing.T) {
+	b, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^\s*# renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=\S+\n\s*DAGGER_VERSION: "[^"]+"`).Match(b) {
+		t.Error(".github/workflows/ci.yml: DAGGER_VERSION needs the `# renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=...` comment on the line directly above it")
+	}
+
+	b, err = os.ReadFile("renovate.json5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(b)
+	i := strings.Index(cfg, `groupName: "dagger lock-step"`)
+	if i < 0 {
+		t.Fatal(`renovate.json5: no packageRule with groupName "dagger lock-step"`)
+	}
+	start := strings.LastIndex(cfg[:i], "\n    {")
+	end := strings.Index(cfg[i:], "\n    },")
+	if start < 0 || end < 0 {
+		t.Fatal("renovate.json5: cannot delimit the dagger lock-step rule")
+	}
+	rule := cfg[start : i+end]
+	for _, want := range []string{`"dagger/dagger"`, `versioning: "semver"`, `allowedVersions:`, `automerge: false`} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("dagger lock-step rule lacks %s", want)
+		}
+	}
+	if !regexp.MustCompile(`^\s*\n  \],`).MatchString(cfg[i+end+len("\n    },"):]) {
+		t.Error("the dagger lock-step rule must be the LAST packageRule, so no later rule overrides it")
+	}
+	if !strings.Contains(cfg, `fileMatch: ["^\\.github/workflows/ci\\.yml$"]`) {
+		t.Error("renovate.json5: no regex customManager reads .github/workflows/ci.yml")
+	}
+}
