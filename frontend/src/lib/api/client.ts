@@ -76,6 +76,8 @@ export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
 export type Workspace = Schemas["Workspace"];
 export type WorkspaceCreate = Schemas["WorkspaceCreate"];
+export type SSHKey = Schemas["SSHKey"];
+export type TokenCreated = Schemas["TokenCreated"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 export type ChangelogView = Schemas["ChangelogView"];
 export type ChangelogCommit = Schemas["ChangelogCommit"];
@@ -541,6 +543,20 @@ export const api = {
       "DELETE",
       `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}`,
     ),
+  // The caller's SSH public keys; a new workspace authorizes its owner's
+  // keys (#1516 B2).
+  listSSHKeys: () => request<SSHKey[]>("GET", "/api/v1/ssh-keys"),
+  addSSHKey: (key: string) => request<SSHKey>("POST", "/api/v1/ssh-keys", { key }),
+  deleteSSHKey: (id: string) =>
+    request<undefined>("DELETE", `/api/v1/ssh-keys/${encodeURIComponent(id)}`),
+  // Mints a token for `agentloop ssh-proxy`: the ssh scope only opens the
+  // tunnel to the caller's own workspaces.
+  createSSHToken: (expiresInSeconds: number) =>
+    request<TokenCreated>("POST", "/api/v1/tokens", {
+      name: `ssh-proxy ${new Date().toISOString().slice(0, 10)}`,
+      scopes: ["ssh"],
+      expiresInSeconds,
+    }),
   // deleteRepoPrompt returns the reset prompt (200) for built-in names and
   // no body (204) for custom names — the caller inspects the return to decide.
   deleteRepoPrompt: (name: string, prompt: string) =>

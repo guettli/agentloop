@@ -6,9 +6,15 @@
 #
 # Port: $AGENTLOOP_SSHD_PORT, default 2222. Keys: $HOME/.ssh/authorized_keys,
 # with HOME as this script sees it (a workspace's /data/home), not the home in
-# /etc/passwd that sshd would use. The host key is generated on first start
-# under $AGENTLOOP_SSHD_DIR (default $HOME/.agentloop-sshd) and kept as long
-# as HOME is.
+# /etc/passwd that sshd would use, plus the keys in
+# $AGENTLOOP_SSHD_AUTHORIZED_KEYS (one per line), which AgentLoop sets to the
+# workspace owner's keys (agentloop#1516 B2). The host key is generated on
+# first start under $AGENTLOOP_SSHD_DIR (default $HOME/.agentloop-sshd) and
+# kept as long as HOME is.
+#
+# The version banner ends in "agentloop-user=<login>": sshd without root only
+# lets its own user log in, and AgentLoop reads the name from the banner to
+# show the right ssh config.
 #
 # Sessions get this script's environment (HOME, PATH, GOCACHE, ...), so a
 # developer's shell sees what the agent sees; sshd would otherwise start them
@@ -33,6 +39,9 @@ key="$dir/ssh_host_ed25519_key"
 if [ ! -f "$key" ]; then
 	ssh-keygen -q -t ed25519 -N '' -C agentloop-sshd -f "$key"
 fi
+keys="$dir/authorized_keys"
+(umask 077 && printf '%s\n' "${AGENTLOOP_SSHD_AUTHORIZED_KEYS:-}" >"$keys")
+user="$(id -un 2>/dev/null || id -u)"
 
 config="$dir/sshd_config"
 write_config() {
@@ -43,12 +52,13 @@ PidFile none
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-AuthorizedKeysFile $HOME/.ssh/authorized_keys
+AuthorizedKeysFile $HOME/.ssh/authorized_keys $keys
 StrictModes no
 AllowTcpForwarding yes
 X11Forwarding no
 PrintMotd no
 Subsystem sftp internal-sftp
+VersionAddendum agentloop-user=$user
 CONFIG
 }
 
@@ -65,12 +75,25 @@ setenv=$(awk 'BEGIN {
 	}
 }')
 
-write_config
-if [ -n "$setenv" ]; then
-	echo "SetEnv$setenv" >>"$config"
+# try_option appends a line the running sshd may not know, and drops it
+# again when sshd -t rejects the config.
+try_option() {
+	cp "$config" "$config.ok"
+	echo "$1" >>"$config"
 	if ! "$sshd" -t -f "$config" 2>/dev/null; then
-		echo "agentloop-sshd: sshd rejects SetEnv (older than OpenSSH 7.8?); sessions get sshd's default environment" >&2
-		write_config
+		mv "$config.ok" "$config"
+		return 1
 	fi
+	rm -f "$config.ok"
+}
+
+write_config
+# Every tunnel reaches sshd from the daemon's one address; OpenSSH 9.8's
+# per-source penalties would lock the owner out after a few failed or
+# aborted logins. Older sshd has no such option and no such penalties.
+try_option "PerSourcePenalties no" || true
+if [ -n "$setenv" ]; then
+	try_option "SetEnv$setenv" ||
+		echo "agentloop-sshd: sshd rejects SetEnv (older than OpenSSH 7.8?); sessions get sshd's default environment" >&2
 fi
 exec "$sshd" -D -e -f "$config"

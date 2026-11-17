@@ -122,20 +122,23 @@ func newFakeClaimAPI(t *testing.T, withClone bool) (*fakeClaimAPI, *Client) {
 func TestCreateWorkspace(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	ctx := context.Background()
-	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", "feature/x", "alice")
+	keys := []string{"ssh-ed25519 AAAAa alice@a", "ssh-ed25519 AAAAb"}
+	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", "feature/x", "alice", keys)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(w.Name, "ws-acme-") || len(w.Name) != len("ws-acme-")+6 {
 		t.Errorf("name = %q", w.Name)
 	}
-	if w.Branch != "feature/x" || w.Owner != "alice" || w.Loop != "acme" || w.Ready || w.Reason != "Pending" {
+	if w.Branch != "feature/x" || w.Owner != "alice" || w.Loop != "acme" || w.Ready || w.Reason != "Pending" || w.SSHKeys != 2 {
 		t.Errorf("workspace = %+v", w)
 	}
 	body, _ := json.Marshal(f.claims[w.Name])
 	for _, want := range []string{
 		`"warmPoolRef":{"name":"agentloop-workspace-acme"}`,
-		`"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_BRANCH","value":"feature/x"}]`,
+		`"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_BRANCH","value":"feature/x"},` +
+			`{"name":"AGENTLOOP_SSHD_AUTHORIZED_KEYS","value":"ssh-ed25519 AAAAa alice@a\nssh-ed25519 AAAAb"}]`,
+		`"agentloop.io/workspace-ssh-keys":"2"`,
 		`"agentloop.io/workspace":"true"`, `"agentloop.io/loop":"acme"`,
 	} {
 		if !strings.Contains(string(body), want) {
@@ -145,7 +148,7 @@ func TestCreateWorkspace(t *testing.T) {
 
 	// The base branch needs no env, and so no clone-repo.
 	f2, c2 := newFakeClaimAPI(t, false)
-	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob")
+	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +156,14 @@ func TestCreateWorkspace(t *testing.T) {
 		t.Errorf("default-branch claim sets env: %s", body)
 	}
 	// A branch without a checkout to put it in is refused before any claim.
-	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "feature/x", "bob"); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "feature/x", "bob", nil); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("branch without clone-repo: err = %v", err)
 	}
-	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", "--upload-pack=x", "bob"); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", "--upload-pack=x", "bob", nil); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("option-like branch: err = %v", err)
+	}
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob", []string{"ssh-ed25519 AAAA\ncommand=x"}); err == nil {
+		t.Error("key with a line break accepted")
 	}
 	if len(f2.claims) != 1 {
 		t.Errorf("claims = %d, want only the default-branch one", len(f2.claims))
@@ -256,7 +262,7 @@ func TestValidBranch(t *testing.T) {
 func TestCreateWorkspaceWithoutPool(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	f.noPool = true
-	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", "", "alice"); !errors.Is(err, ErrWorkspacesNotReady) {
+	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", "", "alice", nil); !errors.Is(err, ErrWorkspacesNotReady) {
 		t.Fatalf("err = %v, want ErrWorkspacesNotReady", err)
 	}
 	if len(f.claims) != 0 {

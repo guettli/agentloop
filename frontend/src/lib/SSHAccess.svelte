@@ -1,0 +1,144 @@
+<script lang="ts">
+  // The caller's SSH public keys and the token for `agentloop ssh-proxy`
+  // (#1516 B2). A new workspace authorizes its owner's keys; running
+  // workspaces keep the keys they started with.
+  import { onMount } from "svelte";
+  import { api, ApiError, type SSHKey } from "./api/client";
+
+  let { onKeysChanged }: { onKeysChanged?: (n: number) => void } = $props();
+
+  let keys = $state<SSHKey[]>([]);
+  let loaded = $state(false);
+  let error = $state<string | null>(null);
+  let newKey = $state("");
+  let adding = $state(false);
+  let token = $state<string | null>(null);
+  let minting = $state(false);
+
+  const tokenDays = 90;
+
+  function formatError(e: unknown): string {
+    if (e instanceof ApiError) return e.message;
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  async function load() {
+    try {
+      keys = await api.listSSHKeys();
+      error = null;
+      onKeysChanged?.(keys.length);
+    } catch (e) {
+      error = formatError(e);
+    }
+    loaded = true;
+  }
+
+  async function add(e: Event) {
+    e.preventDefault();
+    adding = true;
+    error = null;
+    try {
+      const k = await api.addSSHKey(newKey);
+      keys = [...keys, k];
+      newKey = "";
+      onKeysChanged?.(keys.length);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      adding = false;
+    }
+  }
+
+  async function remove(k: SSHKey) {
+    error = null;
+    try {
+      await api.deleteSSHKey(k.id);
+      keys = keys.filter((x) => x.id !== k.id);
+      onKeysChanged?.(keys.length);
+    } catch (err) {
+      error = formatError(err);
+    }
+  }
+
+  async function mint() {
+    minting = true;
+    error = null;
+    try {
+      const t = await api.createSSHToken(tokenDays * 86400);
+      token = t.plaintext;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      minting = false;
+    }
+  }
+
+  onMount(() => void load());
+</script>
+
+<details class="card ssh">
+  <summary><strong>SSH access</strong> <span class="muted">— {keys.length} key{keys.length === 1 ? "" : "s"}</span></summary>
+  <p class="muted">
+    Workspaces you create accept these public keys. <code>ssh</code> reaches a
+    workspace through AgentLoop over HTTPS, with
+    <code>agentloop ssh-proxy</code> as <code>ProxyCommand</code>; each
+    workspace's <em>SSH</em> button shows the <code>~/.ssh/config</code> block.
+    A key added or removed here applies to workspaces created afterwards.
+  </p>
+  {#if error}<p class="error">{error}</p>{/if}
+  {#if loaded && keys.length > 0}
+    <table>
+      <tbody>
+        {#each keys as k (k.id)}
+          <tr>
+            <td><code>{k.fingerprint}</code></td>
+            <td>{k.comment ?? ""}</td>
+            <td style="text-align:right"><button type="button" onclick={() => remove(k)}>Remove</button></td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  {/if}
+  <form class="row" style="gap:0.5rem;align-items:flex-end;margin:0.5rem 0" onsubmit={add}>
+    <label class="field" style="margin:0;flex:1">
+      <span>Public key</span>
+      <input
+        type="text"
+        bind:value={newKey}
+        placeholder="ssh-ed25519 AAAA… you@laptop (content of ~/.ssh/id_ed25519.pub)"
+        autocomplete="off"
+        spellcheck="false"
+      />
+    </label>
+    <button type="submit" disabled={adding || newKey.trim() === ""}>{adding ? "Adding…" : "Add key"}</button>
+  </form>
+
+  <h4 style="margin:0.75rem 0 0.25rem">Token for ssh-proxy</h4>
+  <p class="muted" style="margin:0 0 0.5rem">
+    <code>agentloop ssh-proxy</code> needs an API token with the
+    <code>ssh</code> scope. It works on the SSH tunnel to your own workspaces
+    and nowhere else in AgentLoop, not even for reading. It is valid for
+    {tokenDays} days and shown only once.
+  </p>
+  {#if token}
+    <pre class="block">{token}</pre>
+    <p>
+      Save it on your machine without putting it into your shell history: run
+      the command below, paste the token, press Enter and then Ctrl-D.
+    </p>
+    <pre class="block">mkdir -p ~/.config/agentloop && (umask 077 && cat &gt; ~/.config/agentloop/token)</pre>
+  {:else}
+    <button type="button" onclick={mint} disabled={minting}>{minting ? "Creating…" : "Create token"}</button>
+  {/if}
+</details>
+
+<style>
+  .ssh summary {
+    cursor: pointer;
+  }
+  .block {
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: all;
+  }
+</style>
