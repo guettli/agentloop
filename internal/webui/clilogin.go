@@ -1,14 +1,17 @@
 package webui
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
+	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -30,8 +33,11 @@ const (
 	cliLoginTTL        = 10 * time.Minute
 	cliLoginInterval   = 2 * time.Second
 	cliLoginMaxPending = 200
-	cliLoginTokenTTL   = 90 * 24 * time.Hour
-	cliLoginMaxClient  = 64
+	// cliLoginMaxPerSource caps pending logins per client address, so one
+	// source cannot fill cliLoginMaxPending and lock everyone else out.
+	cliLoginMaxPerSource = 5
+	cliLoginTokenTTL     = 90 * 24 * time.Hour
+	cliLoginMaxClient    = 64
 	// cliLoginCodeAlphabet has no vowels (no words) and no look-alikes.
 	cliLoginCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
 	cliLoginCodeLen      = 8
@@ -53,9 +59,9 @@ type cliLogin struct {
 	status      string
 	user        string
 	token       string
+	tokenID     string
 	keyAdded    bool
 	keyProblem  string
-	approvedAt  time.Time
 	delivered   bool
 	createdFrom string
 }
@@ -63,20 +69,42 @@ type cliLogin struct {
 // cliLogins holds the pending logins in memory: a daemon restart drops them
 // and the CLI starts over.
 type cliLogins struct {
-	mu     sync.Mutex
-	byCode map[string]*cliLogin
+	mu       sync.Mutex
+	byCode   map[string]*cliLogin
+	byDevice map[[32]byte]*cliLogin
 }
 
 func newCLILogins() *cliLogins {
-	return &cliLogins{byCode: map[string]*cliLogin{}}
+	return &cliLogins{byCode: map[string]*cliLogin{}, byDevice: map[[32]byte]*cliLogin{}}
 }
 
-func (c *cliLogins) gcLocked(now time.Time) {
-	for code, l := range c.byCode {
-		// Keep an approved login a little past its expiry so a CLI that polls
-		// late still learns the outcome; drop it once delivered.
+func (c *cliLogins) removeLocked(l *cliLogin) {
+	delete(c.byCode, l.userCode)
+	delete(c.byDevice, l.deviceHash)
+}
+
+// gcLocked drops delivered logins and those past their expiry (approved ones
+// a little later, so a CLI that polls late still gets its token). It returns
+// the IDs of tokens minted for approved logins nobody collected; the caller
+// revokes them outside the lock.
+func (c *cliLogins) gcLocked(now time.Time) (revoke []string) {
+	for _, l := range c.byCode {
 		if l.delivered || now.After(l.expires.Add(cliLoginInterval*5)) {
-			delete(c.byCode, code)
+			if l.status == cliLoginApproved && !l.delivered && l.tokenID != "" {
+				revoke = append(revoke, l.tokenID)
+			}
+			c.removeLocked(l)
+		}
+	}
+	return revoke
+}
+
+// revokeUncollected deletes tokens whose login was approved but never picked
+// up by the CLI. The SSH key stays: the user approved it.
+func (s *Server) revokeUncollected(ctx context.Context, ids []string) {
+	for _, id := range ids {
+		if err := s.cfg.Store.DeleteToken(id); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.WarnContext(ctx, "cli login: revoke uncollected token", "component", "webui", "err", err)
 		}
 	}
 }
@@ -169,9 +197,16 @@ func (s *Server) handleCLILoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	c := s.cliLogins
 	c.mu.Lock()
-	c.gcLocked(now)
-	if len(c.byCode) >= cliLoginMaxPending {
+	revoke := c.gcLocked(now)
+	fromSource := 0
+	for _, x := range c.byCode {
+		if x.createdFrom == l.createdFrom && x.status == cliLoginPending {
+			fromSource++
+		}
+	}
+	if len(c.byCode) >= cliLoginMaxPending || fromSource >= cliLoginMaxPerSource {
 		c.mu.Unlock()
+		s.revokeUncollected(r.Context(), revoke)
 		writeJSONError(w, http.StatusTooManyRequests, "too many logins in progress; try again in a few minutes")
 		return
 	}
@@ -188,7 +223,9 @@ func (s *Server) handleCLILoginStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	c.byCode[l.userCode] = l
+	c.byDevice[l.deviceHash] = l
 	c.mu.Unlock()
+	s.revokeUncollected(r.Context(), revoke)
 	slog.InfoContext(r.Context(), "cli login started", "component", "webui", "client", client, "from", l.createdFrom)
 	writeJSON(w, http.StatusCreated, cliLoginStartResponse{
 		DeviceCode:      deviceCode,
@@ -214,13 +251,20 @@ func (s *Server) cliLoginURL(r *http.Request) string {
 	return scheme + "://" + r.Host + "/cli-login"
 }
 
-// clientIP is where a login was started from, shown on the approval page.
-// Behind the ingress the last X-Forwarded-For entry is the one the proxy
-// added; earlier ones come from the client and prove nothing.
+// clientIP is where a login was started from: shown on the approval page and
+// the key of the per-source cap. Behind the ingress the last X-Forwarded-For
+// entry is the one the proxy added; earlier ones come from the client and
+// prove nothing. Reached directly, the header could be forged, so the page
+// labels it as seen by the server.
 func clientIP(r *http.Request) string {
 	if f := r.Header.Get("X-Forwarded-For"); f != "" {
 		parts := strings.Split(f, ",")
-		return strings.TrimSpace(parts[len(parts)-1])
+		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+			return ip
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
 	}
 	return r.RemoteAddr
 }
@@ -251,13 +295,7 @@ func (s *Server) handleCLILoginPoll(w http.ResponseWriter, r *http.Request) {
 	c := s.cliLogins
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var l *cliLogin
-	for _, x := range c.byCode {
-		if subtle.ConstantTimeCompare(x.deviceHash[:], h[:]) == 1 {
-			l = x
-			break
-		}
-	}
+	l := c.byDevice[h]
 	if l == nil || l.delivered {
 		writeJSON(w, http.StatusOK, cliLoginPollResponse{Status: cliLoginExpired})
 		return
@@ -265,25 +303,40 @@ func (s *Server) handleCLILoginPoll(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case l.status == cliLoginApproved:
 		l.delivered = true
-		delete(c.byCode, l.userCode)
+		c.removeLocked(l)
 		writeJSON(w, http.StatusOK, cliLoginPollResponse{
 			Status: cliLoginApproved, Token: l.token, User: l.user, KeyAdded: l.keyAdded, KeyProblem: l.keyProblem,
 		})
 	case l.status == cliLoginDenied:
-		delete(c.byCode, l.userCode)
+		c.removeLocked(l)
 		writeJSON(w, http.StatusOK, cliLoginPollResponse{Status: cliLoginDenied})
 	case now.After(l.expires):
-		delete(c.byCode, l.userCode)
+		c.removeLocked(l)
 		writeJSON(w, http.StatusOK, cliLoginPollResponse{Status: cliLoginExpired})
 	default:
 		writeJSON(w, http.StatusOK, cliLoginPollResponse{Status: cliLoginPending})
 	}
 }
 
+// cliLoginCSRF rejects cross-origin browser requests (Sec-Fetch-Site, else
+// Origin against Host). SameSite=Lax alone lets same-site pages (sibling
+// subdomains) post with the session cookie, and approving mints a credential.
+var cliLoginCSRF = http.NewCrossOriginProtection()
+
 // cliLoginBrowser is the signed-in user behind a /cli-login page request: a
 // browser session only, never a bearer token, so a token cannot approve
-// logins (and so mint more tokens).
+// logins (and so mint more tokens). The request must be same-origin JSON: a
+// form cannot send application/json, and fetch can only with CORS, which the
+// daemon does not allow.
 func (s *Server) cliLoginBrowser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return "", false
+	}
+	if err := cliLoginCSRF.Check(r); err != nil {
+		writeJSONError(w, http.StatusForbidden, "cross-origin request refused")
+		return "", false
+	}
 	p, ok := s.authenticatedPrincipal(r)
 	if !ok || !p.viaCookie {
 		writeJSONError(w, http.StatusUnauthorized, "sign in to the Web UI to approve a CLI login")
@@ -372,7 +425,9 @@ func (s *Server) handleCLILoginDecide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": cliLoginDenied})
 		return
 	}
-	_, plaintext, err := s.cfg.Store.NewToken(user, "agentloop login "+l.client, []string{store.TokenScopeSSH}, now.Add(cliLoginTokenTTL), now)
+	// Minted under the lock: a store write is quick, and it keeps a second
+	// decide for the same code from minting a second token.
+	tok, plaintext, err := s.cfg.Store.NewToken(user, "agentloop login "+l.client, []string{store.TokenScopeSSH}, now.Add(cliLoginTokenTTL), now)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -389,7 +444,7 @@ func (s *Server) handleCLILoginDecide(w http.ResponseWriter, r *http.Request) {
 			l.keyProblem = "storing the key failed: " + err.Error()
 		}
 	}
-	l.status, l.user, l.token, l.approvedAt = cliLoginApproved, user, plaintext, now
+	l.status, l.user, l.token, l.tokenID = cliLoginApproved, user, plaintext, tok.ID
 	slog.InfoContext(r.Context(), "cli login approved", "component", "webui", "user", user, "client", l.client, "key_added", l.keyAdded)
 	writeJSON(w, http.StatusOK, map[string]any{"status": cliLoginApproved, "keyAdded": l.keyAdded, "keyProblem": l.keyProblem})
 }

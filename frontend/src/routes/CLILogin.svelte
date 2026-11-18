@@ -50,7 +50,7 @@
 </script>
 
 <div class="card" style="max-width:40rem">
-  <h2 style="margin-top:0">Sign in the agentloop CLI</h2>
+  <h2 style="margin-top:0">Approve an agentloop CLI login</h2>
   {#if result}
     {#if result.status === "approved"}
       <p>Approved. The CLI receives its token within a few seconds; you can close this page.</p>
@@ -71,13 +71,23 @@
     <table>
       <tbody>
         <tr><th style="text-align:left">Computer</th><td><code>{details.client}</code></td></tr>
-        <tr><th style="text-align:left">Started from</th><td><code>{details.from}</code></td></tr>
+        <tr>
+          <th style="text-align:left">Started from</th>
+          <td><code>{details.from}</code> <span class="muted">(address as seen by AgentLoop)</span></td>
+        </tr>
         {#if details.keyFingerprint}
           <tr>
             <th style="text-align:left">SSH key</th>
-            <td><code>{details.keyFingerprint}</code> {details.keyComment ?? ""}</td>
+            <td>
+              <code>{details.keyFingerprint}</code>
+              {#if details.keyComment}<span class="muted">comment, set by the CLI: {details.keyComment}</span>{/if}
+            </td>
           </tr>
         {/if}
+        <tr>
+          <th style="text-align:left">Expires</th>
+          <td>{new Date(details.expiresAt).toLocaleTimeString()}</td>
+        </tr>
       </tbody>
     </table>
     <p class="muted">
@@ -88,6 +98,7 @@
     <div class="row" style="gap:0.5rem">
       <button type="button" class="primary" disabled={busy} onclick={() => decide(true)}>Approve</button>
       <button type="button" disabled={busy} onclick={() => decide(false)}>Deny</button>
+      <button type="button" disabled={busy} onclick={reset}>Back</button>
     </div>
   {:else}
     <p class="muted">Type the code that <code>agentloop login</code> shows in your terminal.</p>

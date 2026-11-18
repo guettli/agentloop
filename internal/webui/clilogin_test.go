@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,12 +152,92 @@ func TestCLILoginStartValidation(t *testing.T) {
 			t.Errorf("%s: %d", name, c)
 		}
 	}
-	for i := 0; i < cliLoginMaxPending; i++ {
+	for i := 0; i < cliLoginMaxPerSource; i++ {
 		if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "x"}, nil); c != http.StatusCreated {
 			t.Fatalf("start %d: %d", i, c)
 		}
 	}
 	if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "x"}, nil); c != http.StatusTooManyRequests {
-		t.Errorf("over the cap: %d", c)
+		t.Errorf("over the per-source cap: %d", c)
+	}
+	// Other sources still get in, up to the global cap.
+	for i := cliLoginMaxPerSource; i < cliLoginMaxPending; i++ {
+		h := http.Header{"X-Forwarded-For": {"198.51.100.7, 10.0.0." + strconv.Itoa(i)}}
+		if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "x"}, h); c != http.StatusCreated {
+			t.Fatalf("start %d: %d", i, c)
+		}
+	}
+	h := http.Header{"X-Forwarded-For": {"10.9.9.9"}}
+	if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "x"}, h); c != http.StatusTooManyRequests {
+		t.Errorf("over the global cap: %d", c)
+	}
+}
+
+func TestCLILoginCSRF(t *testing.T) {
+	s, _ := newTestServer(t)
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sess, _ := s.cfg.Store.NewSession("alice", time.Hour, now)
+	_, start := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "a"}, nil)
+	body := `{"userCode":"` + start["userCode"].(string) + `","approve":true}`
+	for name, tc := range map[string]struct {
+		ct, site string
+		want     int
+	}{
+		"text/plain form":  {"text/plain", "", http.StatusUnsupportedMediaType},
+		"urlencoded form":  {"application/x-www-form-urlencoded", "", http.StatusUnsupportedMediaType},
+		"same-site page":   {"application/json", "same-site", http.StatusForbidden},
+		"cross-site fetch": {"application/json", "cross-site", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/cli-login/decide", strings.NewReader(body))
+		req.Header.Set("Content-Type", tc.ct)
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: %d, want %d", name, rec.Code, tc.want)
+		}
+	}
+	if toks, _ := s.cfg.Store.ListTokens(); len(toks) != 0 {
+		t.Fatalf("a refused request minted %d tokens", len(toks))
+	}
+	// The SPA's own request: same-origin JSON.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cli-login/decide", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("same-origin: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestCLILoginRevokesUncollectedToken(t *testing.T) {
+	s, _ := newTestServer(t)
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sess, _ := s.cfg.Store.NewSession("alice", 24*time.Hour, now)
+	cookie := http.Header{"Cookie": {SessionCookie + "=" + sess.Token}}
+	_, a := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "a"}, nil)
+	if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/decide", map[string]any{"userCode": a["userCode"], "approve": true}, cookie); c != http.StatusOK {
+		t.Fatalf("decide: %d", c)
+	}
+	if toks, _ := s.cfg.Store.ListTokens(); len(toks) != 1 {
+		t.Fatalf("tokens after approval: %d", len(toks))
+	}
+	// The CLI never polls; the next start after the grace period cleans up.
+	now = now.Add(cliLoginTTL + time.Minute)
+	if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "b"}, nil); c != http.StatusCreated {
+		t.Fatalf("start: %d", c)
+	}
+	if toks, _ := s.cfg.Store.ListTokens(); len(toks) != 0 {
+		t.Errorf("uncollected token kept: %d", len(toks))
+	}
+	if _, p := cliLoginDo(t, s, "/api/v1/cli-login/poll", map[string]string{"deviceCode": a["deviceCode"].(string)}, nil); p["status"] != "expired" || p["token"] != nil {
+		t.Errorf("late poll: %v", p)
 	}
 }

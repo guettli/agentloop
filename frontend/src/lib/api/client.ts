@@ -569,13 +569,13 @@ export const api = {
   addSSHKey: (key: string) => request<SSHKey>("POST", "/api/v1/ssh-keys", { key }),
   deleteSSHKey: (id: string) =>
     request<undefined>("DELETE", `/api/v1/ssh-keys/${encodeURIComponent(id)}`),
-  // Mints a token for `agentloop ssh-proxy`: the ssh scope only opens the
-  // tunnel to the caller's own workspaces.
   // Device login of `agentloop login` (#1516 B4); hand-written routes.
   lookupCLILogin: (userCode: string) =>
     request<CLILoginDetails>("POST", "/api/v1/cli-login/lookup", { userCode }),
   decideCLILogin: (userCode: string, approve: boolean) =>
     request<CLILoginDecision>("POST", "/api/v1/cli-login/decide", { userCode, approve }),
+  // Mints a token for `agentloop ssh-proxy`: the ssh scope only opens the
+  // tunnel to the caller's own workspaces.
   createSSHToken: (expiresInSeconds: number) =>
     request<TokenCreated>("POST", "/api/v1/tokens", {
       name: `ssh-proxy ${new Date().toISOString().slice(0, 10)}`,

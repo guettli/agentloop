@@ -960,12 +960,21 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
     whoever started a login get it approved by sending the link to a
     signed-in user. The page shows the computer's name, where the login was
     started from and the key fingerprint, and warns before approving.
-  - Approval needs a browser session; a token cannot approve logins.
+  - Approval needs a browser session (a token cannot approve logins) and a
+    same-origin JSON request: `lookup` and `decide` refuse other content
+    types and cross-origin requests (`http.CrossOriginProtection`), since
+    SameSite=Lax alone lets sibling subdomains post with the cookie.
   - `start` and `poll` (`/api/v1/cli-login/…`) are unauthenticated; the
     device code (32 random bytes, kept only as a hash) is the poller's
     secret, and the token is handed out once. Pending logins live in memory
-    for 10 minutes, at most 200 at a time (more get 429); a daemon restart
-    drops them.
+    for 10 minutes, at most 5 per client address and 200 in all (more get
+    429); a daemon restart drops them. A token approved but never collected
+    is revoked when its login is cleaned up.
+  - Revoking the token does not remove the key it added; remove it under
+    *SSH access*.
+  - The CLI talks https only (plain http to localhost), sends only a parsed
+    OpenSSH public key, and gives up on a server that does not answer within
+    30 seconds.
 - **Client.** `agentloop ssh-proxy` reads the token from `--token-file`,
   `$AGENTLOOP_TOKEN`, or `~/.config/agentloop/token` (an IDE often starts `ssh`
   without the shell's environment). The Web UI mints a 90-day `ssh` token.

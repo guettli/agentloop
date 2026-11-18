@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 )
 
 // loginOptions are the `login` flags.
@@ -44,7 +46,8 @@ func newLoginCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runLogin(cmd.Context(), cmd.OutOrStdout(), http.DefaultClient, opts, time.Sleep)
+			hc := &http.Client{Timeout: 30 * time.Second}
+			return runLogin(cmd.Context(), cmd.OutOrStdout(), hc, opts, time.Sleep)
 		},
 	}
 	f := cmd.Flags()
@@ -124,6 +127,10 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" {
 		return fmt.Errorf("--server must be an http(s) URL, got %q", opts.server)
 	}
+	// The token travels in the poll response: plain http only to this machine.
+	if base.Scheme == "http" && !isLoopbackHost(base.Hostname()) {
+		return fmt.Errorf("--server %s: use https; plain http is only allowed for localhost", opts.server)
+	}
 	tokenFile := opts.tokenFile
 	if tokenFile == "" {
 		if tokenFile, err = defaultTokenFile(); err != nil {
@@ -137,14 +144,9 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 			keyFile = defaultPublicKey()
 		}
 		if keyFile != "" {
-			b, err := os.ReadFile(keyFile)
-			if err != nil {
-				return fmt.Errorf("read --ssh-key: %w", err)
+			if publicKey, err = readPublicKey(keyFile); err != nil {
+				return err
 			}
-			if strings.Contains(string(b), "PRIVATE KEY") {
-				return fmt.Errorf("%s is a private key; pass the .pub file", keyFile)
-			}
-			publicKey = strings.TrimSpace(string(b))
 			_, _ = fmt.Fprintf(out, "SSH key: %s\n", keyFile)
 		}
 	}
@@ -161,7 +163,8 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 		map[string]string{"client": client, "publicKey": publicKey}, &start); err != nil {
 		return fmt.Errorf("start login: %w", err)
 	}
-	_, _ = fmt.Fprintf(out, "\nOpen %s\nand enter the code: %s\n\nWaiting for approval…\n", start.VerificationURL, start.UserCode)
+	_, _ = fmt.Fprintf(out, "\nOpen %s\nand enter the code: %s\n\nWaiting for approval…\n",
+		printable(start.VerificationURL), printable(start.UserCode))
 
 	interval := time.Duration(start.Interval) * time.Second
 	if interval < time.Second {
@@ -198,15 +201,61 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	if err := writeTokenFile(tokenFile, poll.Token); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "\nSigned in as %s. Token (ssh scope) written to %s.\n", poll.User, tokenFile)
+	_, _ = fmt.Fprintf(out, "\nSigned in as %s. Token (ssh scope) written to %s.\n", printable(poll.User), tokenFile)
 	switch {
 	case poll.KeyAdded:
 		_, _ = fmt.Fprintln(out, "Your SSH key was added; workspaces created from now on accept it.")
 	case poll.KeyProblem != "":
-		_, _ = fmt.Fprintf(out, "SSH key: %s.\n", poll.KeyProblem)
+		_, _ = fmt.Fprintf(out, "SSH key: %s.\n", printable(poll.KeyProblem))
+	}
+	if os.Getenv(envRepoToken) != "" && opts.tokenFile == "" {
+		_, _ = fmt.Fprintf(out, "\nNote: $%s is set; agentloop ssh-proxy prefers it over the token file. Unset it, or pass --token-file %s to ssh-proxy.\n", envRepoToken, tokenFile)
 	}
 	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(base.String()))
 	return nil
+}
+
+func isLoopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// readPublicKey reads an OpenSSH public key file and returns the key in
+// authorized_keys form; anything else (a private key, a PuTTY file) is an
+// error, so no secret leaves the machine.
+func readPublicKey(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read --ssh-key: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, 16<<10))
+	if err != nil {
+		return "", fmt.Errorf("read --ssh-key: %w", err)
+	}
+	key, comment, _, _, err := ssh.ParseAuthorizedKey(b)
+	if err != nil {
+		return "", fmt.Errorf("%s is not an OpenSSH public key (pass the .pub file): %w", path, err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	if comment = printable(comment); comment != "" {
+		line += " " + comment
+	}
+	return line, nil
+}
+
+// printable drops control characters from text the server sent, so it
+// cannot drive the terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // sshWildcardBlock is the ~/.ssh/config block for every workspace of server,

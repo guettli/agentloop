@@ -4,15 +4,39 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+const testPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl laptop"
+
+func TestWriteTokenFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a", "token")
+	for _, tok := range []string{"one", "two"} {
+		if err := writeTokenFile(p, tok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := os.ReadFile(p)
+	fi, _ := os.Stat(p)
+	if string(b) != "two\n" || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
+		t.Errorf("token file %q %v", b, fi.Mode())
+	}
+}
+
+func TestPrintable(t *testing.T) {
+	if got := printable("ok\x1b]0;evil\x07 \u009b2J"); got != "ok]0;evil 2J" {
+		t.Errorf("printable = %q", got)
+	}
+}
 
 func TestRunLogin(t *testing.T) {
 	var polls atomic.Int32
@@ -44,7 +68,7 @@ func TestRunLogin(t *testing.T) {
 
 	dir := t.TempDir()
 	pub := filepath.Join(dir, "id.pub")
-	if err := os.WriteFile(pub, []byte("ssh-ed25519 AAAA laptop\n"), 0o644); err != nil {
+	if err := os.WriteFile(pub, []byte(testPubKey+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tokenFile := filepath.Join(dir, "cfg", "agentloop", "token")
@@ -55,7 +79,7 @@ func TestRunLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotStart["publicKey"] != "ssh-ed25519 AAAA laptop" || gotStart["client"] == "" {
+	if gotStart["publicKey"] != testPubKey || gotStart["client"] == "" {
 		t.Errorf("start body: %v", gotStart)
 	}
 	if len(slept) != 2 || slept[0] != 2*time.Second {
@@ -83,12 +107,35 @@ func TestRunLogin(t *testing.T) {
 		t.Errorf("--no-ssh-key sent %q", gotStart["publicKey"])
 	}
 
-	priv := filepath.Join(dir, "id")
-	_ = os.WriteFile(priv, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\n"), 0o600)
-	if err := runLogin(context.Background(), &out, ts.Client(), loginOptions{server: ts.URL, tokenFile: tokenFile, sshKey: priv}, func(time.Duration) {}); err == nil || !strings.Contains(err.Error(), "private key") {
-		t.Errorf("private key: %v", err)
+	for name, content := range map[string]string{
+		"openssh private": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+		"putty":           "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAA\n",
+	} {
+		priv := filepath.Join(dir, "priv")
+		_ = os.WriteFile(priv, []byte(content), 0o600)
+		polls.Store(0)
+		before := gotStart
+		err := runLogin(context.Background(), &out, ts.Client(), loginOptions{server: ts.URL, tokenFile: tokenFile, sshKey: priv}, func(time.Duration) {})
+		if err == nil || !strings.Contains(err.Error(), "not an OpenSSH public key") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if fmt.Sprint(gotStart) != fmt.Sprint(before) {
+			t.Errorf("%s: login started anyway", name)
+		}
 	}
-	if err := runLogin(context.Background(), &out, ts.Client(), loginOptions{server: "ftp://x", tokenFile: tokenFile}, func(time.Duration) {}); err == nil {
-		t.Error("ftp server accepted")
+	for _, server := range []string{"ftp://x", "http://agentloop.example.com"} {
+		if err := runLogin(context.Background(), &out, ts.Client(), loginOptions{server: server, tokenFile: tokenFile}, func(time.Duration) {}); err == nil {
+			t.Errorf("%s accepted", server)
+		}
+	}
+	// A hanging server: the client's timeout ends the login.
+	release := make(chan struct{})
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	t.Cleanup(hang.Close)
+	t.Cleanup(func() { close(release) }) // runs before hang.Close
+	hc := hang.Client()
+	hc.Timeout = 100 * time.Millisecond
+	if err := runLogin(context.Background(), &out, hc, loginOptions{server: hang.URL, tokenFile: tokenFile, noSSHKey: true}, func(time.Duration) {}); err == nil {
+		t.Error("hanging server: no error")
 	}
 }
