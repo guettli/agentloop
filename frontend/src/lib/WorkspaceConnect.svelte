@@ -4,11 +4,15 @@
   // ~/.ssh/config (SSH access); a per-workspace block when the repo name
   // does not fit a host alias.
   import type { Workspace } from "./api/client";
+  import { onMount } from "svelte";
+  import { loadServerInfo, serverInfo } from "./serverInfo";
   import { sshConfig, sshTarget, sshUsableRepo, vscodeLink, workspaceFolder } from "./workspaceSSH";
 
   let { repo, ws }: { repo: string; ws: Workspace } = $props();
 
-  const target = $derived(sshTarget(repo, ws));
+  onMount(loadServerInfo);
+  const prefix = $derived($serverInfo?.sshAliasPrefix);
+  const target = $derived(sshTarget(prefix, repo, ws));
 </script>
 
 {#if target}
@@ -18,7 +22,7 @@
   <p class="muted" style="margin:0.25rem 0 0.75rem">
     Terminal: <code class="sel">ssh {target}</code> (checkout in <code>{workspaceFolder}</code>).
     Needs the one-time setup under <em>SSH access</em> on the repo's Workspaces tab: the
-    <code>agentloop</code> binary, an <code>ssh</code> token and the <code>Host agentloop--*</code>
+    <code>agentloop</code> binary, an <code>ssh</code> token and the <code>Host {prefix}--*</code>
     block. JetBrains Gateway and Cursor take the same host.
   </p>
 {:else if !sshUsableRepo(repo)}

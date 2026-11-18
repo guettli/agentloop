@@ -4,22 +4,29 @@ import type { Workspace } from "./api/client";
 // (internal/k8s workspaceCloneDir).
 export const workspaceFolder = "/data/workspace";
 
-// sshAliasPrefix starts the host aliases the wildcard block below matches
-// (`agentloop ssh-proxy --host-alias`, #1516 B4).
-export const sshAliasPrefix = "agentloop";
-
 // sshSetupConfig is the one ~/.ssh/config block that serves every workspace
-// of this daemon: ssh passes the alias as typed (%n), agentloop--<repo>--<ws>,
+// of this daemon: ssh passes the alias as typed (%n), <prefix>--<repo>--<ws>,
 // and the proxy reads repo and workspace from it. Workspace names are unique,
 // so accept-new pins each workspace's host key under its own alias.
-export function sshSetupConfig(): string {
+// prefix is the daemon's (server-info, #1546), so blocks of several daemons
+// can sit side by side.
+export function sshSetupConfig(prefix: string): string {
   return [
-    `Host ${sshAliasPrefix}--*`,
-    `  ProxyCommand agentloop ssh-proxy --server ${location.origin} --host-alias %n`,
+    `Host ${prefix}--*`,
+    `  ProxyCommand agentloop ssh-proxy --server ${location.origin} --alias-prefix ${prefix} --host-alias %n`,
     `  StrictHostKeyChecking accept-new`,
     `  UserKnownHostsFile ~/.ssh/known_hosts_agentloop`,
     `  ServerAliveInterval 30`,
   ].join("\n");
+}
+
+// tokenFileName is where `agentloop ssh-proxy` looks for this server's
+// token: ~/.config/agentloop/tokens/<name>, the same rule as devclient's
+// tokenName (host lowercase, non-default port as _<port>, no ':' or []).
+export function tokenFileName(): string {
+  let name = location.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (location.port) name += "_" + location.port;
+  return name.replaceAll(":", "_");
 }
 
 // sshUsableRepo: repo names that go into a ProxyCommand without quoting.
@@ -33,14 +40,15 @@ export function sshUsableRepo(repo: string): boolean {
 // fit the wildcard block: VS Code lowercases the host of a vscode-remote URI,
 // and repo names are case-sensitive, so only lowercase names get an alias.
 // The per-workspace block below covers the rest.
-export function sshAlias(repo: string, ws: Workspace): string | null {
+export function sshAlias(prefix: string | undefined, repo: string, ws: Workspace): string | null {
+  if (!prefix) return null;
   if (!/^[a-z0-9._-]+$/.test(repo) || !/^[a-z0-9-]+$/.test(ws.name) || ws.name.includes("--")) return null;
-  return `${sshAliasPrefix}--${repo}--${ws.name}`;
+  return `${prefix}--${repo}--${ws.name}`;
 }
 
 // sshTarget is what `ssh` takes: <login>@<alias>.
-export function sshTarget(repo: string, ws: Workspace): string | null {
-  const alias = sshAlias(repo, ws);
+export function sshTarget(prefix: string | undefined, repo: string, ws: Workspace): string | null {
+  const alias = sshAlias(prefix, repo, ws);
   return alias && ws.sshUser ? `${ws.sshUser}@${alias}` : null;
 }
 

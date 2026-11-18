@@ -39,6 +39,9 @@ func TestPrintable(t *testing.T) {
 }
 
 func TestRunLogin(t *testing.T) {
+	orig := sshG
+	t.Cleanup(func() { sshG = orig })
+	sshG = func(context.Context, string) (string, error) { return "proxycommand none\n", nil }
 	var polls atomic.Int32
 	var gotStart map[string]string
 	outcome := "approved"
@@ -50,7 +53,7 @@ func TestRunLogin(t *testing.T) {
 		case "/api/v1/cli-login/start":
 			gotStart = body
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"deviceCode":"dev-secret","userCode":"BCDF-GHJK","verificationUrl":"https://al.example/cli-login","expiresIn":600,"interval":2}`))
+			_, _ = w.Write([]byte(`{"deviceCode":"dev-secret","userCode":"BCDF-GHJK","verificationUrl":"https://al.example/cli-login","expiresIn":600,"interval":2,"sshAliasPrefix":"al.example"}`))
 		case "/api/v1/cli-login/poll":
 			if body["deviceCode"] != "dev-secret" {
 				t.Errorf("poll with %q", body["deviceCode"])
@@ -92,7 +95,7 @@ func TestRunLogin(t *testing.T) {
 	if fi, _ := os.Stat(tokenFile); fi.Mode().Perm() != 0o600 {
 		t.Errorf("token file mode %v", fi.Mode().Perm())
 	}
-	for _, want := range []string{"BCDF-GHJK", "https://al.example/cli-login", "Signed in as alice", "Host agentloop--*", " ssh-proxy --server " + ts.URL + " --host-alias %n"} {
+	for _, want := range []string{"BCDF-GHJK", "https://al.example/cli-login", "Signed in as alice", "Host al.example--*", " ssh-proxy --server " + ts.URL + " --alias-prefix al.example --token-file " + tokenFile + " --host-alias %n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
@@ -145,7 +148,8 @@ func TestSelfCommand(t *testing.T) {
 	if c == "agentloop" || !(filepath.IsAbs(strings.Trim(c, `"`))) {
 		t.Errorf("selfCommand = %q, want an absolute path", c)
 	}
-	if b := sshWildcardBlock(`"/a b/agentloop"`, "https://x"); !strings.Contains(b, `ProxyCommand "/a b/agentloop" ssh-proxy --server https://x --host-alias %n`) {
+	if b := sshWildcardBlock(`"/a b/agentloop"`, "https://x", "x", ""); !strings.Contains(b, "Host x--*\n") ||
+		!strings.Contains(b, `ProxyCommand "/a b/agentloop" ssh-proxy --server https://x --alias-prefix x --host-alias %n`) {
 		t.Errorf("block:\n%s", b)
 	}
 }
