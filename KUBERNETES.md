@@ -357,7 +357,12 @@ the same `Secret` via `envFrom`:
   leader's `repo-data` PVC, not in a `Secret`: each PV-free worker pulls the
   fleet-global credential (`runstore.CredentialEntries` = `.claude`,
   `.claude.json`) from the leader's RunStore at startup and pushes any in-run
-  refresh back, so every worker uses the same login as the leader. Claude in
+  refresh back, so every worker uses the same login as the leader. The push
+  is restricted to `.claude/.credentials.json` (`runstore.CredentialPushEntries`):
+  the leader drops every other entry and refuses symlinks and hardlinks, so an
+  untrusted worker cannot write anywhere else in the leader's `$HOME`
+  (issue #1542). `.claude.json` and the setup-token file flow leader → worker
+  only. Claude in
   particular uses an OAuth token the CLI refreshes in place, which a static
   `Secret` value cannot represent. **Gemini is different**: it authenticates
   from a `GEMINI_API_KEY` env var delivered by the `agentloop-worker-env`

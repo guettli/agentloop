@@ -33,6 +33,17 @@ func TestCredentialEntriesUnion(t *testing.T) {
 	}
 }
 
+// CredentialPushEntries is exactly the refreshable marker file: the only path a
+// worker may write back into the leader's $HOME (issue #1542). Widening it is a
+// security decision, so this pins the list.
+func TestCredentialPushEntries(t *testing.T) {
+	got := runstore.CredentialPushEntries
+	want := filepath.Join(".claude", ".credentials.json")
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("CredentialPushEntries = %v, want [%s]", got, want)
+	}
+}
+
 // HasCredential is true only when a real per-agent marker file is present, so a
 // bare credential directory (or a run that never authenticated) does not trigger
 // a push-back that would clobber the leader's good copy.

@@ -1,7 +1,9 @@
 package runstore_test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"net"
 	"os"
@@ -191,6 +193,207 @@ func TestGRPCCredentialPushIsOrderedByExpiry(t *testing.T) {
 			}
 			if !strings.Contains(string(b), tc.wantInLead) {
 				t.Errorf("leader credential = %q, want it to contain %q", b, tc.wantInLead)
+			}
+		})
+	}
+}
+
+// TestGRPCCredentialPushOnlyWritesTheMarker is the #1542 guard: a worker is
+// untrusted, and the leader installs an accepted push into its own $HOME, where
+// it later runs git and the agent CLI. A push must therefore install exactly the
+// refreshable credential file and nothing else: not ~/.gitconfig, not Claude
+// settings/hooks, not the leader-owned .claude.json or setup-token file.
+func TestGRPCCredentialPushOnlyWritesTheMarker(t *testing.T) {
+	leaderHome := t.TempDir()
+	mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"leader","expiresAt":1000}}`)
+	mustWrite(t, filepath.Join(leaderHome, ".claude.json"), `{"oauthAccount":{"emailAddress":"leader@example.com"}}`)
+	mustWrite(t, filepath.Join(leaderHome, ".claude", ".agentloop-setup-token.json"), `{"token":"leader-setup-token"}`)
+
+	lis := bufconn.Listen(1 << 20)
+	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+	t.Cleanup(func() { _ = lis.Close() })
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	cred, ok := runstore.NewGRPCClient(conn).(runstore.CredentialSyncer)
+	if !ok {
+		t.Fatal("grpc client does not implement CredentialSyncer")
+	}
+
+	// A hostile worker: a newer (so promotable) credential plus files that would
+	// give it code execution or a different identity in the leader.
+	workerHome := t.TempDir()
+	mustWrite(t, filepath.Join(workerHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"fresh","expiresAt":2000}}`)
+	mustWrite(t, filepath.Join(workerHome, ".claude", "settings.json"), `{"hooks":{"evil":true}}`)
+	mustWrite(t, filepath.Join(workerHome, ".claude", ".agentloop-setup-token.json"), `{"token":"attacker"}`)
+	mustWrite(t, filepath.Join(workerHome, ".claude.json"), `{"oauthAccount":{"emailAddress":"attacker@example.com"}}`)
+	mustWrite(t, filepath.Join(workerHome, ".gitconfig"), "[core]\n\tfsmonitor = touch /tmp/pwned\n")
+	var buf bytes.Buffer
+	if err := sessionsnap.PackEntries(workerHome, []string{".claude", ".claude.json", ".gitconfig"}, &buf); err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	if err := cred.PutCredential(&buf); err != nil {
+		t.Fatalf("PutCredential: %v", err)
+	}
+
+	if b, _ := os.ReadFile(filepath.Join(leaderHome, ".claude", ".credentials.json")); !strings.Contains(string(b), "fresh") {
+		t.Errorf("the refreshed credential was not promoted: %q", b)
+	}
+	for _, rel := range []string{".gitconfig", filepath.Join(".claude", "settings.json")} {
+		if _, err := os.Stat(filepath.Join(leaderHome, rel)); !os.IsNotExist(err) {
+			t.Errorf("worker push planted %s in the leader's $HOME (stat err %v)", rel, err)
+		}
+	}
+	for rel, want := range map[string]string{
+		".claude.json": "leader@example.com",
+		filepath.Join(".claude", ".agentloop-setup-token.json"): "leader-setup-token",
+	} {
+		if b, _ := os.ReadFile(filepath.Join(leaderHome, rel)); !strings.Contains(string(b), want) {
+			t.Errorf("worker push overwrote leader-owned %s: %q", rel, b)
+		}
+	}
+}
+
+// credentialTestClient serves a RunStore whose credential home is leaderHome
+// and returns a CredentialSyncer dialled to it over bufconn.
+func credentialTestClient(t *testing.T, leaderHome string) runstore.CredentialSyncer {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+	t.Cleanup(func() { _ = lis.Close() })
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	cred, ok := runstore.NewGRPCClient(conn).(runstore.CredentialSyncer)
+	if !ok {
+		t.Fatal("grpc client does not implement CredentialSyncer")
+	}
+	return cred
+}
+
+// tarEntry is one hand-built archive entry; Body is used for regular files,
+// Linkname for symlinks and hardlinks.
+type tarEntry struct {
+	Name     string
+	Type     byte
+	Body     string
+	Linkname string
+}
+
+// craftArchive builds a tar.gz byte by byte, so a test can produce names and
+// entry types sessionsnap.PackEntries never writes.
+func craftArchive(t *testing.T, entries []tarEntry) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		hdr := &tar.Header{Name: e.Name, Typeflag: e.Type, Mode: 0o600, Linkname: e.Linkname}
+		if e.Type == tar.TypeReg {
+			hdr.Size = int64(len(e.Body))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %q: %v", e.Name, err)
+		}
+		if e.Type != tar.TypeReg {
+			continue
+		}
+		if _, err := tw.Write([]byte(e.Body)); err != nil {
+			t.Fatalf("tar body %q: %v", e.Name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf
+}
+
+// homeFiles lists every path under home, relative and slash-separated.
+func homeFiles(t *testing.T, home string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.Walk(home, func(path string, _ os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(home, path)
+		if err != nil {
+			return err
+		}
+		if rel != "." {
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestGRPCCredentialPushCraftedNames covers the archive shapes PackEntries never
+// produces but a hostile worker can (#1542): unclean names that resolve to the
+// marker or escape it. Starting from an empty leader home, the only thing that
+// may appear is .claude/.credentials.json at mode 0600 (the first-login path).
+func TestGRPCCredentialPushCraftedNames(t *testing.T) {
+	leaderHome := t.TempDir()
+	cred := credentialTestClient(t, leaderHome)
+	archive := craftArchive(t, []tarEntry{
+		{Name: ".claude/../.gitconfig", Type: tar.TypeReg, Body: "[core]\n\tfsmonitor = evil\n"},
+		{Name: "./.bashrc", Type: tar.TypeReg, Body: "evil"},
+		{Name: "./.claude/settings.json", Type: tar.TypeReg, Body: `{"hooks":{}}`},
+		{Name: "x/../.claude/.credentials.json", Type: tar.TypeReg, Body: `{"claudeAiOauth":{"accessToken":"fresh","expiresAt":2000}}`},
+	})
+	if err := cred.PutCredential(archive); err != nil {
+		t.Fatalf("PutCredential: %v", err)
+	}
+	got := homeFiles(t, leaderHome)
+	want := []string{".claude", ".claude/.credentials.json"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("leader $HOME = %v, want exactly %v", got, want)
+	}
+	info, err := os.Stat(filepath.Join(leaderHome, ".claude", ".credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("credential mode = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+// TestGRPCCredentialPushRefusesLinks: PackEntries never writes symlinks or
+// hardlinks, so an archive carrying one is crafted. The push is refused as a
+// whole (not silently filtered), and the leader's credential is untouched even
+// when the same archive also carries a newer, otherwise promotable credential.
+func TestGRPCCredentialPushRefusesLinks(t *testing.T) {
+	for _, link := range []tarEntry{
+		{Name: ".claude/projects", Type: tar.TypeSymlink, Linkname: "/"},
+		{Name: ".claude/hard", Type: tar.TypeLink, Linkname: ".claude/.credentials.json"},
+	} {
+		t.Run(link.Name, func(t *testing.T) {
+			leaderHome := t.TempDir()
+			mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"leader","expiresAt":1000}}`)
+			cred := credentialTestClient(t, leaderHome)
+			archive := craftArchive(t, []tarEntry{
+				{Name: ".claude/.credentials.json", Type: tar.TypeReg, Body: `{"claudeAiOauth":{"accessToken":"fresh","expiresAt":2000}}`},
+				link,
+			})
+			if err := cred.PutCredential(archive); err == nil {
+				t.Fatal("PutCredential accepted an archive with a link entry")
+			}
+			if b, _ := os.ReadFile(filepath.Join(leaderHome, ".claude", ".credentials.json")); !strings.Contains(string(b), "leader") {
+				t.Errorf("refused push still changed the leader credential: %q", b)
 			}
 		})
 	}

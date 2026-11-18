@@ -660,15 +660,17 @@ func saveCredential(store runstore.RunStore, home string) error {
 	}
 	// Skip only when NO agent credential exists at all. Since the worker pulled
 	// the leader's blob at restore, some marker is usually present even for a
-	// claude-only run; that is fine because the push is an overlay
-	// (sessionsnap.Unpack never deletes), so a blob that happens to omit an
-	// agent cannot wipe the leader's copy of it.
+	// claude-only run; that is fine because the push is an overlay (the
+	// leader installs only the files present and never deletes), so a blob
+	// that happens to omit an agent cannot wipe the leader's copy of it.
 	if !runstore.HasCredential(home) {
 		return nil
 	}
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(sessionsnap.PackEntries(home, runstore.CredentialEntries, pw))
+		// Only the refreshable marker files: the leader drops anything else
+		// (issue #1542), so packing more would only ship data it discards.
+		pw.CloseWithError(sessionsnap.PackEntries(home, runstore.CredentialPushEntries, pw))
 	}()
 	return cs.PutCredential(pr)
 }
