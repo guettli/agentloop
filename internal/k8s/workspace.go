@@ -103,12 +103,14 @@ type WorkspaceTemplates struct {
 	mu      sync.Mutex
 	applied map[string][sha256.Size]byte
 	uids    map[string]string // UID of each template written since start
-	pools   map[string]bool   // warm pools written since start
+	// pools maps each warm pool written since start to the template UID it
+	// was written with, so a re-created template gets its pool back.
+	pools map[string]string
 }
 
 // NewWorkspaceTemplates returns an empty WorkspaceTemplates.
 func NewWorkspaceTemplates() *WorkspaceTemplates {
-	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]bool{}}
+	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]string{}}
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
@@ -129,7 +131,6 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 
 	w.mu.Lock()
 	unchanged := w.applied[key] == sum
-	poolDone := w.pools[key]
 	w.mu.Unlock()
 
 	if !unchanged {
@@ -149,21 +150,29 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	//
 	// The pool is owned by its template, so korphan sees it as managed and
 	// Kubernetes deletes it with the template. The template is always written
-	// before the pool after a start, so its UID is known here.
-	if !poolDone {
-		w.mu.Lock()
-		uid := w.uids[key]
-		w.mu.Unlock()
-		if uid == "" {
-			return fmt.Errorf("k8s: SandboxTemplate %s: UID unknown, cannot own the warm pool", key)
-		}
-		if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName, uid)); err != nil {
-			return err
-		}
-		w.mu.Lock()
-		w.pools[key] = true
-		w.mu.Unlock()
+	// before the pool after a start, so its UID is known here. When the
+	// template was re-created (new UID), garbage collection took the old
+	// pool, so the pool is written again.
+	//
+	// Known gap (older than the owner reference): a template deleted while
+	// its spec is unchanged is not noticed until its spec changes or the
+	// daemon restarts; until then neither it nor its pool exists.
+	w.mu.Lock()
+	uid := w.uids[key]
+	poolUID := w.pools[key]
+	w.mu.Unlock()
+	if uid == "" {
+		return fmt.Errorf("k8s: SandboxTemplate %s: UID unknown, cannot own the warm pool", key)
 	}
+	if poolUID == uid {
+		return nil
+	}
+	if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName, uid)); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.pools[key] = uid
+	w.mu.Unlock()
 	return nil
 }
 
@@ -197,10 +206,7 @@ func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemp
 	if meta == nil {
 		return "", fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata", path)
 	}
-	uid, _ := meta["uid"].(string)
-	if uid == "" {
-		return "", fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata.uid", path)
-	}
+
 	labels, _ := meta["labels"].(map[string]any)
 	if labels == nil {
 		labels = map[string]any{}
@@ -210,8 +216,12 @@ func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemp
 	}
 	meta["labels"] = labels
 	existing["spec"] = want.Spec
-	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
+	var updated struct{ Metadata ObjectMeta }
+	if err := client.do(ctx, http.MethodPut, path, existing, &updated); err != nil {
 		return "", fmt.Errorf("k8s: update SandboxTemplate %s: %w", path, err)
 	}
-	return uid, nil
+	if updated.Metadata.UID == "" {
+		return "", fmt.Errorf("k8s: update SandboxTemplate %s: response has no metadata.uid", path)
+	}
+	return updated.Metadata.UID, nil
 }

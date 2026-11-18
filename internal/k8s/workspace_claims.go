@@ -136,14 +136,25 @@ func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) e
 }
 
 // ownsSameAs reports whether a stored owner reference names the same owner
-// (kind and name) as one of ours, possibly with an older UID.
+// (API group, kind and name) as one of ours, possibly with an older UID or
+// another version of the group.
 func ownsSameAs(ref map[string]any, ours []OwnerReference) bool {
+	apiVersion, _ := ref["apiVersion"].(string)
 	for _, o := range ours {
-		if ref["kind"] == o.Kind && ref["name"] == o.Name {
+		if apiGroup(apiVersion) == apiGroup(o.APIVersion) && ref["kind"] == o.Kind && ref["name"] == o.Name {
 			return true
 		}
 	}
 	return false
+}
+
+// apiGroup returns the group of an apiVersion ("" for the core "v1").
+func apiGroup(apiVersion string) string {
+	group, _, found := strings.Cut(apiVersion, "/")
+	if !found {
+		return ""
+	}
+	return group
 }
 
 // Workspace is one IDE workspace of a loop.

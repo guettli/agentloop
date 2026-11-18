@@ -687,6 +687,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	api.objects[pool]["metadata"].(map[string]any)["ownerReferences"] = []any{
 		map[string]any{"apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxTemplate", "name": name, "uid": "old-uid"},
 		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "cm-uid"},
+		map[string]any{"apiVersion": "other.example.com/v1", "kind": "SandboxTemplate", "name": name, "uid": "foreign-uid"},
 	}
 	api.mu.Unlock()
 
@@ -694,7 +695,8 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
 	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
-	if want := `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},` + wantOwner[1:]; string(owners) != want {
+	if want := `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},` +
+		`{"apiVersion":"other.example.com/v1","kind":"SandboxTemplate","name":"` + name + `","uid":"foreign-uid"},` + wantOwner[1:]; string(owners) != want {
 		t.Errorf("pool owners after restart = %s, want %s", owners, want)
 	}
 	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl, "GET " + pool, "PUT " + pool}; !reflect.DeepEqual(got, want) {
@@ -710,6 +712,74 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	labels := meta["labels"].(map[string]any)
 	if labels["example.com/team"] != "ide" || labels["app.kubernetes.io/name"] != "agentloop-workspace" {
 		t.Errorf("labels after update = %v, want ours plus the foreign one", labels)
+	}
+}
+
+// TestWorkspaceTemplatesEnsureRecreatedTemplate: a template deleted and
+// re-created while the daemon runs has a new UID, and garbage collection took
+// its pool with the old one, so the pool is written again, owned by the new
+// template.
+func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
+	api := &fakeSandboxTemplateAPI{objects: map[string]map[string]any{}}
+	ts := httptest.NewServer(api.handler(t))
+	defer ts.Close()
+	newDispatcher := func(workerImage string) *JobDispatcher {
+		return &JobDispatcher{
+			Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
+			Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+			DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", WorkerImage: workerImage, GRPC: workspaceTestGRPC,
+		}
+	}
+	path := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates"
+	pools := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxwarmpools"
+	tpl := path + "/" + WorkspaceTemplateName("acme")
+	pool := pools + "/" + WorkspacePoolName("acme")
+	ctx := context.Background()
+	w := NewWorkspaceTemplates()
+	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
+	oldUID := api.objects[tpl]["metadata"].(map[string]any)["uid"]
+
+	// Someone deletes the template; garbage collection deletes the pool.
+	api.mu.Lock()
+	delete(api.objects, tpl)
+	delete(api.objects, pool)
+	api.mu.Unlock()
+	api.takeRequests()
+
+	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+		t.Fatalf("Ensure after the template was deleted: %v", err)
+	}
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "POST " + path, "GET " + pool, "POST " + pools}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("requests = %v, want %v (template and pool re-created)", got, want)
+	}
+	newUID := api.objects[tpl]["metadata"].(map[string]any)["uid"]
+	if newUID == oldUID {
+		t.Fatalf("re-created template kept UID %v", oldUID)
+	}
+	owner := api.objects[pool]["metadata"].(map[string]any)["ownerReferences"].([]any)[0].(map[string]any)
+	if owner["uid"] != newUID {
+		t.Errorf("re-created pool owner UID = %v, want the new template's %v", owner["uid"], newUID)
+	}
+}
+
+// TestApplySandboxTemplateRequiresUID: a response without metadata.uid is an
+// error, since the warm pool could not be given an owner.
+func TestApplySandboxTemplateRequiresUID(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":404,"reason":"NotFound"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"metadata":{"name":"x"}}`))
+	}))
+	defer ts.Close()
+	want := &sandboxTemplate{Metadata: ObjectMeta{Name: "x", Namespace: "agentloop"}}
+	_, err := applySandboxTemplate(context.Background(), newTestClient(t, ts.URL), want)
+	if err == nil || !strings.Contains(err.Error(), "no metadata.uid") {
+		t.Fatalf("err = %v, want a missing-UID error", err)
 	}
 }
 
