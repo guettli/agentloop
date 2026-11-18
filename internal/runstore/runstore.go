@@ -134,6 +134,35 @@ func derivedCredentialEntries() []string {
 	return out
 }
 
+// CredentialPushEntries are the only paths, relative to $HOME, a worker may
+// push back with PutCredential: each agent's marker file, which is the file an
+// in-run CLI refresh rewrites. Everything else in CredentialEntries
+// (.claude.json, the setup-token file, the rest of .claude/) is leader-owned and
+// only ever flows leader → worker.
+//
+// This is a security boundary, not an optimisation (issue #1542): the leader
+// writes an accepted push into its own $HOME, where it later runs git and the
+// agent CLI. A worker is untrusted (a prompt-injected agent controls it), so an
+// unfiltered push could plant ~/.gitconfig or ~/.claude/settings.json hooks and
+// execute code in the leader. The server enforces this list; the worker packs
+// only these entries so a legitimate push carries nothing the server drops.
+var CredentialPushEntries = derivedCredentialPushEntries()
+
+// derivedCredentialPushEntries flattens every agent's markers, ordered by agent
+// name like derivedCredentialEntries.
+func derivedCredentialPushEntries() []string {
+	names := make([]string, 0, len(agentCredentials))
+	for n := range agentCredentials {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var out []string
+	for _, n := range names {
+		out = append(out, agentCredentials[n].markers...)
+	}
+	return out
+}
+
 // HasCredential reports whether $HOME holds at least one agent's usable
 // credential (a marker file exists). The worker gates its credential push-back
 // on this so a run that never established a login cannot overwrite the leader's

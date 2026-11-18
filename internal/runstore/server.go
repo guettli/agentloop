@@ -1,14 +1,18 @@
 package runstore
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -269,20 +273,33 @@ func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.Cred
 			"runstore: credential archive exceeds %d bytes; refusing to buffer it", maxCredentialArchiveBytes)
 	}
 
-	// Stage beside the leader's $HOME, not in /tmp: the credential is plaintext,
-	// so it stays on the same PVC that already holds it rather than touching the
-	// node's ephemeral storage, and this keeps working if the container ever gets
-	// a read-only root filesystem.
+	// Stage beside the leader's $HOME, not in /tmp, so this keeps working if the
+	// container ever gets a read-only root filesystem. Note that with $HOME a
+	// PVC subPath mount (the shipped manifest) the staging dir is NOT on the PVC;
+	// installCredentialFile therefore copies rather than renames from it.
 	staging, err := os.MkdirTemp(filepath.Dir(s.credentialHome), ".agentloop-credential-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
-	if err := sessionsnap.Unpack(bytes.NewReader(buf.Bytes()), staging); err != nil {
+	// A legitimate worker packs with sessionsnap.PackEntries, which writes only
+	// regular files and directories. Anything else (symlink, hardlink, device)
+	// is a crafted archive: refuse it loudly rather than silently dropping it,
+	// because UnpackFiltered skips such entries without reporting them.
+	if err := rejectSpecialEntries(buf.Bytes()); err != nil {
+		slog.Warn("refused a credential push with a non-regular entry",
+			"component", "runstore", "subsystem", "credential", "error", err)
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	// Only CredentialPushEntries may come back from a worker (issue #1542); every
+	// other entry is dropped before it touches disk.
+	skipped, err := sessionsnap.UnpackFiltered(bytes.NewReader(buf.Bytes()), staging, skipNonPushEntry)
+	if err != nil {
 		return err
 	}
+	logDroppedPushEntries(skipped)
 
-	promoted, incoming, current, err := s.promoteCredential(staging, buf.Bytes())
+	promoted, incoming, current, err := s.promoteCredential(staging)
 	if err != nil {
 		return err
 	}
@@ -298,12 +315,87 @@ func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.Cred
 // JSON files, small enough that concurrent pushes cannot exhaust the leader.
 const maxCredentialArchiveBytes = 8 << 20
 
-// promoteCredential decides under credMu whether the staged archive supersedes
-// the leader's copy, and unpacks it when it does. It returns the decision and
-// both expiries for the caller to log — the Ack is deliberately sent OUTSIDE the
+// rejectSpecialEntries returns an error naming the first archive entry that is
+// neither a regular file nor a directory.
+func rejectSpecialEntries(archive []byte) error {
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		return fmt.Errorf("credential archive: gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("credential archive: tar: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		return fmt.Errorf("credential archive: entry %q has type %q; only regular files and directories are accepted", hdr.Name, string(hdr.Typeflag))
+	}
+}
+
+// logDroppedPushEntries reports the entries skipNonPushEntry dropped. Workers
+// built before #1542 pack all of CredentialEntries, so dropping paths inside
+// those entries is expected during a rollout and logged at Info. A path outside
+// them (~/.gitconfig, ~/.bashrc, …) no worker ever packs: that is an attack
+// signal and logged at Warn.
+func logDroppedPushEntries(dropped []string) {
+	if len(dropped) == 0 {
+		return
+	}
+	var foreign []string
+	for _, name := range dropped {
+		if !insideCredentialEntries(name) {
+			foreign = append(foreign, name)
+		}
+	}
+	if len(foreign) > 0 {
+		slog.Warn("dropped credential push entries outside the credential store; a worker tried to write elsewhere in the leader's $HOME",
+			"component", "runstore", "subsystem", "credential", "foreign", foreign, "dropped", dropped)
+		return
+	}
+	slog.Info("dropped leader-owned credential entries from a worker push (expected from workers built before #1542)",
+		"component", "runstore", "subsystem", "credential", "dropped", dropped)
+}
+
+// insideCredentialEntries reports whether the archive name (as UnpackFiltered
+// reports it, possibly with a trailing "/") is one of CredentialEntries or lies
+// beneath one.
+func insideCredentialEntries(name string) bool {
+	name = strings.TrimSuffix(name, "/")
+	for _, e := range CredentialEntries {
+		e = filepath.ToSlash(e)
+		if name == e || strings.HasPrefix(name, e+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// skipNonPushEntry is the UnpackFiltered predicate for a worker's credential
+// push: it keeps exactly the CredentialPushEntries files and the directories
+// leading to them, and skips everything else.
+func skipNonPushEntry(name string) bool {
+	for _, e := range CredentialPushEntries {
+		e = filepath.ToSlash(e)
+		if name == e || strings.HasPrefix(e, name+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// promoteCredential decides under credMu whether the staged push supersedes the
+// leader's copy, and installs it when it does. It returns the decision and both
+// expiries for the caller to log — the Ack is deliberately sent OUTSIDE the
 // lock, because credMu also gates GetCredential (every worker's run start) and a
 // stalled client must not be able to hold it through a network write.
-func (s *Server) promoteCredential(staging string, archive []byte) (promoted bool, incoming, current int64, err error) {
+func (s *Server) promoteCredential(staging string) (promoted bool, incoming, current int64, err error) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 
@@ -334,10 +426,57 @@ func (s *Server) promoteCredential(staging string, archive []byte) (promoted boo
 			"incoming_expires_at_ms", incoming, "leader_expires_at_ms", current)
 		return false, incoming, current, nil
 	}
-	if err := sessionsnap.Unpack(bytes.NewReader(archive), s.credentialHome); err != nil {
-		return false, incoming, current, err
+	for _, e := range CredentialPushEntries {
+		if err := installCredentialFile(filepath.Join(staging, e), filepath.Join(s.credentialHome, e), s.credentialHome); err != nil {
+			return false, incoming, current, err
+		}
 	}
 	return true, incoming, current, nil
+}
+
+// installCredentialFile replaces dst with the staged src by write-then-rename,
+// so a concurrent GetCredential (or a crash mid-write) sees the old file or the
+// new one, never a truncated one. A src the push did not carry is left alone:
+// a push is an overlay and never deletes the leader's copy.
+//
+// The temp file is created in tmpDir, the leader's $HOME root: on the same
+// filesystem as dst (so the rename is atomic) but outside CredentialEntries, so
+// a crash before the rename cannot leave a stray file that GetCredential would
+// then ship to every worker. (The staging dir cannot be renamed from: it sits
+// beside $HOME, which in the shipped manifest is a PVC subPath mount, so it can
+// be on a different filesystem.)
+func installCredentialFile(src, dst, tmpDir string) error {
+	data, err := os.ReadFile(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(tmpDir, ".agentloop-credential-push-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
 }
 
 // GetCredential streams the leader's Claude credential archive. It packs into a
