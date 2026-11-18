@@ -76,8 +76,8 @@ func TestUsernameForHost(t *testing.T) {
 		"gitea.example.com": "x-access-token",
 	}
 	for host, want := range cases {
-		if got := usernameForHost(host); got != want {
-			t.Errorf("usernameForHost(%q) = %q, want %q", host, got, want)
+		if got := UsernameForHost(host); got != want {
+			t.Errorf("UsernameForHost(%q) = %q, want %q", host, got, want)
 		}
 	}
 }

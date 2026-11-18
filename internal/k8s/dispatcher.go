@@ -1381,6 +1381,21 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 				shellQuote(run.Spec.CloneDir),
 			)
 		}
+		if run.CloneBranchEnv != "" {
+			// A workspace claim may carry the daemon's git proxy URL and a
+			// short-lived token for it (#1516 B3): clone through the proxy
+			// (which can read private repos) and point origin back at the
+			// forge, where the developer pushes with their own credentials.
+			// The token goes in via GIT_CONFIG_* for this one command, so it
+			// is neither in argv nor in .git/config. A failed proxy clone
+			// (the token lasts an hour; a Pod recreated later still has it)
+			// falls back to the direct clone, which works for public repos.
+			dir := shellQuote(run.Spec.CloneDir)
+			viaProxy := fmt.Sprintf(`GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $%s" `+
+				`git -c credential.helper= clone --branch "$branch" -- "$%s" %s && git -C %s remote set-url origin %s`,
+				WorkspaceGitTokenEnv, WorkspaceGitURLEnv, dir, dir, shellQuote(grpc.RepoURL))
+			cloneCmd = fmt.Sprintf(`if [ -n "${%s:-}" ] && { %s; }; then :; else rm -rf %s && %s; fi`, WorkspaceGitURLEnv, viaProxy, dir, cloneCmd)
+		}
 		cloneCmd = prefix + cloneCmd
 		if run.CloneCommit != "" {
 			// Build exactly the commit the caller keyed the build on, not

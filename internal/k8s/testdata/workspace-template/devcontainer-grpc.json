@@ -159,7 +159,7 @@
             "command": [
               "sh",
               "-c",
-              "branch=${AGENTLOOP_WORKSPACE_BRANCH:-'main'} \u0026\u0026 git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch \"$branch\" -- 'https://forge.example/acme/acme.git' '/data/workspace'"
+              "branch=${AGENTLOOP_WORKSPACE_BRANCH:-'main'} \u0026\u0026 if [ -n \"${AGENTLOOP_WORKSPACE_GIT_URL:-}\" ] \u0026\u0026 { GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0=\"Authorization: Bearer $AGENTLOOP_WORKSPACE_GIT_TOKEN\" git -c credential.helper= clone --branch \"$branch\" -- \"$AGENTLOOP_WORKSPACE_GIT_URL\" '/data/workspace' \u0026\u0026 git -C '/data/workspace' remote set-url origin 'https://forge.example/acme/acme.git'; }; then :; else rm -rf '/data/workspace' \u0026\u0026 git -c credential.helper= -c credential.helper='!/agentloop-bin/agentloop git-credential' clone --branch \"$branch\" -- 'https://forge.example/acme/acme.git' '/data/workspace'; fi"
             ],
             "envFrom": [
               {

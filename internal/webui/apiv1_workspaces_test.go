@@ -18,6 +18,7 @@ type fakeWorkspaces struct {
 	list    []k8s.Workspace
 	created []string // "loop branch owner"
 	keys    [][]string
+	reqs    []k8s.WorkspaceRequest
 	deleted []string // "loop name"
 	err     error
 	// target answers SSHTarget.
@@ -34,13 +35,14 @@ func (f *fakeWorkspaces) List(_ context.Context, loop string) ([]k8s.Workspace, 
 	return f.list, f.err
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, loop, branch, owner string, keys []string) (*k8s.Workspace, error) {
+func (f *fakeWorkspaces) Create(_ context.Context, loop string, req k8s.WorkspaceRequest) (*k8s.Workspace, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	f.created = append(f.created, loop+" "+branch+" "+owner)
-	f.keys = append(f.keys, keys)
-	return &k8s.Workspace{Name: "ws-" + loop + "-abcdef", Loop: loop, Branch: branch, Owner: owner, Reason: "Pending"}, nil
+	f.created = append(f.created, loop+" "+req.Branch+" "+req.Owner)
+	f.keys = append(f.keys, req.SSHKeys)
+	f.reqs = append(f.reqs, req)
+	return &k8s.Workspace{Name: "ws-" + loop + "-abcdef", Loop: loop, Branch: req.Branch, Owner: req.Owner, Reason: "Pending"}, nil
 }
 
 func (f *fakeWorkspaces) Delete(_ context.Context, loop, name string) error {
@@ -83,6 +85,18 @@ func TestAPIv1Workspaces(t *testing.T) {
 	if w.Code != http.StatusCreated || fake.created[1] != "demo  alice" {
 		t.Errorf("create default branch: %d %v", w.Code, fake.created)
 	}
+	// Without a token encryption key there is no git proxy to clone through.
+	if r := fake.reqs[0]; r.GitURL != "" || r.GitToken != "" {
+		t.Errorf("git proxy without a key: %+v", r)
+	}
+	s.cfg.TokenEncKey = make([]byte, 32)
+	s.cfg.Origins = []string{"http://localhost:8080", "https://al.example/"}
+	w = authedAPI(t, s, http.MethodPost, "/api/v1/repos/demo/workspaces", `{}`)
+	r := fake.reqs[len(fake.reqs)-1]
+	if w.Code != http.StatusCreated || r.GitURL != "https://al.example/workspace-git/demo" || !s.checkWorkspaceGitToken("demo", r.GitToken, s.now()) {
+		t.Errorf("create with git proxy: %d %+v", w.Code, r)
+	}
+	fake.created = fake.created[:2]
 
 	w = authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo/workspaces/ws-demo-111111", "")
 	if w.Code != http.StatusNoContent || fmt.Sprint(fake.deleted) != "[demo ws-demo-111111]" {
