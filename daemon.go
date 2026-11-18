@@ -49,6 +49,7 @@ func newDaemonCmd() *cobra.Command {
 		runstoreAddr   string
 		debugAddr      string
 		workspaces     bool
+		wsStorage      k8s.WorkspaceStorage
 		sshAliasPrefix string
 		prebuild       bool
 		cacheRepo      string
@@ -528,6 +529,7 @@ func newDaemonCmd() *cobra.Command {
 				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
 				// in step with its worker environment.
 				WorkspaceTemplates: workspaces,
+				WorkspaceStorage:   wsStorage,
 				// Prebuilt devcontainer images (#1516, A3) and the registry
 				// envbuilder caches and pushes to.
 				DevcontainerPrebuild:  prebuild,
@@ -596,6 +598,12 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&cacheSecret, "envbuilder-cache-secret", "", "kubernetes.io/dockerconfigjson Secret with push access to --envbuilder-cache-repo; empty means ghcr-pull")
 	cmd.Flags().StringVar(&sshAliasPrefix, "ssh-alias-prefix", os.Getenv("AGENTLOOP_SSH_ALIAS_PREFIX"),
 		"prefix of ssh host aliases for IDE workspaces (<prefix>--<repo>--<workspace>); default: the public origin's host, e.g. agentloop.example.com (env AGENTLOOP_SSH_ALIAS_PREFIX)")
+	cmd.Flags().StringVar(&wsStorage.Class, "workspace-storage-class", "",
+		"StorageClass of the PVCs that keep a workspace's checkout (/data) and home across Pods; default: the cluster's default StorageClass")
+	cmd.Flags().StringVar(&wsStorage.DataSize, "workspace-data-size", "10Gi", "size of a workspace's /data PVC (the checkout)")
+	cmd.Flags().StringVar(&wsStorage.HomeSize, "workspace-home-size", "5Gi", "size of a workspace's home PVC")
+	cmd.Flags().BoolVar(&wsStorage.Disabled, "workspace-ephemeral", false,
+		"keep workspaces' /data and home on emptyDir (lost with the Pod), as before #1551")
 	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd

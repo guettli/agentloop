@@ -516,6 +516,8 @@ func TestWorkspaceTemplateGolden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// As Ensure writes it: data and home on PVCs (#1551).
+			WorkspaceStorage{Class: "liqo"}.apply(tmpl)
 			got, err := json.MarshalIndent(tmpl, "", "  ")
 			if err != nil {
 				t.Fatal(err)
@@ -636,7 +638,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	tpl := path + "/" + name
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
@@ -691,7 +693,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	}
 	api.mu.Unlock()
 
-	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+	if err := NewWorkspaceTemplates(WorkspaceStorage{}).Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
 	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
@@ -735,7 +737,7 @@ func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
 	tpl := path + "/" + WorkspaceTemplateName("acme")
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
@@ -797,7 +799,7 @@ func TestWorkspaceTemplatesEnsureReportsAPIError(t *testing.T) {
 		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	if err := w.Ensure(context.Background(), d); err == nil {
 		t.Fatal("expected the 403 to be returned")
 	}
@@ -886,7 +888,7 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	ctx := context.Background()
 	if err := w.Ensure(ctx, d); err == nil {
 		t.Fatal("Ensure without pool RBAC: want an error")

@@ -888,6 +888,24 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
 - Any signed-in user may create and stop workspaces; an API token needs the
   `act` scope (listing: `read`).
 
+- **State survives the Pod (#1551).** The workspace template turns the
+  worker template's `emptyDir` volumes `data` (the checkout,
+  `/data/workspace`) and `home` into `volumeClaimTemplates`: each workspace
+  Sandbox gets its own PVCs (`data-<workspace>`, `home-<workspace>`), owned
+  by the Sandbox and deleted with it, i.e. with the workspace. `bin` and
+  `cache` stay `emptyDir`. A new Pod of the same workspace (eviction, which
+  `failedPodPolicy: Recreate` now replaces, or a later suspend/resume) finds
+  the checkout, unpushed work included, and the home with the sshd host key:
+  `clone-repo` writes `.git/agentloop-workspace-cloned` after a complete
+  clone and skips cloning when it is there, so it never removes a checkout
+  (a clone killed halfway has no marker and is redone). Flags:
+  `--workspace-storage-class` (default: the cluster's default class; on the
+  guettli fleet `liqo`, which provisions on the cluster the Pod runs on,
+  virtual node or local), `--workspace-data-size` (10Gi),
+  `--workspace-home-size` (5Gi), `--workspace-ephemeral` (back to
+  `emptyDir`). A PV binds the workspace to the node it first ran on.
+  Workspaces created before this keep their `emptyDir`.
+
 #### SSH into a workspace
 
 `ssh` reaches a workspace through the daemon over HTTPS (#1516, B2); there is

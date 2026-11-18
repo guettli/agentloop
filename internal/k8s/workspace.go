@@ -40,6 +40,87 @@ type sandboxTemplateSpec struct {
 	// workspace's branch reaches clone-repo that way. Only agentloop creates
 	// claims for these templates.
 	EnvVarsInjectionPolicy string `json:"envVarsInjectionPolicy"`
+	// FailedPodPolicy "Recreate" replaces a failed or evicted workspace Pod;
+	// its checkout and home survive on the PVCs (#1551).
+	FailedPodPolicy string `json:"failedPodPolicy,omitempty"`
+	// VolumeClaimTemplates give each workspace Sandbox its own PVCs, owned by
+	// the Sandbox: they survive a new Pod (suspend, eviction) and go with
+	// the workspace (#1551).
+	VolumeClaimTemplates []pvcTemplate `json:"volumeClaimTemplates,omitempty"`
+}
+
+type pvcTemplate struct {
+	Metadata pvcTemplateMeta `json:"metadata"`
+	Spec     map[string]any  `json:"spec"`
+}
+
+type pvcTemplateMeta struct {
+	Name string `json:"name"`
+}
+
+// WorkspaceStorage is where workspaces keep their checkout (/data) and home
+// across Pods (#1551). The zero value persists both on the cluster's default
+// StorageClass with the default sizes.
+type WorkspaceStorage struct {
+	// Disabled keeps /data and home on emptyDir, as before #1551.
+	Disabled bool
+	// Class is the StorageClass of the PVCs; empty means the cluster default.
+	Class string
+	// DataSize and HomeSize are the PVC sizes; empty means 10Gi and 5Gi.
+	DataSize string
+	HomeSize string
+}
+
+// persistentWorkspaceVolumes are the template volumes a workspace keeps on a
+// PVC, with their default sizes. bin and cache stay emptyDir.
+var persistentWorkspaceVolumes = []struct{ name, defaultSize string }{
+	{"data", "10Gi"},
+	{"home", "5Gi"},
+}
+
+// apply turns the template's emptyDir volumes data and home into PVCs of
+// the workspace's Sandbox: agent-sandbox adds a volume of the same name
+// backed by the claim, so the mounts stay as they are. A volume the
+// template does not have, or that is not an emptyDir, is left alone.
+func (st WorkspaceStorage) apply(t *sandboxTemplate) {
+	t.Spec.FailedPodPolicy = "Recreate"
+	if st.Disabled {
+		return
+	}
+	volumes, _ := t.Spec.PodTemplate.Spec["volumes"].([]any)
+	for _, pv := range persistentWorkspaceVolumes {
+		size := pv.defaultSize
+		switch pv.name {
+		case "data":
+			if st.DataSize != "" {
+				size = st.DataSize
+			}
+		case "home":
+			if st.HomeSize != "" {
+				size = st.HomeSize
+			}
+		}
+		for i, raw := range volumes {
+			v, _ := raw.(map[string]any)
+			if v["name"] != pv.name {
+				continue
+			}
+			if _, ok := v["emptyDir"]; !ok {
+				break
+			}
+			volumes = append(volumes[:i], volumes[i+1:]...)
+			spec := map[string]any{
+				"accessModes": []any{"ReadWriteOnce"},
+				"resources":   map[string]any{"requests": map[string]any{"storage": size}},
+			}
+			if st.Class != "" {
+				spec["storageClassName"] = st.Class
+			}
+			t.Spec.VolumeClaimTemplates = append(t.Spec.VolumeClaimTemplates, pvcTemplate{Metadata: pvcTemplateMeta{Name: pv.name}, Spec: spec})
+			break
+		}
+	}
+	t.Spec.PodTemplate.Spec["volumes"] = volumes
 }
 
 type sandboxPodTemplate struct {
@@ -100,6 +181,8 @@ func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTem
 // The memory is only an optimisation; after a restart each template is
 // written once more.
 type WorkspaceTemplates struct {
+	storage WorkspaceStorage
+
 	mu      sync.Mutex
 	applied map[string][sha256.Size]byte
 	uids    map[string]string // UID of each template written since start
@@ -108,9 +191,10 @@ type WorkspaceTemplates struct {
 	pools map[string]string
 }
 
-// NewWorkspaceTemplates returns an empty WorkspaceTemplates.
-func NewWorkspaceTemplates() *WorkspaceTemplates {
-	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]string{}}
+// NewWorkspaceTemplates returns an empty WorkspaceTemplates whose templates
+// keep workspace state as storage says.
+func NewWorkspaceTemplates(storage WorkspaceStorage) *WorkspaceTemplates {
+	return &WorkspaceTemplates{storage: storage, applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]string{}}
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
@@ -122,6 +206,7 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	if err != nil {
 		return fmt.Errorf("k8s: build workspace template for loop %s: %w", d.LoopName, err)
 	}
+	w.storage.apply(want)
 	body, err := json.Marshal(want)
 	if err != nil {
 		return fmt.Errorf("k8s: encode workspace template for loop %s: %w", d.LoopName, err)
