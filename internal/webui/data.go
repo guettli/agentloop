@@ -2784,7 +2784,8 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 		return v, err
 	} else if ok {
 		v.HasLock = true
-		v.LockLive = lock.Live(info)
+		// Running, not Live: a Kubernetes lock has no PID to probe (#1537).
+		v.LockLive = lock.Running(info)
 		v.LockPID = info.PID
 		v.LockMatch = info.Match
 	}

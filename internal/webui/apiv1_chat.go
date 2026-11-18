@@ -168,5 +168,5 @@ func chatLockLive(metaDir string) (lock.Info, bool, error) {
 	if err != nil || !ok {
 		return lock.Info{}, false, err
 	}
-	return info, lock.Live(info), nil
+	return info, lock.Running(info), nil
 }

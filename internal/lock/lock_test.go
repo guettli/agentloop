@@ -110,3 +110,16 @@ func TestCorruptLockIsError(t *testing.T) {
 		t.Fatal("corrupt lock should error")
 	}
 }
+
+func TestRunning(t *testing.T) {
+	if !Running(Info{Match: "agentloop-demo-issue-5-run-x"}) {
+		t.Error("Kubernetes lock (no PID) not running")
+	}
+	if Running(Info{PID: 999999999, Match: "x"}) {
+		t.Error("dead PID running")
+	}
+	self := Info{PID: os.Getpid(), Match: "lock.test"}
+	if Live(self) && !Running(self) {
+		t.Error("live process not running")
+	}
+}

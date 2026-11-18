@@ -40,8 +40,21 @@ type Info struct {
 	Start uint64 `json:"start,omitempty"`
 }
 
+// Running reports whether a present lock stands for a run in flight (#1537).
+// A lock with a PID (local mode) runs while that process is Live. A lock
+// without one is the Kubernetes dispatcher's (lock.Info{Match: jobName}): the
+// worker is a Pod elsewhere, /proc cannot see it, and the dispatcher removes
+// the lock when the Job ends, so its presence means running.
+func Running(info Info) bool {
+	if info.PID <= 0 {
+		return true
+	}
+	return Live(info)
+}
+
 // Live reports whether the process described by info is currently running and
-// its command line still contains info.Match.
+// its command line still contains info.Match. It is always false for a lock
+// without a PID (Kubernetes mode); ask Running whether a run is in flight.
 func Live(info Info) bool {
 	if info.PID <= 0 || info.Match == "" {
 		return false
