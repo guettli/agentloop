@@ -801,8 +801,28 @@ Limits of this first step:
 
 - **No checkout in plain mode.** `/data/workspace` exists but is empty, and
   a workspace cannot pick a branch.
-- **Public repos only in devcontainer mode.** The `clone-repo` init container
-  has no RunStore token, so its credential helper cannot authenticate.
+- **Private repos clone through the daemon.** The `clone-repo` init container
+  has no RunStore token and no forge token. A workspace created through the
+  API therefore clones through the daemon's read-only git proxy (#1516 B3):
+  the claim gives `clone-repo` `AGENTLOOP_WORKSPACE_GIT_URL`
+  (`https://<agentloop>/workspace-git/<repo>`) and
+  `AGENTLOOP_WORKSPACE_GIT_TOKEN` (the host is the daemon's first `https://`
+  entry in `--origins`; without one there is no proxy). The token is an HMAC (derived from
+  `AGENTLOOP_TOKEN_ENC_KEY`) over the repo name and an expiry one hour ahead;
+  it lets the Pod fetch that one repo and nothing else. The proxy forwards
+  only git's two fetch requests (`info/refs?service=git-upload-pack`,
+  `git-upload-pack`) to the repo's forge URL with the daemon's forge token,
+  which never leaves the daemon; pushes get 404. After the clone, `origin`
+  points at the forge again: the developer pushes with their own credentials
+  (VS Code Remote-SSH forwards git credentials; with plain ssh use
+  `ForwardAgent` and switch `origin` to the SSH URL). Forge redirects and
+  401/403 answers become 502, so git neither follows the forge nor prompts.
+  The token stays in the claim and the Pod spec until the workspace is
+  deleted, but expires after the hour; a Pod recreated later (node drain)
+  falls back to the direct clone, which works for public repos only. Without
+  `AGENTLOOP_TOKEN_ENC_KEY` there is no proxy, and only public repos clone.
+  Every user of the web UI can create workspaces, so every user can read
+  every managed repo this way.
 - **Template init containers run without the template's Secrets.** An init
   container that needs them, like the `doctor` check in
   `contrib/k8s/agentloop.yaml`, fails in a workspace, and the workspace does

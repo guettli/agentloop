@@ -20,7 +20,7 @@ type WorkspaceManager interface {
 	List(ctx context.Context, loop string) ([]k8s.Workspace, error)
 	// Create claims a workspace whose sshd accepts sshKeys
 	// (authorized_keys lines).
-	Create(ctx context.Context, loop, branch, owner string, sshKeys []string) (*k8s.Workspace, error)
+	Create(ctx context.Context, loop string, req k8s.WorkspaceRequest) (*k8s.Workspace, error)
 	Delete(ctx context.Context, loop, name string) error
 	// SSHTarget returns the workspace and its sshd's address; errors are
 	// k8s.ErrWorkspaceNotFound, k8s.ErrWorkspaceNotReady or a backend error.
@@ -73,7 +73,11 @@ func (h *apiHandler) CreateRepoWorkspace(w http.ResponseWriter, r *http.Request,
 	for _, k := range stored {
 		keys = append(keys, k.AuthorizedKey)
 	}
-	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, branch, user, keys)
+	req := k8s.WorkspaceRequest{Branch: branch, Owner: user, SSHKeys: keys}
+	if u, tok := h.s.workspaceGitURL(name), h.s.mintWorkspaceGitToken(name, h.s.now()); u != "" && tok != "" {
+		req.GitURL, req.GitToken = u, tok
+	}
+	ws, err := h.s.cfg.Workspaces.Create(r.Context(), name, req)
 	if errors.Is(err, k8s.ErrInvalidBranch) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
