@@ -74,8 +74,8 @@ for attempt in 1 2 3 4 5; do
     sleep $((attempt * 5))
 done
 
-echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080" >> "$GITHUB_ENV"
-echo "Dagger tunnel up: _EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080"
+echo "DAGGER_ENGINE=tcp://localhost:8080" >> "$GITHUB_ENV"
+echo "Dagger tunnel up: DAGGER_ENGINE=tcp://localhost:8080"
 
 # The CLI and engine must be the exact same version -- a mismatch makes the
 # engine look unreachable even though the tunnel is healthy, because what fails

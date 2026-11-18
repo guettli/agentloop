@@ -58,7 +58,7 @@ jobs:
           echo "TRACEPARENT=00-${TRACE_ID}-${SPAN_ID}-01" >> "$GITHUB_ENV"
 
       # Connect to the remote Dagger engine (SSH tunnel -> tcp://localhost:8080,
-      # exported as _EXPERIMENTAL_DAGGER_RUNNER_HOST) instead of letting the CLI
+      # exported as DAGGER_ENGINE) instead of letting the CLI
       # provision an engine locally.
       #
       # Letting it provision its own engine inside the Docker-in-Docker sidecar
