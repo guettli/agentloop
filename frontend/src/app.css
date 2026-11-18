@@ -129,7 +129,8 @@ tr.clickable:hover td {
   cursor: pointer;
 }
 
-button {
+button,
+a.button {
   font: inherit;
   border: 1px solid var(--border);
   background: var(--panel-2);
@@ -138,10 +139,16 @@ button {
   border-radius: 6px;
   cursor: pointer;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled),
+a.button:hover {
   border-color: var(--accent);
 }
-button.primary {
+a.button {
+  display: inline-block;
+  text-decoration: none;
+}
+button.primary,
+a.button.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;

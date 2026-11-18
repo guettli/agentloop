@@ -908,7 +908,8 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
 - **Login name.** sshd without root only lets its own user log in. The
   launcher adds `agentloop-user=<login>` to the version banner
   (`VersionAddendum`); the daemon reads it once per Pod and the Web UI puts it
-  into the `~/.ssh/config` block it shows for each ready workspace:
+  into the ssh target and link it shows for each ready workspace, or into the
+  per-workspace block for repo names that do not fit a host alias:
 
   ```
   Host ws-acme-1a2b3c
@@ -918,6 +919,29 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
     UserKnownHostsFile ~/.ssh/known_hosts_agentloop
     ServerAliveInterval 30
   ```
+- **One block for all workspaces (B4).** With `--host-alias %n` the proxy
+  reads repo and workspace from the host alias `agentloop--<repo>--<ws>`
+  (ssh passes `%n` as typed, case included; workspace names never contain
+  `--`, so the repo is everything up to the last `--`). One wildcard block per
+  daemon then covers every workspace, including ones created later; the
+  Workspaces tab shows it under *SSH access*:
+
+  ```
+  Host agentloop--*
+    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com --host-alias %n
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile ~/.ssh/known_hosts_agentloop
+    ServerAliveInterval 30
+  ```
+
+  A workspace's *Connect* button then shows `ssh <login>@agentloop--<repo>--<ws>`
+  and an *Open in VS Code* link,
+  `vscode://vscode-remote/ssh-remote+<login>@agentloop--<repo>--<ws>/data/workspace`,
+  which Microsoft's Remote-SSH opens without any per-workspace config. The
+  link only names a host; it carries no token and changes no file. With
+  several daemons give each its own prefix (`--alias-prefix acme` and
+  `Host acme--*`). Repo names that do not fit a host name fall back to the
+  per-workspace block below.
 - **Client.** `agentloop ssh-proxy` reads the token from `--token-file`,
   `$AGENTLOOP_TOKEN`, or `~/.config/agentloop/token` (an IDE often starts `ssh`
   without the shell's environment). The Web UI mints a 90-day `ssh` token.

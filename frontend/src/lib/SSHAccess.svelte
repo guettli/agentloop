@@ -4,6 +4,7 @@
   // workspaces keep the keys they started with.
   import { onMount } from "svelte";
   import { api, ApiError, type SSHKey } from "./api/client";
+  import { sshSetupConfig } from "./workspaceSSH";
 
   let { onKeysChanged }: { onKeysChanged?: (n: number) => void } = $props();
 
@@ -81,8 +82,9 @@
   <p class="muted">
     Workspaces you create accept these public keys. <code>ssh</code> reaches a
     workspace through AgentLoop over HTTPS, with
-    <code>agentloop ssh-proxy</code> as <code>ProxyCommand</code>; each
-    workspace's <em>SSH</em> button shows the <code>~/.ssh/config</code> block.
+    <code>agentloop ssh-proxy</code> as <code>ProxyCommand</code>. Set it up
+    once per machine (key, token, the block below); after that each
+    workspace's <em>Connect</em> button opens it in VS Code.
     A key added or removed here applies to workspaces created afterwards.
   </p>
   {#if error}<p class="error">{error}</p>{/if}
@@ -130,6 +132,15 @@
   {:else}
     <button type="button" onclick={mint} disabled={minting}>{minting ? "Creating…" : "Create token"}</button>
   {/if}
+
+  <h4 style="margin:0.75rem 0 0.25rem">~/.ssh/config</h4>
+  <p class="muted" style="margin:0 0 0.5rem">
+    Add this block once; it covers every workspace of this AgentLoop, including
+    ones created later. It needs the <code>agentloop</code> binary on your
+    <code>PATH</code>. With several AgentLoop servers, give each its own prefix
+    (<code>--alias-prefix</code> and the <code>Host</code> pattern).
+  </p>
+  <pre class="block">{sshSetupConfig()}</pre>
 </details>
 
 <style>

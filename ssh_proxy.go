@@ -19,9 +19,15 @@ import (
 
 // sshProxyOptions are the `ssh-proxy` flags.
 type sshProxyOptions struct {
-	server    string
-	tokenFile string
+	server      string
+	tokenFile   string
+	hostAlias   string
+	aliasPrefix string
 }
+
+// defaultSSHAliasPrefix starts the host aliases of `ssh-proxy --host-alias`:
+// agentloop--<repo>--<workspace>.
+const defaultSSHAliasPrefix = "agentloop"
 
 // newSSHProxyCmd implements `agentloop ssh-proxy <repo> <workspace>`, an
 // OpenSSH ProxyCommand that reaches an IDE workspace's sshd through the
@@ -31,22 +37,45 @@ type sshProxyOptions struct {
 //	  User vscode
 //	  ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com acme ws-acme-1a2b3c
 //
+// With --host-alias one wildcard block covers every workspace of a daemon
+// (#1516 B4); ssh passes the alias as typed (%n), and the proxy reads repo
+// and workspace from it:
+//
+//	Host agentloop--*
+//	  ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com --host-alias %n
+//
+//	ssh vscode@agentloop--acme--ws-acme-1a2b3c
+//
 // The token is read at run time, not shown as a flag default, so it stays
 // out of `--help` and process listings.
 func newSSHProxyCmd() *cobra.Command {
 	var opts sshProxyOptions
 	cmd := &cobra.Command{
-		Use:   "ssh-proxy <repo> <workspace>",
+		Use:   "ssh-proxy (<repo> <workspace> | --host-alias <prefix>--<repo>--<workspace>)",
 		Short: "Connect stdin/stdout to an IDE workspace's sshd (ssh ProxyCommand)",
 		Long: "Opens the daemon's SSH tunnel to a workspace and relays stdin and stdout,\n" +
 			"for use as an OpenSSH ProxyCommand. The Web UI's Workspaces tab shows the\n" +
 			"matching ~/.ssh/config block.\n\n" +
+			"With --host-alias %n, one `Host agentloop--*` block serves every workspace:\n" +
+			"the alias agentloop--<repo>--<workspace> names the target.\n\n" +
 			"Needs an API token of the workspace's owner with the `ssh` scope, from\n" +
 			"$" + envRepoToken + " or the token file (default ~/.config/agentloop/token).",
-		Args:          cobra.ExactArgs(2),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if opts.hostAlias != "" {
+				return cobra.NoArgs(cmd, args)
+			}
+			return cobra.ExactArgs(2)(cmd, args)
+		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.hostAlias != "" {
+				repo, ws, err := parseSSHHostAlias(opts.hostAlias, opts.aliasPrefix)
+				if err != nil {
+					return err
+				}
+				args = []string{repo, ws}
+			}
 			return runSSHProxy(cmd.Context(), os.Stdin, os.Stdout, args[0], args[1], opts)
 		},
 	}
@@ -55,7 +84,26 @@ func newSSHProxyCmd() *cobra.Command {
 		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+envRepoServer)
 	f.StringVar(&opts.tokenFile, "token-file", "",
 		"file holding the API token; default: $"+envRepoToken+", else ~/.config/agentloop/token")
+	f.StringVar(&opts.hostAlias, "host-alias", "",
+		"ssh host alias <prefix>--<repo>--<workspace> naming the target (pass %n), instead of the two arguments")
+	f.StringVar(&opts.aliasPrefix, "alias-prefix", defaultSSHAliasPrefix,
+		"prefix of --host-alias; give each daemon its own when you use several")
 	return cmd
+}
+
+// parseSSHHostAlias splits <prefix>--<repo>--<workspace>. Workspace names
+// are DNS labels whose dash runs are collapsed, so they never contain "--";
+// the repo is everything between the prefix and the last "--".
+func parseSSHHostAlias(alias, prefix string) (repo, workspace string, err error) {
+	if prefix == "" {
+		prefix = defaultSSHAliasPrefix
+	}
+	rest, ok := strings.CutPrefix(alias, prefix+"--")
+	i := strings.LastIndex(rest, "--")
+	if !ok || i <= 0 || i+2 == len(rest) {
+		return "", "", fmt.Errorf("host alias %q is not %s--<repo>--<workspace>", alias, prefix)
+	}
+	return rest[:i], rest[i+2:], nil
 }
 
 // sshProxyToken finds the API token: --token-file, then $AGENTLOOP_TOKEN,

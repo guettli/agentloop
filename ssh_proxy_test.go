@@ -95,3 +95,41 @@ func TestSSHProxyToken(t *testing.T) {
 		t.Errorf("--token-file: %q", tok)
 	}
 }
+
+func TestParseSSHHostAlias(t *testing.T) {
+	for _, tc := range []struct {
+		alias, prefix, repo, ws string
+	}{
+		{"agentloop--acme--ws-acme-1a2b3c", "", "acme", "ws-acme-1a2b3c"},
+		{"agentloop--MyRepo--ws-myrepo-0f0f0f", "agentloop", "MyRepo", "ws-myrepo-0f0f0f"},
+		{"agentloop--a--b--ws-x-1", "", "a--b", "ws-x-1"},
+		{"acme-prod--repo.x--ws-repo-x-1", "acme-prod", "repo.x", "ws-repo-x-1"},
+	} {
+		repo, ws, err := parseSSHHostAlias(tc.alias, tc.prefix)
+		if err != nil || repo != tc.repo || ws != tc.ws {
+			t.Errorf("%q: got %q %q %v", tc.alias, repo, ws, err)
+		}
+	}
+	for _, bad := range []string{"", "agentloop", "agentloop--", "agentloop--acme", "agentloop----ws-1", "agentloop--acme--", "other--acme--ws-1", "agentloopx--acme--ws-1"} {
+		if repo, ws, err := parseSSHHostAlias(bad, ""); err == nil {
+			t.Errorf("%q accepted as %q %q", bad, repo, ws)
+		}
+	}
+}
+
+func TestSSHProxyCmdHostAlias(t *testing.T) {
+	cmd := newSSHProxyCmd()
+	cmd.SetArgs([]string{"--server", "https://x.example", "--host-alias", "nope", "extra"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err == nil {
+		t.Error("--host-alias with arguments accepted")
+	}
+	cmd = newSSHProxyCmd()
+	cmd.SetArgs([]string{"--server", "https://x.example", "--host-alias", "nope"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "is not agentloop--<repo>--<workspace>") {
+		t.Errorf("bad alias: %v", err)
+	}
+}
