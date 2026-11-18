@@ -70,6 +70,12 @@ Bearer tokens carry one or more scopes:
 | `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
 | `ssh`    | the SSH tunnel to the token owner's IDE workspaces (`agentloop ssh-proxy`; `agentloop login` mints one) |
 
+The hand-registered routes outside the generated surface follow the same
+rule (#1532): the Claude and Gemini credential endpoints
+(`/api/v1/claude-auth/…`, `/api/v1/gemini-auth/…`) and attachment uploads
+need `act` for anything that changes state, and the setup-token captures
+need `act` even to read, since they can hold a credential.
+
 `config` exists for automation that should edit loop configuration and nothing
 else. `act` still gates 28 endpoints, three of which escalate — it mints successor tokens,
 it approves pending passkey registrations, and a passkey buys a cookie session
