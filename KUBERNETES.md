@@ -954,7 +954,11 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   stage into `/agentloop/clients`. The daemon serves it, unauthenticated, at
   `/downloads/agentloop/<os>/<arch>` as `agentloop` (`agentloop.exe`), so a
   developer gets a client of the daemon's own version without access to the
-  private repo. *SSH access* shows the `curl` and PowerShell commands. A
+  private repo. *SSH access* shows the `curl` and PowerShell commands; they
+  download next to the old binary and rename over it, since rewriting a
+  running or signed binary in place fails. `agentloop login` prints the
+  block with its own absolute path, because an IDE started from the desktop
+  often lacks `~/.local/bin` in its `PATH`. A
   file fetched with `curl` carries no macOS quarantine flag; one downloaded
   with a browser needs `xattr -d com.apple.quarantine agentloop`.
 - **Login.** `agentloop login --server https://agentloop.example.com` sets up

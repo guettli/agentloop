@@ -1,10 +1,13 @@
 package webui
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +43,31 @@ func TestClientDownload(t *testing.T) {
 		if rec := get(p); rec.Code != http.StatusNotFound {
 			t.Errorf("%s: %d", p, rec.Code)
 		}
+	}
+}
+
+// The Dockerfile's clients stage builds exactly the platforms the route
+// serves.
+func TestClientPlatformsMatchDockerfile(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "docker", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`for t in ([a-z0-9/ ]+); do`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("no `for t in …; do` loop in the clients stage")
+	}
+	built := map[string]bool{}
+	for _, p := range strings.Fields(string(m[1])) {
+		built[p] = true
+	}
+	served := map[string]bool{}
+	for goos, arches := range clientPlatforms {
+		for arch := range arches {
+			served[goos+"/"+arch] = true
+		}
+	}
+	if fmt.Sprint(built) != fmt.Sprint(served) {
+		t.Errorf("Dockerfile builds %v, the route serves %v", built, served)
 	}
 }

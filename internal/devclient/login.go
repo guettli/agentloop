@@ -211,7 +211,7 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	if os.Getenv(EnvToken) != "" && opts.tokenFile == "" {
 		_, _ = fmt.Fprintf(out, "\nNote: $%s is set; agentloop ssh-proxy prefers it over the token file. Unset it, or pass --token-file %s to ssh-proxy.\n", EnvToken, tokenFile)
 	}
-	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(base.String()))
+	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(selfCommand(), base.String()))
 	return nil
 }
 
@@ -258,11 +258,30 @@ func printable(s string) string {
 	}, s)
 }
 
+// selfCommand is how the ProxyCommand names this binary: by its absolute
+// path, since an IDE started from the desktop (VS Code from the macOS Dock)
+// often lacks ~/.local/bin in its PATH. Quoted when the path has spaces; "%"
+// is doubled for ssh_config's token expansion.
+func selfCommand() string {
+	exe, err := os.Executable()
+	if err != nil || strings.ContainsAny(exe, "\"\n") {
+		return "agentloop"
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	exe = strings.ReplaceAll(exe, "%", "%%")
+	if strings.ContainsAny(exe, " \t") {
+		return `"` + exe + `"`
+	}
+	return exe
+}
+
 // sshWildcardBlock is the ~/.ssh/config block for every workspace of server,
-// the same one the Web UI shows.
-func sshWildcardBlock(server string) string {
+// the one the Web UI shows, with command naming the agentloop binary.
+func sshWildcardBlock(command, server string) string {
 	return "Host " + defaultSSHAliasPrefix + "--*\n" +
-		"  ProxyCommand agentloop ssh-proxy --server " + server + " --host-alias %n\n" +
+		"  ProxyCommand " + command + " ssh-proxy --server " + server + " --host-alias %n\n" +
 		"  StrictHostKeyChecking accept-new\n" +
 		"  UserKnownHostsFile ~/.ssh/known_hosts_agentloop\n" +
 		"  ServerAliveInterval 30\n"

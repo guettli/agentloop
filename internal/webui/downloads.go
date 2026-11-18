@@ -10,7 +10,8 @@ import (
 // binaries (docker/Dockerfile, stage clients).
 const defaultClientsDir = "/agentloop/clients"
 
-// clientPlatforms are the os/arch pairs the image builds the client for.
+// clientPlatforms are the os/arch pairs the image builds the client for
+// (docker/Dockerfile, stage clients; TestClientPlatformsMatchDockerfile).
 var clientPlatforms = map[string]map[string]bool{
 	"linux":   {"amd64": true, "arm64": true},
 	"darwin":  {"amd64": true, "arm64": true},
@@ -49,5 +50,7 @@ func (s *Server) handleClientDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="agentloop`+ext+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Revalidate: after an upgrade a cache must not hand out the old client.
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, "", fi.ModTime(), f)
 }

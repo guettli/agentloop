@@ -92,7 +92,7 @@ func TestRunLogin(t *testing.T) {
 	if fi, _ := os.Stat(tokenFile); fi.Mode().Perm() != 0o600 {
 		t.Errorf("token file mode %v", fi.Mode().Perm())
 	}
-	for _, want := range []string{"BCDF-GHJK", "https://al.example/cli-login", "Signed in as alice", "Host agentloop--*", "--server " + ts.URL + " --host-alias %n"} {
+	for _, want := range []string{"BCDF-GHJK", "https://al.example/cli-login", "Signed in as alice", "Host agentloop--*", " ssh-proxy --server " + ts.URL + " --host-alias %n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
@@ -137,5 +137,15 @@ func TestRunLogin(t *testing.T) {
 	hc.Timeout = 100 * time.Millisecond
 	if err := runLogin(context.Background(), &out, hc, loginOptions{server: hang.URL, tokenFile: tokenFile, noSSHKey: true}, func(time.Duration) {}); err == nil {
 		t.Error("hanging server: no error")
+	}
+}
+
+func TestSelfCommand(t *testing.T) {
+	c := selfCommand()
+	if c == "agentloop" || !(filepath.IsAbs(strings.Trim(c, `"`))) {
+		t.Errorf("selfCommand = %q, want an absolute path", c)
+	}
+	if b := sshWildcardBlock(`"/a b/agentloop"`, "https://x"); !strings.Contains(b, `ProxyCommand "/a b/agentloop" ssh-proxy --server https://x --host-alias %n`) {
+		t.Errorf("block:\n%s", b)
 	}
 }

@@ -568,14 +568,14 @@ func (s *Server) routes() {
 	// Device login for `agentloop login` (#1516 B4, clilogin.go). start and
 	// poll are unauthenticated (the device code is the poller's secret);
 	// lookup and decide take a browser session only.
-	// The small agentloop client for developer machines (#1516 B4,
-	// downloads.go). Unauthenticated: the binaries are in the public image.
-	s.mux.HandleFunc("GET /downloads/agentloop/{os}/{arch}", s.handleClientDownload)
-
 	s.mux.HandleFunc("POST /api/v1/cli-login/start", s.handleCLILoginStart)
 	s.mux.HandleFunc("POST /api/v1/cli-login/poll", s.handleCLILoginPoll)
 	s.mux.HandleFunc("POST /api/v1/cli-login/lookup", s.handleCLILoginLookup)
 	s.mux.HandleFunc("POST /api/v1/cli-login/decide", s.handleCLILoginDecide)
+
+	// The small agentloop client for developer machines (#1516 B4,
+	// downloads.go). Unauthenticated: the binaries are in the public image.
+	s.mux.HandleFunc("GET /downloads/agentloop/{os}/{arch}", s.handleClientDownload)
 
 	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
