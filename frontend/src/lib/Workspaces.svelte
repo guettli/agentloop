@@ -6,6 +6,7 @@
   import { onDestroy } from "svelte";
   import { api, ApiError, type Workspace } from "./api/client";
   import SSHAccess from "./SSHAccess.svelte";
+  import { sshConfig as sshConfigFor } from "./workspaceSSH";
 
   let { repo }: { repo: string } = $props();
 
@@ -93,18 +94,7 @@
     }
   }
 
-  // sshConfig is the ~/.ssh/config block for ws. Workspace names are unique,
-  // so accept-new pins each workspace's host key under its own name.
-  function sshConfig(ws: Workspace): string {
-    return [
-      `Host ${ws.name}`,
-      `  User ${ws.sshUser ?? "<login>"}`,
-      `  ProxyCommand agentloop ssh-proxy --server ${location.origin} ${repo} ${ws.name}`,
-      `  StrictHostKeyChecking accept-new`,
-      `  UserKnownHostsFile ~/.ssh/known_hosts_agentloop`,
-      `  ServerAliveInterval 30`,
-    ].join("\n");
-  }
+  const sshConfig = (ws: Workspace) => sshConfigFor(repo, ws);
 
   function age(iso: string): string {
     const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));

@@ -303,6 +303,9 @@ type Server struct {
 	claudeAuth *claudeAuth
 	geminiAuth *geminiAuth
 
+	// takeoverMu serialises developer takeovers and handbacks (#1516 B3).
+	takeoverMu sync.Mutex
+
 	// workspaceGitTransport, when set, carries the workspace git proxy's
 	// upstream requests (tests point it at a TLS test server).
 	workspaceGitTransport http.RoundTripper

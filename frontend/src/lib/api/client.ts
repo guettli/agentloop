@@ -76,6 +76,10 @@ export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
 export type Workspace = Schemas["Workspace"];
 export type WorkspaceCreate = Schemas["WorkspaceCreate"];
+export type IssueTakeover = Schemas["IssueTakeover"];
+export type IssueTakeoverState = Schemas["IssueTakeoverState"];
+export type IssueHandbackRequest = Schemas["IssueHandbackRequest"];
+export type DevHandback = Schemas["DevHandback"];
 export type SSHKey = Schemas["SSHKey"];
 export type TokenCreated = Schemas["TokenCreated"];
 export type PromptUpdate = Schemas["PromptUpdate"];
@@ -420,6 +424,13 @@ export const api = {
 
   transition: (loop: string, n: number, to: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/transition`, { to }),
+  // Developer takeover of an issue (#1516 B3).
+  getIssueTakeover: (loop: string, n: number) =>
+    request<IssueTakeoverState>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/takeover`),
+  takeOverIssue: (loop: string, n: number) =>
+    request<IssueTakeover>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/takeover`),
+  handBackIssue: (loop: string, n: number, body: IssueHandbackRequest) =>
+    request<DevHandback>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/handback`, body),
   markUrgent: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/urgent`),
   clearUrgent: (loop: string, n: number) =>

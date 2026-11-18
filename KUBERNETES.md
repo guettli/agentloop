@@ -993,6 +993,54 @@ steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
 that needs a Secret fails the prebuild, and workers then keep building with
 envbuilder.
 
+#### Taking an issue over from the agent
+
+When the agent has finished an issue and its PR is open, **Open in IDE** on
+the issue page (`POST /api/v1/loops/{loop}/issues/{number}/takeover`) pauses
+the agent on that issue and creates a workspace for the caller with the PR
+branch checked out (#1516 B3). Work there, push to the PR branch with your
+own git credentials, then **Hand back to the agent**
+(`POST …/handback`, optional `message`, `deleteWorkspace`).
+
+- **What the hold blocks.** While the meta key `dev-hold` is set, the loop
+  starts no run on the issue and does not merge, update or retarget its PR:
+  starting a prompt, PR feedback, CI gates and CI fixes, auto-merge and
+  conflict fixes, mention answers, chat resumes and parked queues all skip
+  it, and `dispatch` refuses as a backstop. PR comments that arrive in the
+  meantime are not lost; they go to the agent with the handback.
+- **When it is offered.** Only from the state the handback can return to:
+  the issue is on a code prompt's output label with PR feedback enabled
+  (`maxPRFeedback > 0`), its code PR is open on the issue's agent branch,
+  no agent lock exists (in Kubernetes mode a lock names a Job and cannot be
+  probed, so any lock counts as a run), and it is not escalated. The web UI
+  and the loop share one process: the check and the hold write happen under
+  a per-issue mutex that `dispatch` also takes, and a dispatch in the last
+  minute counts as a run whose lock is not written yet.
+- **How the agent continues.** The handback is the meta key `dev-handback`.
+  The next PR-feedback poll of that prompt resumes the coding session (same
+  session name, so the conversation is kept) on the PR branch's current
+  head, with a prompt section naming the developer, the commit range
+  (`git log -p <takeover head>..<forge head>`) and the message, plus any PR
+  feedback that arrived. Before that run the code delta is removed from the
+  session's environment snapshot (`run-sess-<session>/session.tar.gz`), so
+  only the conversation is restored and no older agent edit is replayed
+  over the developer's commits. The prompt tells the agent to check out the
+  PR branch and push to it. The feedback budget does not hold a handback
+  back; the cost cap does. While the issue stays on that output label, no
+  next prompt starts on it before the handback is delivered. A handback
+  whose PR was merged or closed meanwhile is dropped. A takeover before
+  delivery, then a second handback, merges both.
+- **Who.** Taking over and handing back need the `act` scope. Anyone with it
+  may hand back, but only the user who took the issue over may have the
+  workspace deleted with it. The handback message goes into the agent's
+  prompt like a chat message, without the forge's username allowlist.
+- **Limits.** Unpushed work does not reach the agent. If a lane already moved
+  the issue to its in-process label when the hold was written, its dispatch
+  is refused; the PR-feedback lane moves the issue back to the output label,
+  other lanes leave it on in-process until the handback. Gemini runs do not resume their
+  session (runissue.go), so the conversation is not kept there. Workspaces
+  of loops without devcontainer mode have no checkout and no sshd.
+
 #### SSH in prebuilt images
 
 Every prebuilt image also carries an OpenSSH server for IDE workspaces

@@ -2123,6 +2123,117 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+  /api/v1/loops/{loop}/issues/{number}/takeover:
+    get:
+      operationId: getIssueTakeover
+      tags: [workspaces]
+      summary: Whether a developer has taken the issue over.
+      description: |
+        The issue's developer takeover (#1516 B3): `hold` while a developer
+        has it, `handback` while a handback waits for the agent's next run.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "200":
+          description: The takeover state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueTakeoverState"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: takeOverIssue
+      tags: [workspaces]
+      summary: Take an issue over from the agent and open its PR branch in a workspace.
+      description: |
+        Pauses the agent on the issue and creates an IDE workspace for the
+        caller with a checkout of the issue's PR branch (#1516 B3). Only
+        possible when the agent's last run ended cleanly: no run is active,
+        the issue is not on an in-process label, and its code PR is open.
+        While the developer has the issue, the loop starts no run on it and
+        does not merge, update or retarget its PR. Push to the PR branch
+        with your own credentials, then hand the issue back.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "201":
+          description: The issue is taken over; the workspace is starting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueTakeover"
+        "409":
+          description: |
+            The issue cannot be taken over now: an agent run is active, it
+            is on an in-process label, it has no open code PR, it is already
+            taken over, or the loop's workspace pool is not set up yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+  /api/v1/loops/{loop}/issues/{number}/handback:
+    post:
+      operationId: handBackIssue
+      tags: [workspaces]
+      summary: Hand a taken-over issue back to the agent.
+      description: |
+        Ends the developer's takeover (#1516 B3). The loop's next PR-feedback
+        poll resumes the agent's coding session on the PR branch's current
+        head, with a note naming the developer's commits and `message`.
+        Commits that were not pushed do not reach the agent. With
+        `deleteWorkspace` the takeover's workspace is deleted as well.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssueHandbackRequest"
+      responses:
+        "202":
+          description: Handed back; the agent continues on the loop's next tick.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DevHandback"
+        "409":
+          description: The issue is not taken over.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/repos/{name}/workspaces:
     get:
       operationId: listRepoWorkspaces
@@ -3104,6 +3215,83 @@ components:
         key:
           type: string
           description: One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`.
+    DevHold:
+      type: object
+      description: A developer's takeover of an issue (#1516 B3).
+      additionalProperties: false
+      required: [owner, branch, since]
+      properties:
+        owner:
+          type: string
+          description: User who took the issue over.
+        workspace:
+          type: string
+          description: The takeover's workspace (`Workspace.name`).
+        branch:
+          type: string
+          description: The issue's PR branch.
+        headSha:
+          type: string
+          description: Head of the PR branch when the issue was taken over.
+        since:
+          type: string
+          format: date-time
+    DevHandback:
+      type: object
+      description: A handback waiting for the agent's next run (#1516 B3).
+      additionalProperties: false
+      required: [by, at, since, branch]
+      properties:
+        by:
+          type: string
+        at:
+          type: string
+          format: date-time
+        since:
+          type: string
+          format: date-time
+          description: When the takeover began.
+        branch:
+          type: string
+        fromSha:
+          type: string
+        toSha:
+          type: string
+        message:
+          type: string
+    IssueTakeover:
+      type: object
+      description: Result of `POST .../takeover`.
+      additionalProperties: false
+      required: [hold, workspace]
+      properties:
+        hold:
+          $ref: "#/components/schemas/DevHold"
+        workspace:
+          $ref: "#/components/schemas/Workspace"
+    IssueTakeoverState:
+      type: object
+      description: Result of `GET .../takeover`; both absent when no developer has the issue.
+      additionalProperties: false
+      properties:
+        hold:
+          $ref: "#/components/schemas/DevHold"
+        handback:
+          $ref: "#/components/schemas/DevHandback"
+    IssueHandbackRequest:
+      type: object
+      description: Body of `POST .../handback`.
+      additionalProperties: false
+      properties:
+        message:
+          type: string
+          maxLength: 20000
+          description: What the agent should know or do next.
+        deleteWorkspace:
+          type: boolean
+          description: |
+            Also delete the takeover's workspace; whatever was not pushed is
+            lost. Honoured only for the user who took the issue over.
     WorkspaceCreate:
       type: object
       description: Body of `POST /api/v1/repos/{name}/workspaces`.

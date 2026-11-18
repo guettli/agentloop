@@ -1189,6 +1189,61 @@ export interface paths {
         patch: operations["updateRepoWebhook"];
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether a developer has taken the issue over.
+         * @description The issue's developer takeover (#1516 B3): `hold` while a developer
+         *     has it, `handback` while a handback waits for the agent's next run.
+         */
+        get: operations["getIssueTakeover"];
+        put?: never;
+        /**
+         * Take an issue over from the agent and open its PR branch in a workspace.
+         * @description Pauses the agent on the issue and creates an IDE workspace for the
+         *     caller with a checkout of the issue's PR branch (#1516 B3). Only
+         *     possible when the agent's last run ended cleanly: no run is active,
+         *     the issue is not on an in-process label, and its code PR is open.
+         *     While the developer has the issue, the loop starts no run on it and
+         *     does not merge, update or retarget its PR. Push to the PR branch
+         *     with your own credentials, then hand the issue back.
+         */
+        post: operations["takeOverIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/handback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hand a taken-over issue back to the agent.
+         * @description Ends the developer's takeover (#1516 B3). The loop's next PR-feedback
+         *     poll resumes the agent's coding session on the PR branch's current
+         *     head, with a note naming the developer's commits and `message`.
+         *     Commits that were not pushed do not reach the agent. With
+         *     `deleteWorkspace` the takeover's workspace is deleted as well.
+         */
+        post: operations["handBackIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}/workspaces": {
         parameters: {
             query?: never;
@@ -1698,6 +1753,54 @@ export interface components {
         SSHKeyCreate: {
             /** @description One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`. */
             key: string;
+        };
+        /** @description A developer's takeover of an issue (#1516 B3). */
+        DevHold: {
+            /** @description User who took the issue over. */
+            owner: string;
+            /** @description The takeover's workspace (`Workspace.name`). */
+            workspace?: string;
+            /** @description The issue's PR branch. */
+            branch: string;
+            /** @description Head of the PR branch when the issue was taken over. */
+            headSha?: string;
+            /** Format: date-time */
+            since: string;
+        };
+        /** @description A handback waiting for the agent's next run (#1516 B3). */
+        DevHandback: {
+            by: string;
+            /** Format: date-time */
+            at: string;
+            /**
+             * Format: date-time
+             * @description When the takeover began.
+             */
+            since: string;
+            branch: string;
+            fromSha?: string;
+            toSha?: string;
+            message?: string;
+        };
+        /** @description Result of `POST .../takeover`. */
+        IssueTakeover: {
+            hold: components["schemas"]["DevHold"];
+            workspace: components["schemas"]["Workspace"];
+        };
+        /** @description Result of `GET .../takeover`; both absent when no developer has the issue. */
+        IssueTakeoverState: {
+            hold?: components["schemas"]["DevHold"];
+            handback?: components["schemas"]["DevHandback"];
+        };
+        /** @description Body of `POST .../handback`. */
+        IssueHandbackRequest: {
+            /** @description What the agent should know or do next. */
+            message?: string;
+            /**
+             * @description Also delete the takeover's workspace; whatever was not pushed is
+             *     lost. Honoured only for the user who took the issue over.
+             */
+            deleteWorkspace?: boolean;
         };
         /** @description Body of `POST /api/v1/repos/{name}/workspaces`. */
         WorkspaceCreate: {
@@ -5715,6 +5818,117 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    getIssueTakeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The takeover state. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTakeoverState"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    takeOverIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issue is taken over; the workspace is starting. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTakeover"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /**
+             * @description The issue cannot be taken over now: an agent run is active, it
+             *     is on an in-process label, it has no open code PR, it is already
+             *     taken over, or the loop's workspace pool is not set up yet.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    handBackIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueHandbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Handed back; the agent continues on the loop's next tick. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DevHandback"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The issue is not taken over. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     listRepoWorkspaces: {
