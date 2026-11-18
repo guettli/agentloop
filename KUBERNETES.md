@@ -924,35 +924,45 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
     UserKnownHostsFile ~/.ssh/known_hosts_agentloop
     ServerAliveInterval 30
   ```
-- **One block for all workspaces (B4).** With `--host-alias %n` the proxy
-  reads repo and workspace from the host alias `agentloop--<repo>--<ws>`
+- **One block per daemon (B4, #1546).** With `--host-alias %n` the proxy
+  reads repo and workspace from the host alias `<prefix>--<repo>--<ws>`
   (`%n` is the host as given to ssh; workspace names never contain `--`, so
-  the repo is everything up to the last `--`). One wildcard block per
-  daemon then covers every workspace, including ones created later; the
-  Workspaces tab shows it under *SSH access*:
+  the repo is everything up to the last `--`). One wildcard block per daemon
+  then covers every workspace, including ones created later; *SSH access*
+  and `agentloop login` show it:
 
   ```
-  Host agentloop--*
-    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com --host-alias %n
+  Host agentloop.example.com--*
+    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com --alias-prefix agentloop.example.com --host-alias %n
     StrictHostKeyChecking accept-new
     UserKnownHostsFile ~/.ssh/known_hosts_agentloop
     ServerAliveInterval 30
   ```
 
-  A workspace's *Connect* button then shows `ssh <login>@agentloop--<repo>--<ws>`
+  A workspace's *Connect* button then shows `ssh <login>@<prefix>--<repo>--<ws>`
   and an *Open in VS Code* link,
-  `vscode://vscode-remote/ssh-remote+<login>@agentloop--<repo>--<ws>/data/workspace`,
+  `vscode://vscode-remote/ssh-remote+<login>@<prefix>--<repo>--<ws>/data/workspace`,
   which Microsoft's Remote-SSH opens without any per-workspace config. The
   link only names a host; it carries no token and changes no file.
+  - **Prefix.** By default the host of the daemon's public origin (the first
+    https `--origins` entry), lowercase, with a non-default port as
+    `-<port>` (`localhost-8080`), so several daemons get distinct prefixes
+    without configuration. `--ssh-alias-prefix` (`AGENTLOOP_SSH_ALIAS_PREFIX`)
+    sets a shorter one (`acme`); long aliases can push a `ControlPath` with
+    `%h` past the 104-byte socket limit. Allowed: `a-z 0-9 . -`, no `--`
+    (else prefix `acme` would be a prefix of `acme--foo`, and `Host acme--*`
+    would catch the other daemon's aliases); an origin host with `--`
+    (punycode) needs the flag. The SPA reads it from
+    `GET /api/v1/server-info` (public); `agentloop login` gets it with the
+    login and warns when `~/.ssh/config` already sends the prefix elsewhere
+    (`ssh -G`). Blocks name `--alias-prefix` explicitly; the flag's default
+    stays `agentloop`, so blocks from before #1546 keep working.
   - Only lowercase repo names get an alias: VS Code lowercases the host of a
     `vscode-remote` URI, and repo names are case-sensitive. Other names of
     letters, digits, `.`, `_` and `-` get the per-workspace block below (its
     host is the workspace name) and a link to that host. Names with other
     characters get no SSH instructions: nothing quotes a `ProxyCommand` the
     same way for `/bin/sh` and Windows OpenSSH.
-  - The Web UI always uses the prefix `agentloop`. Someone using two daemons
-    can set `--alias-prefix` and a matching `Host` pattern by hand for the
-    second one; the links in its UI then do not apply.
 - **Client download.** The image carries a small `agentloop` (only `login`,
   `ssh-proxy`, `version`; about 7 MB, `cmd/agentloop-client`) for linux,
   darwin and windows on amd64 and arm64, built in the Dockerfile's `clients`
@@ -973,7 +983,7 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   for that user, adds the machine's public key (the first of
   `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, `id_rsa.pub`, or `--ssh-key`) to the
   user's keys, and hands the token to the CLI, which writes
-  `~/.config/agentloop/token` (0600) and prints the wildcard block.
+  `~/.config/agentloop/tokens/<server>` (0600) and prints the daemon's block.
   - The code is typed, never part of a link: a prefilled link would let
     whoever started a login get it approved by sending the link to a
     signed-in user. The page shows the computer's name, where the login was
@@ -993,9 +1003,17 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   - The CLI talks https only (plain http to localhost), sends only a parsed
     OpenSSH public key, and gives up on a server that does not answer within
     30 seconds.
-- **Client.** `agentloop ssh-proxy` reads the token from `--token-file`,
-  `$AGENTLOOP_TOKEN`, or `~/.config/agentloop/token` (an IDE often starts `ssh`
-  without the shell's environment). The Web UI mints a 90-day `ssh` token.
+- **Client.** `agentloop ssh-proxy` reads the token for `--server` and never
+  one of another server (#1546): `--token-file`, else
+  `~/.config/agentloop/tokens/<host>[_<port>]` (what `agentloop login`
+  writes; an IDE often starts `ssh` without the shell's environment), else
+  `$AGENTLOOP_TOKEN` only when `$AGENTLOOP_SERVER` is the same server. The
+  old single file `~/.config/agentloop/token` is no longer read; run
+  `agentloop login` once. The file is named after the host in `--server`;
+  the hand-made-token command in *SSH access* uses the browser's host, so
+  log in with the same URL the browser uses (an internal URL or a
+  non-ASCII host spelled differently gives another file name). The Web UI can also mint a 90-day `ssh` token by
+  hand.
 - **Network.** Nothing limits port 2222 to the daemon yet: anything that can
   reach a workspace Pod (other Pods, agent workers included) can reach its
   sshd, which accepts only the owner's keys. A NetworkPolicy in the daemon's

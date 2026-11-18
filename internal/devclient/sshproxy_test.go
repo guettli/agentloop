@@ -33,7 +33,10 @@ func TestRunSSHProxy(t *testing.T) {
 		_, _ = io.Copy(conn, conn)
 	}))
 	t.Cleanup(ts.Close)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv(EnvToken, "tok-123")
+	t.Setenv(EnvServer, ts.URL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -67,31 +70,71 @@ func TestRunSSHProxy(t *testing.T) {
 	}
 }
 
+func TestTokenName(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Agentloop.Example.com":      "agentloop.example.com",
+		"https://agentloop.example.com/":     "agentloop.example.com",
+		"https://agentloop.example.com:443/": "agentloop.example.com",
+		"https://al.example.com:8443/x/y":    "al.example.com_8443",
+		"http://localhost:8080":              "localhost_8080",
+		"http://localhost:80":                "localhost",
+		"http://[::1]:8080":                  "__1_8080",
+	} {
+		if got, err := tokenName(in); got != want || err != nil {
+			t.Errorf("%s: %q %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"", "ftp://x", "agentloop.example.com"} {
+		if got, err := tokenName(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad, got)
+		}
+	}
+}
+
+// A token is only ever sent to the server it belongs to (#1546).
 func TestSSHProxyToken(t *testing.T) {
-	t.Setenv(EnvToken, "")
+	const a, b = "https://a.example.com", "https://b.example.com:8443"
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", home)
-	if _, err := sshProxyToken(""); err == nil || !strings.Contains(err.Error(), "agentloop/token") {
+	t.Setenv(EnvToken, "")
+	t.Setenv(EnvServer, "")
+	if _, err := sshProxyToken(a, ""); err == nil || !strings.Contains(err.Error(), "agentloop login --server "+a) {
 		t.Errorf("no token: %v", err)
 	}
-	dir := filepath.Join(home, ".config")
-	if err := os.MkdirAll(filepath.Join(dir, "agentloop"), 0o700); err != nil {
+	// The legacy single file is not used: it may belong to another server.
+	legacy := filepath.Join(home, ".config", "agentloop", "token")
+	_ = os.MkdirAll(filepath.Dir(legacy), 0o700)
+	_ = os.WriteFile(legacy, []byte("legacy"), 0o600)
+	if tok, err := sshProxyToken(a, ""); err == nil || !strings.Contains(err.Error(), "no longer read") {
+		t.Errorf("legacy file: %q %v", tok, err)
+	}
+	fa, _ := serverTokenFile(a)
+	if err := writeTokenFile(fa, "token-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "agentloop", "token"), []byte("from-file\n"), 0o600); err != nil {
-		t.Fatal(err)
+	if tok, err := sshProxyToken(a+"/", ""); tok != "token-a" || err != nil {
+		t.Errorf("a: %q %v", tok, err)
 	}
-	if tok, err := sshProxyToken(""); tok != "from-file" || err != nil {
-		t.Errorf("file: %q %v", tok, err)
+	if tok, err := sshProxyToken(b, ""); err == nil {
+		t.Errorf("b got a's token: %q", tok)
 	}
-	t.Setenv(EnvToken, "from-env")
-	if tok, _ := sshProxyToken(""); tok != "from-env" {
-		t.Errorf("env: %q", tok)
+	// $AGENTLOOP_TOKEN only for the server $AGENTLOOP_SERVER names.
+	t.Setenv(EnvToken, "env-token")
+	t.Setenv(EnvServer, a)
+	if tok, err := sshProxyToken(b, ""); tok == "env-token" || err == nil || !strings.Contains(err.Error(), "is ignored") {
+		t.Errorf("env token for another server: %q %v", tok, err)
+	}
+	if tok, _ := sshProxyToken(a, ""); tok != "token-a" {
+		t.Errorf("a's file must win over env: %q", tok)
+	}
+	t.Setenv(EnvServer, b)
+	if tok, _ := sshProxyToken(b, ""); tok != "env-token" {
+		t.Errorf("env for b: %q", tok)
 	}
 	explicit := filepath.Join(t.TempDir(), "t")
 	_ = os.WriteFile(explicit, []byte("explicit"), 0o600)
-	if tok, _ := sshProxyToken(explicit); tok != "explicit" {
+	if tok, _ := sshProxyToken(a, explicit); tok != "explicit" {
 		t.Errorf("--token-file: %q", tok)
 	}
 }

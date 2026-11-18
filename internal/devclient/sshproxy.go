@@ -56,10 +56,11 @@ func NewSSHProxyCmd() *cobra.Command {
 		Long: "Opens the daemon's SSH tunnel to a workspace and relays stdin and stdout,\n" +
 			"for use as an OpenSSH ProxyCommand. The Web UI's Workspaces tab shows the\n" +
 			"matching ~/.ssh/config block.\n\n" +
-			"With --host-alias %n, one `Host agentloop--*` block serves every workspace:\n" +
-			"the alias agentloop--<repo>--<workspace> names the target.\n\n" +
-			"Needs an API token of the workspace's owner with the `ssh` scope, from\n" +
-			"$" + EnvToken + " or the token file (default ~/.config/agentloop/token).",
+			"With --host-alias %n, one `Host <prefix>--*` block per server serves every\n" +
+			"workspace: the alias <prefix>--<repo>--<workspace> names the target.\n\n" +
+			"Needs an API token of the workspace's owner with the `ssh` scope: --token-file,\n" +
+			"else ~/.config/agentloop/tokens/<server> (written by agentloop login), else\n" +
+			"$" + EnvToken + " when $" + EnvServer + " is the same server.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if opts.hostAlias != "" {
 				return cobra.NoArgs(cmd, args)
@@ -83,7 +84,7 @@ func NewSSHProxyCmd() *cobra.Command {
 	f.StringVar(&opts.server, "server", os.Getenv(EnvServer),
 		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+EnvServer)
 	f.StringVar(&opts.tokenFile, "token-file", "",
-		"file holding the API token; default: $"+EnvToken+", else ~/.config/agentloop/token")
+		"file holding the API token; default: ~/.config/agentloop/tokens/<server>")
 	f.StringVar(&opts.hostAlias, "host-alias", "",
 		"ssh host alias <prefix>--<repo>--<workspace> naming the target (pass %n), instead of the two arguments")
 	f.StringVar(&opts.aliasPrefix, "alias-prefix", defaultSSHAliasPrefix,
@@ -106,35 +107,81 @@ func parseSSHHostAlias(alias, prefix string) (repo, workspace string, err error)
 	return rest[:i], rest[i+2:], nil
 }
 
-// sshProxyToken finds the API token: --token-file, then $AGENTLOOP_TOKEN,
-// then ~/.config/agentloop/token. ssh started by an IDE often lacks the
-// shell's environment, hence the file.
-func sshProxyToken(tokenFile string) (string, error) {
-	if tokenFile == "" {
-		if t := strings.TrimSpace(os.Getenv(EnvToken)); t != "" {
-			return t, nil
-		}
-		f, err := defaultTokenFile()
-		if err != nil {
-			return "", fmt.Errorf("no token: set $%s or pass --token-file", EnvToken)
-		}
-		tokenFile = f
+// sshProxyToken finds the API token for server (#1546), never one that
+// belongs to another server: --token-file, then the server's own file
+// ~/.config/agentloop/tokens/<server> (`agentloop login` writes it), then
+// $AGENTLOOP_TOKEN only when $AGENTLOOP_SERVER names the same server. ssh
+// started by an IDE often lacks the shell's environment, hence the file.
+func sshProxyToken(server, tokenFile string) (string, error) {
+	if tokenFile != "" {
+		return readTokenFile(tokenFile)
 	}
-	b, err := os.ReadFile(tokenFile)
+	f, err := serverTokenFile(server)
 	if err != nil {
-		return "", fmt.Errorf("no token: set $%s or write it to %s (%w)", EnvToken, tokenFile, err)
+		return "", err
+	}
+	if _, statErr := os.Stat(f); statErr == nil {
+		return readTokenFile(f)
+	}
+	var notes []string
+	if t := strings.TrimSpace(os.Getenv(EnvToken)); t != "" {
+		if envName, err := tokenName(os.Getenv(EnvServer)); err == nil {
+			if name, _ := tokenName(server); name == envName {
+				return t, nil
+			}
+		}
+		notes = append(notes, fmt.Sprintf("$%s is ignored: it is used only when $%s names this server", EnvToken, EnvServer))
+	}
+	if legacy := filepath.Join(filepath.Dir(filepath.Dir(f)), "token"); fileExists(legacy) {
+		notes = append(notes, legacy+" is no longer read (a token per server now)")
+	}
+	msg := fmt.Sprintf("no token for %s: run agentloop login --server %s (or pass --token-file)", server, server)
+	if len(notes) > 0 {
+		msg += "; " + strings.Join(notes, "; ")
+	}
+	return "", errors.New(msg)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func readTokenFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read token: %w", err)
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" {
-		return "", fmt.Errorf("token file %s is empty", tokenFile)
+		return "", fmt.Errorf("token file %s is empty", path)
 	}
 	return t, nil
 }
 
-// defaultTokenFile is ~/.config/agentloop/token, on every OS
-// (os.UserConfigDir would be ~/Library/... on macOS), so the path the Web UI
-// shows works everywhere. `agentloop login` writes it.
-func defaultTokenFile() (string, error) {
+// tokenName is the file name of a server's token: the host, lowercase, with
+// a non-default port as _<port>; path, trailing slash and IPv6 brackets do
+// not matter, and nothing in it is illegal on Windows.
+func tokenName(server string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(server))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return "", fmt.Errorf("--server must be an http(s) URL, got %q", server)
+	}
+	name := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && port != defaultPort[u.Scheme] {
+		name += "_" + port
+	}
+	return strings.ReplaceAll(name, ":", "_"), nil
+}
+
+// serverTokenFile is ~/.config/agentloop/tokens/<tokenName>, on every OS
+// (os.UserConfigDir would be ~/Library/... on macOS), so the path is the
+// same everywhere.
+func serverTokenFile(server string) (string, error) {
+	name, err := tokenName(server)
+	if err != nil {
+		return "", err
+	}
 	dir := os.Getenv("XDG_CONFIG_HOME")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -143,7 +190,7 @@ func defaultTokenFile() (string, error) {
 		}
 		dir = filepath.Join(home, ".config")
 	}
-	return filepath.Join(dir, "agentloop", "token"), nil
+	return filepath.Join(dir, "agentloop", "tokens", name), nil
 }
 
 func sshTunnelURL(server, repo, workspace string) (string, error) {
@@ -162,7 +209,7 @@ func runSSHProxy(ctx context.Context, in io.Reader, out io.Writer, repo, workspa
 	if err != nil {
 		return err
 	}
-	token, err := sshProxyToken(opts.tokenFile)
+	token, err := sshProxyToken(opts.server, opts.tokenFile)
 	if err != nil {
 		return err
 	}
@@ -209,3 +256,6 @@ func sshProxyDialError(resp *http.Response, err error) error {
 	}
 	return fmt.Errorf("ssh tunnel refused (%d): %s", resp.StatusCode, msg)
 }
+
+// defaultPort is the port a URL may omit, per scheme.
+var defaultPort = map[string]string{"https": "443", "http": "80"}

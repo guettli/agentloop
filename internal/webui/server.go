@@ -50,6 +50,11 @@ type Config struct {
 	// RPDisplayName is shown by the platform's passkey UI.
 	RPDisplayName string
 
+	// SSHAliasPrefix overrides the prefix of ssh host aliases
+	// (<prefix>--<repo>--<workspace>); empty derives it from the public
+	// origin (sshprefix.go, #1546).
+	SSHAliasPrefix string
+
 	// ClientsDir holds the agentloop client binaries served at
 	// /downloads/agentloop/<os>/<arch> (#1516 B4); empty means
 	// defaultClientsDir, where the container image puts them.
@@ -327,6 +332,11 @@ type Server struct {
 
 // New constructs a Server.
 func New(cfg Config) (*Server, error) {
+	if cfg.SSHAliasPrefix != "" {
+		if err := validSSHAliasPrefix(cfg.SSHAliasPrefix); err != nil {
+			return nil, fmt.Errorf("--ssh-alias-prefix: %w", err)
+		}
+	}
 	if cfg.RPID == "" {
 		return nil, fmt.Errorf("passkey-domain is required")
 	}
@@ -568,6 +578,7 @@ func (s *Server) routes() {
 	// Device login for `agentloop login` (#1516 B4, clilogin.go). start and
 	// poll are unauthenticated (the device code is the poller's secret);
 	// lookup and decide take a browser session only.
+	s.mux.HandleFunc("GET /api/v1/server-info", s.handleServerInfo)
 	s.mux.HandleFunc("POST /api/v1/cli-login/start", s.handleCLILoginStart)
 	s.mux.HandleFunc("POST /api/v1/cli-login/poll", s.handleCLILoginPoll)
 	s.mux.HandleFunc("POST /api/v1/cli-login/lookup", s.handleCLILoginLookup)
