@@ -49,6 +49,12 @@ func (f *fakeDaemonAPI) handler(t *testing.T) http.Handler {
 			status = http.StatusNotFound // not there yet: Ensure then creates it
 		}
 		w.WriteHeader(status)
+		if status == http.StatusOK {
+			// A created object, as the API server returns it: the warm pool's
+			// owner reference needs the template's UID.
+			_, _ = w.Write([]byte(`{"metadata":{"uid":"uid-1"}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"kind":"Status","code":` + strconv.Itoa(status) + `}`))
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
