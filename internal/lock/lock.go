@@ -41,10 +41,11 @@ type Info struct {
 }
 
 // Running reports whether a present lock stands for a run in flight (#1537).
-// A lock with a PID (local mode) runs while that process is Live. A lock
-// without one is the Kubernetes dispatcher's (lock.Info{Match: jobName}): the
-// worker is a Pod elsewhere, /proc cannot see it, and the dispatcher removes
-// the lock when the Job ends, so its presence means running.
+// Agent locks come from the Kubernetes dispatcher (lock.Info{Match: jobName},
+// no PID): the worker is a Pod elsewhere and /proc cannot see it, so presence
+// means running; the loop removes the lock when the Job ends (finish, or
+// sweepDeadLocks for issues finish no longer visits). A lock with a PID (from
+// a local process) runs while that process is Live.
 func Running(info Info) bool {
 	if info.PID <= 0 {
 		return true

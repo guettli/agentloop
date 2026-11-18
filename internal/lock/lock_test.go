@@ -118,8 +118,8 @@ func TestRunning(t *testing.T) {
 	if Running(Info{PID: 999999999, Match: "x"}) {
 		t.Error("dead PID running")
 	}
-	self := Info{PID: os.Getpid(), Match: "lock.test"}
-	if Live(self) && !Running(self) {
+	self := Info{PID: os.Getpid(), Match: filepath.Base(os.Args[0])}
+	if !Running(self) {
 		t.Error("live process not running")
 	}
 }

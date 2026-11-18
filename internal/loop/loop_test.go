@@ -8805,3 +8805,40 @@ func TestWatchdogEscalatesWoundDownWorkerThatCannotBeStopped(t *testing.T) {
 		t.Fatalf("the hung note must say the stop failed, comments = %q", f.comments[1])
 	}
 }
+
+// TestSweepDeadLocks: a lock whose worker is gone and whose issue finish will
+// never visit (closed, deleted, in-process label gone) is removed (#1537);
+// one on an in-process, NeedSupervisor or recent lock is left alone.
+func TestSweepDeadLocks(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed")
+	// 2: deleted (absent from the fake)
+	f.add(3, "guettli", "open")                         // in-process label removed
+	f.add(4, "guettli", "open", "loop/plan-in-process") // finish's job
+	f.add(5, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
+	f.add(6, "guettli", "open") // dead but recent
+	r := newRunner(t, f, "")
+	old := r.now().Add(-deadLockGrace - time.Minute)
+	for n := 1; n <= 6; n++ {
+		if err := lock.Write(r.lockPath(n), lock.Info{PID: 999999999, Match: "gone"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = r.store(n).Set(promptKey, "plan")
+		if n != 6 {
+			if err := os.Chtimes(r.lockPath(n), old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := r.sweepDeadLocks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for n, wantLock := range map[int]bool{1: false, 2: false, 3: false, 4: true, 5: true, 6: true} {
+		if _, ok, _ := lock.Read(r.lockPath(n)); ok != wantLock {
+			t.Errorf("issue %d: lock present=%v, want %v", n, ok, wantLock)
+		}
+	}
+	if v, ok, _ := r.store(1).Get(promptKey); ok {
+		t.Errorf("issue 1: prompt meta kept: %q", v)
+	}
+}
