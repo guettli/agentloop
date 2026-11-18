@@ -133,12 +133,12 @@ func TestWorkspaceGitProxy(t *testing.T) {
 	}
 
 	refused := map[string]string{
-		"no token":         "",
-		"garbage":          "abc",
-		"other repo":       s.mintWorkspaceGitToken("other", now),
-		"tampered expiry":  "9999999999." + strings.SplitN(token, ".", 2)[1],
-		"expired":          s.mintWorkspaceGitToken("demo", now.Add(-2*workspaceGitTokenTTL)),
-		"expires now":      s.mintWorkspaceGitToken("demo", now.Add(-workspaceGitTokenTTL)),
+		"no token":        "",
+		"garbage":         "abc",
+		"other repo":      s.mintWorkspaceGitToken("other", now),
+		"tampered expiry": "9999999999." + strings.SplitN(token, ".", 2)[1],
+		"expired":         s.mintWorkspaceGitToken("demo", now.Add(-2*workspaceGitTokenTTL)),
+		"expires now":     s.mintWorkspaceGitToken("demo", now.Add(-workspaceGitTokenTTL)),
 	}
 	for name, tok := range refused {
 		req := httptest.NewRequest(http.MethodGet, workspaceGitPrefix+"demo/info/refs?service=git-upload-pack", nil)
