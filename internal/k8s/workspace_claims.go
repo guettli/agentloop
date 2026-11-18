@@ -64,11 +64,20 @@ type nameRef struct {
 	Name string `json:"name"`
 }
 
-func buildWorkspacePool(namespace, loopName string) *sandboxWarmPool {
+// buildWorkspacePool returns the loop's pool, owned by the loop's
+// SandboxTemplate (templateUID). Not a controller reference: agentloop, not
+// the template, writes the pool.
+func buildWorkspacePool(namespace, loopName, templateUID string) *sandboxWarmPool {
 	return &sandboxWarmPool{
 		APIVersion: sandboxWarmPoolAPIVersion,
 		Kind:       sandboxWarmPoolKind,
-		Metadata:   ObjectMeta{Name: WorkspacePoolName(loopName), Namespace: namespace, Labels: workspaceLabels(loopName)},
+		Metadata: ObjectMeta{
+			Name: WorkspacePoolName(loopName), Namespace: namespace, Labels: workspaceLabels(loopName),
+			OwnerReferences: []OwnerReference{{
+				APIVersion: sandboxTemplateAPIVersion, Kind: sandboxTemplateKind,
+				Name: WorkspaceTemplateName(loopName), UID: templateUID,
+			}},
+		},
 		Spec: sandboxWarmPoolSpec{
 			Replicas:           0,
 			SandboxTemplateRef: nameRef{Name: WorkspaceTemplateName(loopName)},
@@ -76,8 +85,10 @@ func buildWorkspacePool(namespace, loopName string) *sandboxWarmPool {
 	}
 }
 
-// applyWarmPool creates want, or updates the existing pool's spec and our
-// labels, keeping everything else on it (as applySandboxTemplate does).
+// applyWarmPool creates want, or updates the existing pool's spec, our labels
+// and our owner reference, keeping everything else on it (as
+// applySandboxTemplate does). A reference to an earlier template of the same
+// name is replaced; references to other owners are kept.
 func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) error {
 	collection := fmt.Sprintf(sandboxWarmPoolsPath, want.Metadata.Namespace)
 	path := collection + "/" + want.Metadata.Name
@@ -104,11 +115,35 @@ func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) e
 		labels[k] = v
 	}
 	meta["labels"] = labels
+	refs, _ := meta["ownerReferences"].([]any)
+	kept := make([]any, 0, len(refs)+len(want.Metadata.OwnerReferences))
+	for _, raw := range refs {
+		ref, _ := raw.(map[string]any)
+		if ownsSameAs(ref, want.Metadata.OwnerReferences) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	for _, ref := range want.Metadata.OwnerReferences {
+		kept = append(kept, ref)
+	}
+	meta["ownerReferences"] = kept
 	existing["spec"] = want.Spec
 	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
 		return fmt.Errorf("k8s: update SandboxWarmPool %s: %w", path, err)
 	}
 	return nil
+}
+
+// ownsSameAs reports whether a stored owner reference names the same owner
+// (kind and name) as one of ours, possibly with an older UID.
+func ownsSameAs(ref map[string]any, ours []OwnerReference) bool {
+	for _, o := range ours {
+		if ref["kind"] == o.Kind && ref["name"] == o.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // Workspace is one IDE workspace of a loop.

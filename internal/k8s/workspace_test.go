@@ -580,6 +580,7 @@ func (f *fakeSandboxTemplateAPI) handler(t *testing.T) http.HandlerFunc {
 			meta := body["metadata"].(map[string]any)
 			f.rv++
 			meta["resourceVersion"] = itoaRV(f.rv)
+			meta["uid"] = "uid-" + itoaRV(f.rv)
 			f.objects[r.URL.Path+"/"+meta["name"].(string)] = body
 			_ = json.NewEncoder(w).Encode(body)
 		case http.MethodPut:
@@ -647,6 +648,11 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	if string(poolSpec) != `{"replicas":0,"sandboxTemplateRef":{"name":"`+name+`"}}` {
 		t.Errorf("warm pool spec = %s, want no replicas and the loop's template", poolSpec)
 	}
+	tplUID := api.objects[tpl]["metadata"].(map[string]any)["uid"].(string)
+	wantOwner := `[{"apiVersion":"extensions.agents.x-k8s.io/v1beta1","kind":"SandboxTemplate","name":"` + name + `","uid":"` + tplUID + `"}]`
+	if owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"]); string(owners) != wantOwner {
+		t.Errorf("warm pool owners = %s, want the template %s", owners, wantOwner)
+	}
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("unchanged Ensure: %v", err)
@@ -675,8 +681,21 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	meta["labels"].(map[string]any)["example.com/team"] = "ide"
 	api.mu.Unlock()
 
+	// A pool from before owner references, or owned by an earlier template of
+	// the same name, gets the current template; other owners stay.
+	api.mu.Lock()
+	api.objects[pool]["metadata"].(map[string]any)["ownerReferences"] = []any{
+		map[string]any{"apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxTemplate", "name": name, "uid": "old-uid"},
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "cm-uid"},
+	}
+	api.mu.Unlock()
+
 	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
+	}
+	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
+	if want := `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},` + wantOwner[1:]; string(owners) != want {
+		t.Errorf("pool owners after restart = %s, want %s", owners, want)
 	}
 	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl, "GET " + pool, "PUT " + pool}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("after restart requests = %v, want %v", got, want)

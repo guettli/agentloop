@@ -102,12 +102,13 @@ func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTem
 type WorkspaceTemplates struct {
 	mu      sync.Mutex
 	applied map[string][sha256.Size]byte
-	pools   map[string]bool // warm pools written since start
+	uids    map[string]string // UID of each template written since start
+	pools   map[string]bool   // warm pools written since start
 }
 
 // NewWorkspaceTemplates returns an empty WorkspaceTemplates.
 func NewWorkspaceTemplates() *WorkspaceTemplates {
-	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, pools: map[string]bool{}}
+	return &WorkspaceTemplates{applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]bool{}}
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
@@ -132,19 +133,31 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	w.mu.Unlock()
 
 	if !unchanged {
-		if err := applySandboxTemplate(ctx, d.Client, want); err != nil {
+		uid, err := applySandboxTemplate(ctx, d.Client, want)
+		if err != nil {
 			return err
 		}
 		w.mu.Lock()
 		w.applied[key] = sum
+		w.uids[key] = uid
 		w.mu.Unlock()
 	}
 	// The pool workspaces are claimed from (#1516 B1), written once per
 	// daemon start and remembered on its own: its spec does not depend on the
 	// template's, and a pool that cannot be written (RBAC not yet granted)
 	// must not make every tick rewrite the template too.
+	//
+	// The pool is owned by its template, so korphan sees it as managed and
+	// Kubernetes deletes it with the template. The template is always written
+	// before the pool after a start, so its UID is known here.
 	if !poolDone {
-		if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName)); err != nil {
+		w.mu.Lock()
+		uid := w.uids[key]
+		w.mu.Unlock()
+		if uid == "" {
+			return fmt.Errorf("k8s: SandboxTemplate %s: UID unknown, cannot own the warm pool", key)
+		}
+		if err := applyWarmPool(ctx, d.Client, buildWorkspacePool(d.Namespace, d.LoopName, uid)); err != nil {
 			return err
 		}
 		w.mu.Lock()
@@ -154,30 +167,39 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	return nil
 }
 
-// applySandboxTemplate creates want, or updates the existing object to it.
+// applySandboxTemplate creates want, or updates the existing object to it, and
+// returns the stored object's UID.
 // agentloop owns the spec and its labels; everything else on the stored object
 // — annotations, finalizers, ownerReferences, labels others added, status — is
 // kept, so another controller adding a finalizer or annotation is not undone.
 // The PUT carries the stored resourceVersion, so a concurrent writer makes it
 // fail (and the next tick retry) rather than be overwritten silently.
-func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemplate) error {
+func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemplate) (string, error) {
 	collection := fmt.Sprintf(sandboxTemplatesPath, want.Metadata.Namespace)
 	path := collection + "/" + want.Metadata.Name
 
 	var existing map[string]any
 	err := client.do(ctx, http.MethodGet, path, nil, &existing)
 	if IsNotFound(err) {
-		if err := client.do(ctx, http.MethodPost, collection, want, nil); err != nil {
-			return fmt.Errorf("k8s: create SandboxTemplate %s: %w", path, err)
+		var created struct{ Metadata ObjectMeta }
+		if err := client.do(ctx, http.MethodPost, collection, want, &created); err != nil {
+			return "", fmt.Errorf("k8s: create SandboxTemplate %s: %w", path, err)
 		}
-		return nil
+		if created.Metadata.UID == "" {
+			return "", fmt.Errorf("k8s: create SandboxTemplate %s: response has no metadata.uid", path)
+		}
+		return created.Metadata.UID, nil
 	}
 	if err != nil {
-		return fmt.Errorf("k8s: get SandboxTemplate %s: %w", path, err)
+		return "", fmt.Errorf("k8s: get SandboxTemplate %s: %w", path, err)
 	}
 	meta, _ := existing["metadata"].(map[string]any)
 	if meta == nil {
-		return fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata", path)
+		return "", fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata", path)
+	}
+	uid, _ := meta["uid"].(string)
+	if uid == "" {
+		return "", fmt.Errorf("k8s: get SandboxTemplate %s: response has no metadata.uid", path)
 	}
 	labels, _ := meta["labels"].(map[string]any)
 	if labels == nil {
@@ -189,7 +211,7 @@ func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemp
 	meta["labels"] = labels
 	existing["spec"] = want.Spec
 	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
-		return fmt.Errorf("k8s: update SandboxTemplate %s: %w", path, err)
+		return "", fmt.Errorf("k8s: update SandboxTemplate %s: %w", path, err)
 	}
-	return nil
+	return uid, nil
 }
