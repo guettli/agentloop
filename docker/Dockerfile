@@ -52,6 +52,21 @@ RUN scripts/dump-changelog.sh internal/buildinfo/changelog.jsonl
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 
+# Client stage: the small agentloop (login, ssh-proxy, version) for developer
+# machines, which the daemon offers at /downloads/agentloop/<os>/<arch>
+# (#1516 B4). It does not depend on the target platform, so BuildKit builds
+# it once for a multi-arch image. About 7 MB per binary.
+FROM --platform=$BUILDPLATFORM golang:1.26 AS clients
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN set -e; for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do \
+      os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe; \
+      CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" \
+        -o /out/clients/agentloop-$os-$arch$ext ./cmd/agentloop-client; \
+    done
+
 # Runtime stage
 FROM node:22-slim
 # pre-commit is installed via pip, not apt: Debian's package is pinned to an
@@ -136,6 +151,7 @@ WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY --from=build /out/agentloop /usr/local/bin/agentloop
+COPY --from=clients /out/clients /agentloop/clients
 ENV PATH=/agentloop/node_modules/.bin:$PATH
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["agentloop"]

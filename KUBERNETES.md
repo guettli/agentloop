@@ -948,6 +948,19 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   - The Web UI always uses the prefix `agentloop`. Someone using two daemons
     can set `--alias-prefix` and a matching `Host` pattern by hand for the
     second one; the links in its UI then do not apply.
+- **Client download.** The image carries a small `agentloop` (only `login`,
+  `ssh-proxy`, `version`; about 7 MB, `cmd/agentloop-client`) for linux,
+  darwin and windows on amd64 and arm64, built in the Dockerfile's `clients`
+  stage into `/agentloop/clients`. The daemon serves it, unauthenticated, at
+  `/downloads/agentloop/<os>/<arch>` as `agentloop` (`agentloop.exe`), so a
+  developer gets a client of the daemon's own version without access to the
+  private repo. *SSH access* shows the `curl` and PowerShell commands; they
+  download next to the old binary and rename over it, since rewriting a
+  running or signed binary in place fails. `agentloop login` prints the
+  block with its own absolute path, because an IDE started from the desktop
+  often lacks `~/.local/bin` in its `PATH`. A
+  file fetched with `curl` carries no macOS quarantine flag; one downloaded
+  with a browser needs `xattr -d com.apple.quarantine agentloop`.
 - **Login.** `agentloop login --server https://agentloop.example.com` sets up
   a machine in one step, also over ssh (no local browser needed). It shows a
   code; the user opens `/cli-login` in the Web UI, types the code and

@@ -50,6 +50,11 @@ type Config struct {
 	// RPDisplayName is shown by the platform's passkey UI.
 	RPDisplayName string
 
+	// ClientsDir holds the agentloop client binaries served at
+	// /downloads/agentloop/<os>/<arch> (#1516 B4); empty means
+	// defaultClientsDir, where the container image puts them.
+	ClientsDir string
+
 	// Origins is the set of allowed browser origins (e.g.
 	// "https://agentloop.example.com", "http://localhost:8080"). Required.
 	Origins []string
@@ -567,6 +572,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/cli-login/poll", s.handleCLILoginPoll)
 	s.mux.HandleFunc("POST /api/v1/cli-login/lookup", s.handleCLILoginLookup)
 	s.mux.HandleFunc("POST /api/v1/cli-login/decide", s.handleCLILoginDecide)
+
+	// The small agentloop client for developer machines (#1516 B4,
+	// downloads.go). Unauthenticated: the binaries are in the public image.
+	s.mux.HandleFunc("GET /downloads/agentloop/{os}/{arch}", s.handleClientDownload)
 
 	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)

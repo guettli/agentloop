@@ -17,6 +17,20 @@
   let minting = $state(false);
 
   const tokenDays = 90;
+  const origin = location.origin;
+  // Download next to the old binary, then rename over it: rewriting a
+  // running or signed binary in place fails (ETXTBSY) or gets it killed
+  // (macOS code signature).
+  const installUnix =
+    `mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/agentloop.new \\\n` +
+    `  "${origin}/downloads/agentloop/$(uname -s | tr A-Z a-z)/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" \\\n` +
+    `  && chmod +x ~/.local/bin/agentloop.new && mv -f ~/.local/bin/agentloop.new ~/.local/bin/agentloop`;
+  const installWindows =
+    `$ProgressPreference = 'SilentlyContinue'\n` +
+    `$arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {'arm64'} else {'amd64'}\n` +
+    `New-Item -ItemType Directory -Force "$env:USERPROFILE\\bin" | Out-Null\n` +
+    `Invoke-WebRequest -UseBasicParsing -OutFile "$env:USERPROFILE\\bin\\agentloop.new.exe" "${origin}/downloads/agentloop/windows/$arch"\n` +
+    `Move-Item -Force "$env:USERPROFILE\\bin\\agentloop.new.exe" "$env:USERPROFILE\\bin\\agentloop.exe"`;
 
   function formatError(e: unknown): string {
     if (e instanceof ApiError) return e.message;
@@ -83,11 +97,32 @@
     Workspaces you create accept these public keys. <code>ssh</code> reaches a
     workspace through AgentLoop over HTTPS, with
     <code>agentloop ssh-proxy</code> as <code>ProxyCommand</code>. Set it up
-    once per machine (key, token, the block below); after that each ready
-    workspace's <em>Connect</em> button shows an <em>Open in VS Code</em> link
-    and the <code>ssh</code> command.
-    A key added or removed here applies to workspaces created afterwards.
+    once per machine; after that each ready workspace's <em>Connect</em>
+    button shows an <em>Open in VS Code</em> link and the <code>ssh</code>
+    command. A key added or removed here applies to workspaces created
+    afterwards.
   </p>
+
+  <h4 style="margin:0.75rem 0 0.25rem">Set up this machine</h4>
+  <ol class="setup">
+    <li>
+      Install the <code>agentloop</code> client (built with this server; <code>~/.local/bin</code> must be on your <code>PATH</code>).
+      Linux and macOS:
+      <pre class="block">{installUnix}</pre>
+      Windows (PowerShell; then put the folder on your <code>PATH</code>):
+      <pre class="block">{installWindows}</pre>
+    </li>
+    <li>
+      Sign in. It shows a code to approve on this site, stores a token and adds your SSH key:
+      <pre class="block">agentloop login --server {origin}</pre>
+    </li>
+    <li>
+      Add the block it prints to <code>~/.ssh/config</code>. It names <code>agentloop</code> by its full
+      path, because an IDE started from the desktop often has a shorter <code>PATH</code> than your shell;
+      the generic block below relies on <code>PATH</code>.
+    </li>
+  </ol>
+  <p class="muted">Or by hand: add your key and create a token below.</p>
   {#if error}<p class="error">{error}</p>{/if}
   {#if loaded && keys.length > 0}
     <table>
@@ -144,6 +179,9 @@
 </details>
 
 <style>
+  .setup li {
+    margin-bottom: 0.5rem;
+  }
   .ssh summary {
     cursor: pointer;
   }

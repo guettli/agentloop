@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+
 	// Embed the IANA time-zone database in the binary. The daemon must
 	// resolve named zones like Europe/Berlin when parsing an Anthropic
 	// weekly-limit reset ("resets Aug 24, 3pm (Europe/Berlin)", issue #1145);
@@ -25,6 +26,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/devclient"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/logging"
@@ -132,8 +134,8 @@ func newRootCmd() *cobra.Command {
 		newRepoCmd(),
 		newRetroCmd(),
 		newTriageCmd(),
-		newSSHProxyCmd(),
-		newLoginCmd(),
+		devclient.NewSSHProxyCmd(),
+		devclient.NewLoginCmd(),
 	)
 	return cmd
 }
