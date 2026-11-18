@@ -22,10 +22,19 @@ export function sshSetupConfig(): string {
   ].join("\n");
 }
 
-// sshAlias is the workspace's host alias, or null when the repo name cannot
-// be part of an ssh host name (the per-workspace block below still works).
+// sshUsableRepo: repo names that go into a ProxyCommand without quoting.
+// Nothing quotes the same way for /bin/sh and Windows OpenSSH (which runs
+// the command without a shell), so other names get no SSH instructions.
+export function sshUsableRepo(repo: string): boolean {
+  return /^[A-Za-z0-9._-]+$/.test(repo);
+}
+
+// sshAlias is the workspace's host alias, or null when the repo name does not
+// fit the wildcard block: VS Code lowercases the host of a vscode-remote URI,
+// and repo names are case-sensitive, so only lowercase names get an alias.
+// The per-workspace block below covers the rest.
 export function sshAlias(repo: string, ws: Workspace): string | null {
-  if (!/^[A-Za-z0-9._-]+$/.test(repo) || !/^[a-z0-9-]+$/.test(ws.name) || ws.name.includes("--")) return null;
+  if (!/^[a-z0-9._-]+$/.test(repo) || !/^[a-z0-9-]+$/.test(ws.name) || ws.name.includes("--")) return null;
   return `${sshAliasPrefix}--${repo}--${ws.name}`;
 }
 
@@ -36,15 +45,15 @@ export function sshTarget(repo: string, ws: Workspace): string | null {
 }
 
 // vscodeLink opens the workspace's checkout in VS Code through Remote-SSH,
-// relying on the wildcard block; the link only names a host, it changes no
+// for a host that ~/.ssh/config resolves (the wildcard block or the
+// per-workspace one); the link only names a host, it changes no
 // configuration.
-export function vscodeLink(repo: string, ws: Workspace): string | null {
-  const target = sshTarget(repo, ws);
-  return target ? `vscode://vscode-remote/ssh-remote+${target}${workspaceFolder}` : null;
+export function vscodeLink(target: string): string {
+  return `vscode://vscode-remote/ssh-remote+${target}${workspaceFolder}`;
 }
 
 // sshConfig is a ~/.ssh/config block for one workspace of repo (#1516 B2),
-// for repo names that do not fit the alias.
+// for repo names that do not fit the alias; only for sshUsableRepo names.
 export function sshConfig(repo: string, ws: Workspace): string {
   return [
     `Host ${ws.name}`,
