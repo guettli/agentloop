@@ -1,4 +1,4 @@
-package main
+package devclient
 
 import (
 	"bytes"
