@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -905,5 +906,73 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 	denyPools = false
 	if err := w.Ensure(ctx, d); err != nil {
 		t.Fatalf("Ensure once the pool may be written: %v", err)
+	}
+}
+
+func TestWorkspaceStorageApply(t *testing.T) {
+	tmpl := func(volumes ...any) *sandboxTemplate {
+		return &sandboxTemplate{Spec: sandboxTemplateSpec{PodTemplate: sandboxPodTemplate{Spec: PodSpec{"volumes": volumes}}}}
+	}
+	emptyDir := func(name string) map[string]any { return map[string]any{"name": name, "emptyDir": map[string]any{}} }
+	names := func(t *sandboxTemplate) []string {
+		var out []string
+		for _, raw := range t.Spec.PodTemplate.Spec["volumes"].([]any) {
+			out = append(out, fmt.Sprint(raw.(map[string]any)["name"]))
+		}
+		return out
+	}
+
+	// data becomes a PVC; home, bin, cache stay; the original slice is not
+	// rewritten in place.
+	orig := []any{emptyDir("home"), emptyDir("data"), emptyDir("bin")}
+	tp := tmpl(orig...)
+	WorkspaceStorage{}.apply(tp)
+	if got := strings.Join(names(tp), ","); got != "home,bin" {
+		t.Errorf("volumes %s", got)
+	}
+	if len(tp.Spec.VolumeClaimTemplates) != 1 || tp.Spec.VolumeClaimTemplates[0].Metadata.Name != "data" {
+		t.Fatalf("vcts %+v", tp.Spec.VolumeClaimTemplates)
+	}
+	spec := tp.Spec.VolumeClaimTemplates[0].Spec
+	if _, ok := spec["storageClassName"]; ok {
+		t.Error("empty class must leave storageClassName unset (cluster default)")
+	}
+	if fmt.Sprint(spec["resources"]) != "map[requests:map[storage:10Gi]]" || tp.Spec.FailedPodPolicy != "Recreate" {
+		t.Errorf("spec %v policy %q", spec, tp.Spec.FailedPodPolicy)
+	}
+	if orig[1].(map[string]any)["name"] != "data" {
+		t.Error("input slice modified")
+	}
+
+	tp = tmpl(emptyDir("data"))
+	WorkspaceStorage{Class: "liqo", DataSize: "20Gi"}.apply(tp)
+	if s := tp.Spec.VolumeClaimTemplates[0].Spec; s["storageClassName"] != "liqo" || fmt.Sprint(s["resources"]) != "map[requests:map[storage:20Gi]]" {
+		t.Errorf("class/size: %v", s)
+	}
+
+	// Disabled, a data volume that is not an emptyDir, no data volume: no PVC.
+	for name, tp := range map[string]*sandboxTemplate{
+		"disabled":  tmpl(emptyDir("data")),
+		"not empty": tmpl(map[string]any{"name": "data", "configMap": map[string]any{"name": "x"}}),
+		"no data":   tmpl(emptyDir("bin")),
+	} {
+		st := WorkspaceStorage{Disabled: name == "disabled"}
+		st.apply(tp)
+		if len(tp.Spec.VolumeClaimTemplates) != 0 || len(names(tp)) != 1 || tp.Spec.FailedPodPolicy != "Recreate" {
+			t.Errorf("%s: vcts %v volumes %v", name, tp.Spec.VolumeClaimTemplates, names(tp))
+		}
+	}
+}
+
+func TestWorkspaceStorageValidate(t *testing.T) {
+	for _, ok := range []string{"", "10Gi", "500M", "1.5Gi", "1e9", "100"} {
+		if err := (WorkspaceStorage{DataSize: ok}).Validate(); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"10G i", "10GB", "ten", "-1Gi", "10gi"} {
+		if err := (WorkspaceStorage{DataSize: bad}).Validate(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

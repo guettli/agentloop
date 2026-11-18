@@ -889,22 +889,25 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
   `act` scope (listing: `read`).
 
 - **State survives the Pod (#1551).** The workspace template turns the
-  worker template's `emptyDir` volumes `data` (the checkout,
-  `/data/workspace`) and `home` into `volumeClaimTemplates`: each workspace
-  Sandbox gets its own PVCs (`data-<workspace>`, `home-<workspace>`), owned
-  by the Sandbox and deleted with it, i.e. with the workspace. `bin` and
-  `cache` stay `emptyDir`. A new Pod of the same workspace (eviction, which
-  `failedPodPolicy: Recreate` now replaces, or a later suspend/resume) finds
-  the checkout, unpushed work included, and the home with the sshd host key:
-  `clone-repo` writes `.git/agentloop-workspace-cloned` after a complete
-  clone and skips cloning when it is there, so it never removes a checkout
-  (a clone killed halfway has no marker and is redone). Flags:
+  worker template's `emptyDir` volume `data` into a `volumeClaimTemplate`:
+  each workspace Sandbox gets its own PVC `data-<workspace>`, owned by the
+  Sandbox and deleted with it, i.e. with the workspace. `/data` holds the
+  checkout (`/data/workspace`) and, as the worker template sets
+  `HOME=/data/home`, the home with the sshd host key, shell history and
+  `~/.ssh`. `bin`, `cache` and the `home` volume (mounted at
+  `/home/agentloop`, not `$HOME`) stay `emptyDir`. A new Pod of the same
+  workspace (an eviction, which `failedPodPolicy: Recreate` now replaces,
+  also with `--workspace-ephemeral`; or a later suspend/resume) finds all of
+  it again: `clone-repo` writes `.git/agentloop-workspace-cloned` after a
+  complete clone and skips cloning when it is there, so it never removes a
+  checkout (a clone killed halfway has no marker and is redone). Flags:
   `--workspace-storage-class` (default: the cluster's default class; on the
-  guettli fleet `liqo`, which provisions on the cluster the Pod runs on,
-  virtual node or local), `--workspace-data-size` (10Gi),
-  `--workspace-home-size` (5Gi), `--workspace-ephemeral` (back to
-  `emptyDir`). A PV binds the workspace to the node it first ran on.
-  Workspaces created before this keep their `emptyDir`.
+  guettli fleet `liqo`, required for Pods on Liqo virtual nodes, which the
+  template prefers), `--workspace-data-size` (10Gi, checked at start),
+  `--workspace-ephemeral` (back to `emptyDir`). A PV binds the workspace to
+  the node it first ran on. Workspaces created before this keep their
+  `emptyDir`; the template's `volumeClaimTemplatesPolicy` stays
+  `Disallowed`, which only concerns templates a claim adds.
 
 #### SSH into a workspace
 

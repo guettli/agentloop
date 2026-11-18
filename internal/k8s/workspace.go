@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sync"
 )
 
@@ -45,7 +46,9 @@ type sandboxTemplateSpec struct {
 	FailedPodPolicy string `json:"failedPodPolicy,omitempty"`
 	// VolumeClaimTemplates give each workspace Sandbox its own PVCs, owned by
 	// the Sandbox: they survive a new Pod (suspend, eviction) and go with
-	// the workspace (#1551).
+	// the workspace (#1551). The template's volumeClaimTemplatesPolicy stays
+	// at its default Disallowed: it only governs templates a SandboxClaim
+	// adds, not the template's own (verified on agent-sandbox v1.0.8).
 	VolumeClaimTemplates []pvcTemplate `json:"volumeClaimTemplates,omitempty"`
 }
 
@@ -58,69 +61,68 @@ type pvcTemplateMeta struct {
 	Name string `json:"name"`
 }
 
-// WorkspaceStorage is where workspaces keep their checkout (/data) and home
-// across Pods (#1551). The zero value persists both on the cluster's default
-// StorageClass with the default sizes.
+// WorkspaceStorage is where workspaces keep their /data volume across Pods
+// (#1551): the checkout and, as the worker template sets HOME=/data/home,
+// the home with the sshd host key, shell history and ~/.ssh. The zero value
+// persists it on the cluster's default StorageClass with the default size.
 type WorkspaceStorage struct {
-	// Disabled keeps /data and home on emptyDir, as before #1551.
+	// Disabled keeps /data on emptyDir, as before #1551.
 	Disabled bool
-	// Class is the StorageClass of the PVCs; empty means the cluster default.
+	// Class is the StorageClass of the PVC; empty means the cluster default.
 	Class string
-	// DataSize and HomeSize are the PVC sizes; empty means 10Gi and 5Gi.
+	// DataSize is the PVC size; empty means defaultWorkspaceDataSize.
 	DataSize string
-	HomeSize string
 }
 
-// persistentWorkspaceVolumes are the template volumes a workspace keeps on a
-// PVC, with their default sizes. bin and cache stay emptyDir.
-var persistentWorkspaceVolumes = []struct{ name, defaultSize string }{
-	{"data", "10Gi"},
-	{"home", "5Gi"},
+const defaultWorkspaceDataSize = "10Gi"
+
+// quantityRe accepts Kubernetes resource quantities such as 10Gi, 500M or
+// 1e9, so a typo fails at start rather than on every template write.
+var quantityRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?([eE][0-9]+|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$`)
+
+// Validate reports a malformed size.
+func (st WorkspaceStorage) Validate() error {
+	if st.DataSize != "" && !quantityRe.MatchString(st.DataSize) {
+		return fmt.Errorf("--workspace-data-size %q is not a Kubernetes quantity (e.g. 10Gi)", st.DataSize)
+	}
+	return nil
 }
 
-// apply turns the template's emptyDir volumes data and home into PVCs of
-// the workspace's Sandbox: agent-sandbox adds a volume of the same name
-// backed by the claim, so the mounts stay as they are. A volume the
-// template does not have, or that is not an emptyDir, is left alone.
+// apply sets failedPodPolicy Recreate and turns the template's emptyDir
+// volume data into a PVC of the workspace's Sandbox: agent-sandbox adds a
+// volume of the same name backed by the claim, so every mount (clone-repo's
+// included) stays as it is. A template without an emptyDir named data is
+// left alone. bin, cache and home stay emptyDir.
 func (st WorkspaceStorage) apply(t *sandboxTemplate) {
 	t.Spec.FailedPodPolicy = "Recreate"
 	if st.Disabled {
 		return
 	}
-	volumes, _ := t.Spec.PodTemplate.Spec["volumes"].([]any)
-	for _, pv := range persistentWorkspaceVolumes {
-		size := pv.defaultSize
-		switch pv.name {
-		case "data":
-			if st.DataSize != "" {
-				size = st.DataSize
-			}
-		case "home":
-			if st.HomeSize != "" {
-				size = st.HomeSize
-			}
-		}
-		for i, raw := range volumes {
-			v, _ := raw.(map[string]any)
-			if v["name"] != pv.name {
-				continue
-			}
-			if _, ok := v["emptyDir"]; !ok {
-				break
-			}
-			volumes = append(volumes[:i], volumes[i+1:]...)
-			spec := map[string]any{
-				"accessModes": []any{"ReadWriteOnce"},
-				"resources":   map[string]any{"requests": map[string]any{"storage": size}},
-			}
-			if st.Class != "" {
-				spec["storageClassName"] = st.Class
-			}
-			t.Spec.VolumeClaimTemplates = append(t.Spec.VolumeClaimTemplates, pvcTemplate{Metadata: pvcTemplateMeta{Name: pv.name}, Spec: spec})
-			break
-		}
+	size := st.DataSize
+	if size == "" {
+		size = defaultWorkspaceDataSize
 	}
-	t.Spec.PodTemplate.Spec["volumes"] = volumes
+	volumes, _ := t.Spec.PodTemplate.Spec["volumes"].([]any)
+	for i, raw := range volumes {
+		v, _ := raw.(map[string]any)
+		if v["name"] != "data" {
+			continue
+		}
+		if _, ok := v["emptyDir"]; !ok {
+			return
+		}
+		kept := append(append([]any{}, volumes[:i]...), volumes[i+1:]...)
+		t.Spec.PodTemplate.Spec["volumes"] = kept
+		spec := map[string]any{
+			"accessModes": []any{"ReadWriteOnce"},
+			"resources":   map[string]any{"requests": map[string]any{"storage": size}},
+		}
+		if st.Class != "" {
+			spec["storageClassName"] = st.Class
+		}
+		t.Spec.VolumeClaimTemplates = append(t.Spec.VolumeClaimTemplates, pvcTemplate{Metadata: pvcTemplateMeta{Name: "data"}, Spec: spec})
+		return
+	}
 }
 
 type sandboxPodTemplate struct {
