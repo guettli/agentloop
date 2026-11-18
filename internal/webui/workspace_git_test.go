@@ -100,12 +100,12 @@ func TestWorkspaceGitProxy(t *testing.T) {
 	if err := store.UpsertRepo(context.Background(), repo); err != nil {
 		t.Fatal(err)
 	}
+	// The clock is set before the server goroutines exist (race detector).
+	now := time.Now()
+	s.SetClock(func() time.Time { return now })
 	daemon := httptest.NewServer(s)
 	t.Cleanup(daemon.Close)
 	proxyURL := daemon.URL + workspaceGitPrefix + "demo"
-
-	now := time.Now()
-	s.SetClock(func() time.Time { return now })
 	token := s.mintWorkspaceGitToken("demo", now)
 	if token == "" {
 		t.Fatal("no token with an encryption key")
