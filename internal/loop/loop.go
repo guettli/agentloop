@@ -2100,7 +2100,67 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
+	if err := r.sweepDeadLocks(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("reconcile", 0, "sweep dead locks", reset, kind)
+			return errors.Join(errs...)
+		}
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// deadLockGrace is how long a lock whose worker is gone may stay before
+// sweepDeadLocks looks at it: finish normally handles it within a tick.
+const deadLockGrace = 10 * time.Minute
+
+// sweepDeadLocks removes agent locks that nothing else will ever remove
+// (#1537): the worker is gone (Job finished or deleted), and finish will not
+// visit the issue because it is closed, deleted, or no longer carries this
+// loop's in-process label. Such a lock would otherwise show the issue as
+// running forever in the Web UI and make chat accept messages no run picks
+// up. Locks on issues finish still visits (in-process, NeedSupervisor,
+// developer hold) are left to it.
+func (r *Runner) sweepDeadLocks(ctx context.Context) error {
+	entries, err := os.ReadDir(r.IssuesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		n, ok := metaDirNumber(e.Name())
+		if !e.IsDir() || !ok {
+			continue
+		}
+		lockPath := r.lockPath(n)
+		fi, err := os.Stat(lockPath)
+		if err != nil || r.now().Sub(fi.ModTime()) < deadLockGrace {
+			continue
+		}
+		info, live, err := r.isHeldLive(lockPath)
+		if err != nil {
+			return err
+		}
+		if live || r.devHeld(n) {
+			continue
+		}
+		prompt, _, _ := r.store(n).Get(promptKey)
+		lk := liveLock{number: n, info: info, prompt: prompt}
+		issue, err := r.Tracker.GetIssue(ctx, n)
+		switch {
+		case errors.Is(err, forges.ErrNotFound):
+		case err != nil:
+			return fmt.Errorf("issue %d: %w", n, err)
+		case issue.State == "closed":
+		case hasLabel(issue, SupervisorLabel) || r.lockMatchesLabels(lk, issue):
+			continue // finish handles it (or will, once the supervisor is done)
+		}
+		slog.Info("agentloop: removing a dead agent lock nothing else would remove", "issue", n, "match", info.Match)
+		r.dropOrphan(lk)
+	}
+	return nil
 }
 
 func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[string]*config.Prompt) error {

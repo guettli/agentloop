@@ -63,7 +63,7 @@ func (d *Data) repoChatRunView(loopName, chatID string) *apiv1.RepoChatRunView {
 	// feature exists for. Only in local mode does the lock carry a PID, and a
 	// dead PID there is a stale lock the sweep has not yet reaped, so treat that
 	// (and only that) as idle.
-	if info.PID > 0 && !lock.Live(info) {
+	if !lock.Running(info) {
 		return nil
 	}
 	// The lock is live, so a run is in flight. Resolve its run dir via the same
