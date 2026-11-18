@@ -15,6 +15,7 @@ export type Route =
   | { name: "loop-health"; loop: string }
   | { name: "stats-runs" }
   | { name: "changelog" }
+  | { name: "cli-login" }
   | { name: "repos" }
   | { name: "repo"; repo: string }
   | { name: "repo-chat"; repo: string; chatId?: string }
@@ -38,6 +39,9 @@ function parse(pathname: string): Route {
   }
   if (parts[0] === "changelog") {
     return { name: "changelog" };
+  }
+  if (parts[0] === "cli-login") {
+    return { name: "cli-login" };
   }
   if (parts[0] === "repos" && !parts[1]) {
     return { name: "repos" };

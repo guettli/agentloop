@@ -948,6 +948,24 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   - The Web UI always uses the prefix `agentloop`. Someone using two daemons
     can set `--alias-prefix` and a matching `Host` pattern by hand for the
     second one; the links in its UI then do not apply.
+- **Login.** `agentloop login --server https://agentloop.example.com` sets up
+  a machine in one step, also over ssh (no local browser needed). It shows a
+  code; the user opens `/cli-login` in the Web UI, types the code and
+  approves. The daemon then mints a token with only the `ssh` scope (90 days)
+  for that user, adds the machine's public key (the first of
+  `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, `id_rsa.pub`, or `--ssh-key`) to the
+  user's keys, and hands the token to the CLI, which writes
+  `~/.config/agentloop/token` (0600) and prints the wildcard block.
+  - The code is typed, never part of a link: a prefilled link would let
+    whoever started a login get it approved by sending the link to a
+    signed-in user. The page shows the computer's name, where the login was
+    started from and the key fingerprint, and warns before approving.
+  - Approval needs a browser session; a token cannot approve logins.
+  - `start` and `poll` (`/api/v1/cli-login/…`) are unauthenticated; the
+    device code (32 random bytes, kept only as a hash) is the poller's
+    secret, and the token is handed out once. Pending logins live in memory
+    for 10 minutes, at most 200 at a time (more get 429); a daemon restart
+    drops them.
 - **Client.** `agentloop ssh-proxy` reads the token from `--token-file`,
   `$AGENTLOOP_TOKEN`, or `~/.config/agentloop/token` (an IDE often starts `ssh`
   without the shell's environment). The Web UI mints a 90-day `ssh` token.

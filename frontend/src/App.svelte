@@ -22,6 +22,7 @@
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
   import Reconnect from "./routes/Reconnect.svelte";
   import Changelog from "./routes/Changelog.svelte";
+  import CLILogin from "./routes/CLILogin.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
   import NewIssue from "./routes/NewIssue.svelte";
@@ -171,6 +172,8 @@
     <StatsRuns />
   {:else if $route.name === "changelog"}
     <Changelog />
+  {:else if $route.name === "cli-login"}
+    <CLILogin />
   {:else if $route.name === "repos"}
     <ReposList />
   {:else if $route.name === "repo"}

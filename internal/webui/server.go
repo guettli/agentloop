@@ -306,6 +306,9 @@ type Server struct {
 	// takeoverMu serialises developer takeovers and handbacks (#1516 B3).
 	takeoverMu sync.Mutex
 
+	// cliLogins holds the device logins of `agentloop login` (#1516 B4).
+	cliLogins *cliLogins
+
 	// workspaceGitTransport, when set, carries the workspace git proxy's
 	// upstream requests (tests point it at a TLS test server).
 	workspaceGitTransport http.RoundTripper
@@ -352,7 +355,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ListForgeRepos == nil {
 		cfg.ListForgeRepos = defaultForgeRepoLister
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth()}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth(), cliLogins: newCLILogins()}
 	s.routes()
 	return s, nil
 }
@@ -557,6 +560,14 @@ func (s *Server) routes() {
 	// pty session that does not fit the CRUD spec surface. Authenticated
 	// per-handler (operator only). Registered before mountAPIv1 so these exact
 	// paths are owned here and never collide with the generated surface.
+	// Device login for `agentloop login` (#1516 B4, clilogin.go). start and
+	// poll are unauthenticated (the device code is the poller's secret);
+	// lookup and decide take a browser session only.
+	s.mux.HandleFunc("POST /api/v1/cli-login/start", s.handleCLILoginStart)
+	s.mux.HandleFunc("POST /api/v1/cli-login/poll", s.handleCLILoginPoll)
+	s.mux.HandleFunc("POST /api/v1/cli-login/lookup", s.handleCLILoginLookup)
+	s.mux.HandleFunc("POST /api/v1/cli-login/decide", s.handleCLILoginDecide)
+
 	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
@@ -673,6 +684,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /loops/{loop}/health", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /stats/runs", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /changelog", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /cli-login", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos/{name}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos/{name}/chat", s.handleSPAIndex)

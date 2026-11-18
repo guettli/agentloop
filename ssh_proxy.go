@@ -114,17 +114,11 @@ func sshProxyToken(tokenFile string) (string, error) {
 		if t := strings.TrimSpace(os.Getenv(envRepoToken)); t != "" {
 			return t, nil
 		}
-		// ~/.config on every OS (os.UserConfigDir would be ~/Library/... on
-		// macOS), so the path the Web UI shows works everywhere.
-		dir := os.Getenv("XDG_CONFIG_HOME")
-		if dir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", fmt.Errorf("no token: set $%s or pass --token-file", envRepoToken)
-			}
-			dir = filepath.Join(home, ".config")
+		f, err := defaultTokenFile()
+		if err != nil {
+			return "", fmt.Errorf("no token: set $%s or pass --token-file", envRepoToken)
 		}
-		tokenFile = filepath.Join(dir, "agentloop", "token")
+		tokenFile = f
 	}
 	b, err := os.ReadFile(tokenFile)
 	if err != nil {
@@ -135,6 +129,21 @@ func sshProxyToken(tokenFile string) (string, error) {
 		return "", fmt.Errorf("token file %s is empty", tokenFile)
 	}
 	return t, nil
+}
+
+// defaultTokenFile is ~/.config/agentloop/token, on every OS
+// (os.UserConfigDir would be ~/Library/... on macOS), so the path the Web UI
+// shows works everywhere. `agentloop login` writes it.
+func defaultTokenFile() (string, error) {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "agentloop", "token"), nil
 }
 
 func sshTunnelURL(server, repo, workspace string) (string, error) {

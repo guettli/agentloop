@@ -68,7 +68,7 @@ Bearer tokens carry one or more scopes:
 | `read`   | every `GET` under `/api/v1`                                            |
 | `act`    | additionally, every mutating endpoint (`POST`/`DELETE`/…)               |
 | `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
-| `ssh`    | the SSH tunnel to the token owner's IDE workspaces (`agentloop ssh-proxy`) |
+| `ssh`    | the SSH tunnel to the token owner's IDE workspaces (`agentloop ssh-proxy`; `agentloop login` mints one) |
 
 `config` exists for automation that should edit loop configuration and nothing
 else. `act` still gates 28 endpoints, three of which escalate — it mints successor tokens,
