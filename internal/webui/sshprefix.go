@@ -7,8 +7,6 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-
-	"github.com/guettli/agentloop/internal/buildinfo"
 )
 
 // sshAliasPrefixRe: what a host alias prefix may contain (#1546). Lowercase,
@@ -69,8 +67,9 @@ func (s *Server) sshAliasPrefix() (string, error) {
 	return p, nil
 }
 
+// serverInfo is public: only what a client needs, no version (no
+// fingerprinting).
 type serverInfo struct {
-	Version        string `json:"version"`
 	SSHAliasPrefix string `json:"sshAliasPrefix,omitempty"`
 	// SSHAliasError says why there is no prefix (then the Web UI shows
 	// per-workspace ssh blocks only).
@@ -78,7 +77,7 @@ type serverInfo struct {
 }
 
 func (s *Server) serverInfo() serverInfo {
-	info := serverInfo{Version: buildinfo.Get().Version}
+	var info serverInfo
 	if p, err := s.sshAliasPrefix(); err != nil {
 		info.SSHAliasError = err.Error()
 	} else {

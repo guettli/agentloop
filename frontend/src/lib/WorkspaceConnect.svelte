@@ -11,11 +11,21 @@
   let { repo, ws }: { repo: string; ws: Workspace } = $props();
 
   onMount(loadServerInfo);
-  const prefix = $derived($serverInfo?.sshAliasPrefix);
+  const prefix = $derived($serverInfo.state === "ok" ? $serverInfo.info.sshAliasPrefix : undefined);
   const target = $derived(sshTarget(prefix, repo, ws));
+  // Why there is no shared-block target, for the fallback's explanation.
+  const noAliasReason = $derived(
+    $serverInfo.state === "error"
+      ? `the server's ssh settings could not be loaded (${$serverInfo.error})`
+      : $serverInfo.state === "ok" && !$serverInfo.info.sshAliasPrefix
+        ? `this server has no shared block (${$serverInfo.info.sshAliasError ?? "no prefix"})`
+        : "this repo's name does not fit the shared block",
+  );
 </script>
 
-{#if target}
+{#if $serverInfo.state === "loading"}
+  <p class="muted">Loading…</p>
+{:else if target}
   <p style="margin:0.25rem 0">
     <a class="button primary" href={vscodeLink(target)}>Open in VS Code</a>
   </p>
@@ -38,7 +48,7 @@
       access); replace <code>&lt;login&gt;</code>.
     </p>
   {/if}
-  <p>Add to <code>~/.ssh/config</code> (this repo's name does not fit the shared block):</p>
+  <p>Add to <code>~/.ssh/config</code> ({noAliasReason}):</p>
   <pre class="block">{sshConfig(repo, ws)}</pre>
   {#if ws.sshUser}
     <p style="margin:0.25rem 0">

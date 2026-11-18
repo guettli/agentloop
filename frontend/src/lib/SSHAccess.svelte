@@ -179,11 +179,19 @@
     ones created later. It needs the <code>agentloop</code> binary on your
     <code>PATH</code>.
   </p>
-  {#if $serverInfo?.sshAliasPrefix}
-    <pre class="block">{sshSetupConfig($serverInfo.sshAliasPrefix)}</pre>
-  {:else if $serverInfo?.sshAliasError}
+  {#if $serverInfo.state === "loading"}
+    <p class="muted">Loading…</p>
+  {:else if $serverInfo.state === "error"}
     <p class="error">
-      No shared block: {$serverInfo.sshAliasError}. Each workspace's <em>Connect</em> shows a block of its own.
+      Could not load the server's ssh settings: {$serverInfo.error}.
+      <button type="button" onclick={() => loadServerInfo(true)}>Retry</button>
+    </p>
+  {:else if $serverInfo.info.sshAliasPrefix}
+    <pre class="block">{sshSetupConfig($serverInfo.info.sshAliasPrefix)}</pre>
+  {:else}
+    <p class="error">
+      No shared block: {$serverInfo.info.sshAliasError ?? "no prefix"}. Each workspace's <em>Connect</em> shows a
+      block of its own.
     </p>
   {/if}
 </details>

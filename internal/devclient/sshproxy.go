@@ -123,14 +123,28 @@ func sshProxyToken(server, tokenFile string) (string, error) {
 	if _, statErr := os.Stat(f); statErr == nil {
 		return readTokenFile(f)
 	}
+	var notes []string
 	if t := strings.TrimSpace(os.Getenv(EnvToken)); t != "" {
 		if envName, err := tokenName(os.Getenv(EnvServer)); err == nil {
 			if name, _ := tokenName(server); name == envName {
 				return t, nil
 			}
 		}
+		notes = append(notes, fmt.Sprintf("$%s is ignored: it is used only when $%s names this server", EnvToken, EnvServer))
 	}
-	return "", fmt.Errorf("no token for %s: run agentloop login --server %s (or pass --token-file)", server, server)
+	if legacy := filepath.Join(filepath.Dir(filepath.Dir(f)), "token"); fileExists(legacy) {
+		notes = append(notes, legacy+" is no longer read (a token per server now)")
+	}
+	msg := fmt.Sprintf("no token for %s: run agentloop login --server %s (or pass --token-file)", server, server)
+	if len(notes) > 0 {
+		msg += "; " + strings.Join(notes, "; ")
+	}
+	return "", errors.New(msg)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 func readTokenFile(path string) (string, error) {

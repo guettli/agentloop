@@ -43,29 +43,46 @@ func sshBlockState(ctx context.Context, prefix, server string) (sshBlock, string
 	if err != nil {
 		return sshBlockNone, ""
 	}
+	var proxyCommand, proxyJump string
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		key, val, _ := strings.Cut(sc.Text(), " ")
-		if key != "proxycommand" {
-			continue
+		switch key {
+		case "proxycommand":
+			proxyCommand = val
+		case "proxyjump":
+			proxyJump = val
 		}
-		if val == "none" || val == "" {
-			return sshBlockNone, ""
-		}
-		f := strings.Fields(val)
-		if containsSeq(f, "--server", strings.TrimRight(server, "/")) && containsSeq(f, "--alias-prefix", prefix) {
-			return sshBlockPresent, ""
-		}
-		return sshBlockOther, val
 	}
-	return sshBlockNone, ""
+	// ssh lets ProxyJump win over a later ProxyCommand.
+	if proxyJump != "" && proxyJump != "none" {
+		return sshBlockOther, "ProxyJump " + proxyJump
+	}
+	if proxyCommand == "" || proxyCommand == "none" {
+		return sshBlockNone, ""
+	}
+	f := strings.Fields(proxyCommand)
+	want, _ := tokenName(server)
+	got, _ := tokenName(flagValue(f, "--server"))
+	gotPrefix := flagValue(f, "--alias-prefix")
+	if gotPrefix == "" {
+		gotPrefix = defaultSSHAliasPrefix // a block from before #1546
+	}
+	if want != "" && got == want && gotPrefix == prefix {
+		return sshBlockPresent, ""
+	}
+	return sshBlockOther, proxyCommand
 }
 
-func containsSeq(f []string, flag, value string) bool {
-	for i := 0; i+1 < len(f); i++ {
-		if f[i] == flag && strings.TrimRight(f[i+1], "/") == value {
-			return true
+// flagValue finds --flag value or --flag=value in a split command line.
+func flagValue(f []string, flag string) string {
+	for i, a := range f {
+		if a == flag && i+1 < len(f) {
+			return f[i+1]
+		}
+		if v, ok := strings.CutPrefix(a, flag+"="); ok {
+			return v
 		}
 	}
-	return false
+	return ""
 }

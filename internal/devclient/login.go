@@ -134,6 +134,13 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 		return fmt.Errorf("--server %s: use https; plain http is only allowed for localhost", opts.server)
 	}
 	tokenFile := opts.tokenFile
+	if tokenFile != "" {
+		// ssh starts the ProxyCommand in any directory: the block needs an
+		// absolute path.
+		if tokenFile, err = filepath.Abs(tokenFile); err != nil {
+			return err
+		}
+	}
 	if tokenFile == "" {
 		if tokenFile, err = serverTokenFile(base.String()); err != nil {
 			return fmt.Errorf("token file: pass --token-file (%w)", err)
@@ -218,7 +225,14 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	} else if !validAliasPrefix(prefix) {
 		return fmt.Errorf("server sent an invalid ssh alias prefix %q", printable(prefix))
 	}
-	block := sshWildcardBlock(selfCommand(), base.String(), prefix, opts.tokenFile)
+	blockTokenFile := ""
+	if opts.tokenFile != "" {
+		blockTokenFile = tokenFile
+		if !tokenFileFitsBlock(tokenFile) {
+			_, _ = fmt.Fprintf(out, "\nWarning: the token file path %s has a space, quote or %%; the block cannot name it, so add --token-file to its ProxyCommand by hand (quoted, %% doubled).\n", tokenFile)
+		}
+	}
+	block := sshWildcardBlock(selfCommand(), base.String(), prefix, blockTokenFile)
 	switch state, other := sshBlockState(ctx, prefix, base.String()); state {
 	case sshBlockPresent:
 		_, _ = fmt.Fprintf(out, "\n~/.ssh/config already has the block for %s--*.\n", prefix)
@@ -300,7 +314,7 @@ func selfCommand() string {
 // default.
 func sshWildcardBlock(command, server, prefix, tokenFile string) string {
 	extra := ""
-	if tokenFile != "" && !strings.ContainsAny(tokenFile, " \t\"%") {
+	if tokenFile != "" && tokenFileFitsBlock(tokenFile) {
 		extra = " --token-file " + tokenFile
 	}
 	return "Host " + prefix + "--*\n" +
@@ -309,6 +323,8 @@ func sshWildcardBlock(command, server, prefix, tokenFile string) string {
 		"  UserKnownHostsFile ~/.ssh/known_hosts_agentloop\n" +
 		"  ServerAliveInterval 30\n"
 }
+
+func tokenFileFitsBlock(p string) bool { return !strings.ContainsAny(p, " \t\"'%") }
 
 // writeTokenFile replaces the token file atomically, readable only by the
 // user.

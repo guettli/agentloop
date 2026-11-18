@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,7 @@ func TestServerInfo(t *testing.T) {
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/server-info", nil))
 	var info serverInfo
 	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || rec.Code != http.StatusOK ||
-		info.SSHAliasPrefix != "al.example.com" || info.Version == "" {
+		info.SSHAliasPrefix != "al.example.com" || strings.Contains(rec.Body.String(), "version") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	s.cfg.SSHAliasPrefix = "bad--prefix"

@@ -153,3 +153,37 @@ func TestSelfCommand(t *testing.T) {
 		t.Errorf("block:\n%s", b)
 	}
 }
+
+// A relative --token-file goes into the block as an absolute path, and an
+// existing block for another server is reported.
+func TestRunLoginRelativeTokenFileAndOtherBlock(t *testing.T) {
+	orig := sshG
+	t.Cleanup(func() { sshG = orig })
+	sshG = func(context.Context, string) (string, error) {
+		return "proxycommand agentloop ssh-proxy --server https://other.example --alias-prefix al.example --host-alias %n\n", nil
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/cli-login/start" {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"deviceCode":"d","userCode":"BCDF-GHJK","verificationUrl":"x","expiresIn":60,"interval":1,"sshAliasPrefix":"al.example"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"approved","token":"t","user":"alice"}`))
+	}))
+	t.Cleanup(ts.Close)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	var out bytes.Buffer
+	if err := runLogin(context.Background(), &out, ts.Client(), loginOptions{server: ts.URL, tokenFile: "rel/token", noSSHKey: true}, func(time.Duration) {}); err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(dir, "rel", "token")
+	if b, _ := os.ReadFile(abs); string(b) != "t\n" {
+		t.Errorf("token file %q", b)
+	}
+	for _, want := range []string{"--token-file " + abs + " ", "Warning: ~/.ssh/config already sends al.example--", "https://other.example"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+}

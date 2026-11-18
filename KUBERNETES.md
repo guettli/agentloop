@@ -1004,7 +1004,10 @@ ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo
   writes; an IDE often starts `ssh` without the shell's environment), else
   `$AGENTLOOP_TOKEN` only when `$AGENTLOOP_SERVER` is the same server. The
   old single file `~/.config/agentloop/token` is no longer read; run
-  `agentloop login` once. The Web UI can also mint a 90-day `ssh` token by
+  `agentloop login` once. The file is named after the host in `--server`;
+  the hand-made-token command in *SSH access* uses the browser's host, so
+  log in with the same URL the browser uses (an internal URL or a
+  non-ASCII host spelled differently gives another file name). The Web UI can also mint a 90-day `ssh` token by
   hand.
 - **Network.** Nothing limits port 2222 to the daemon yet: anything that can
   reach a workspace Pod (other Pods, agent workers included) can reach its

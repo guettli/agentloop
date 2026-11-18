@@ -23,7 +23,7 @@ func TestTwoDaemonBlocks(t *testing.T) {
 	}
 	for alias, server := range map[string]string{
 		"vscode@agentloop.example.com--sharedinbox--ws-sharedinbox-1a2b3c": "https://agentloop.example.com",
-		"dev@acme--Repo--ws-repo-000001":                                   "http://localhost:8080",
+		"dev@acme--repo--ws-repo-000001":                                   "http://localhost:8080",
 	} {
 		out, err := exec.Command("ssh", "-G", "-F", cfg, alias).Output()
 		if err != nil {
@@ -35,7 +35,7 @@ func TestTwoDaemonBlocks(t *testing.T) {
 				pc = v
 			}
 		}
-		if !containsSeq(strings.Fields(pc), "--server", server) {
+		if flagValue(strings.Fields(pc), "--server") != server {
 			t.Errorf("%s: proxycommand %q, want --server %s", alias, pc, server)
 		}
 	}
@@ -48,15 +48,24 @@ func TestSSHBlockState(t *testing.T) {
 		out  string
 		want sshBlock
 	}{
-		"none":    {"user x\nproxycommand none\n", sshBlockNone},
-		"absent":  {"user x\n", sshBlockNone},
-		"present": {"proxycommand /bin/agentloop ssh-proxy --server https://a.example --alias-prefix a.example --host-alias %n\n", sshBlockPresent},
-		"other":   {"proxycommand agentloop ssh-proxy --server https://evil.example --alias-prefix a.example --host-alias %n\n", sshBlockOther},
-		"broad":   {"proxycommand nc -X connect -x proxy:3128 %h %p\n", sshBlockOther},
+		"none":         {"user x\nproxycommand none\n", sshBlockNone},
+		"absent":       {"user x\n", sshBlockNone},
+		"present":      {"proxycommand /bin/agentloop ssh-proxy --server https://a.example --alias-prefix a.example --host-alias %n\n", sshBlockPresent},
+		"other":        {"proxycommand agentloop ssh-proxy --server https://evil.example --alias-prefix a.example --host-alias %n\n", sshBlockOther},
+		"broad":        {"proxycommand nc -X connect -x proxy:3128 %h %p\n", sshBlockOther},
+		"equals, case": {"proxycommand agentloop ssh-proxy --server=https://A.example --alias-prefix=a.example --host-alias %n\n", sshBlockPresent},
+		"jump":         {"proxycommand none\nproxyjump bastion\n", sshBlockOther},
 	} {
 		sshG = func(context.Context, string) (string, error) { return tc.out, nil }
 		if got, _ := sshBlockState(context.Background(), "a.example", "https://a.example/"); got != tc.want {
 			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
+	}
+	// A block from before #1546 has no --alias-prefix: it means agentloop.
+	sshG = func(context.Context, string) (string, error) {
+		return "proxycommand agentloop ssh-proxy --server https://a.example --host-alias %n\n", nil
+	}
+	if got, _ := sshBlockState(context.Background(), "agentloop", "https://a.example"); got != sshBlockPresent {
+		t.Errorf("old block: %v", got)
 	}
 }

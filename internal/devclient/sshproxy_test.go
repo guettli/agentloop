@@ -106,8 +106,8 @@ func TestSSHProxyToken(t *testing.T) {
 	legacy := filepath.Join(home, ".config", "agentloop", "token")
 	_ = os.MkdirAll(filepath.Dir(legacy), 0o700)
 	_ = os.WriteFile(legacy, []byte("legacy"), 0o600)
-	if tok, err := sshProxyToken(a, ""); err == nil {
-		t.Errorf("legacy file used: %q", tok)
+	if tok, err := sshProxyToken(a, ""); err == nil || !strings.Contains(err.Error(), "no longer read") {
+		t.Errorf("legacy file: %q %v", tok, err)
 	}
 	fa, _ := serverTokenFile(a)
 	if err := writeTokenFile(fa, "token-a"); err != nil {
@@ -122,8 +122,8 @@ func TestSSHProxyToken(t *testing.T) {
 	// $AGENTLOOP_TOKEN only for the server $AGENTLOOP_SERVER names.
 	t.Setenv(EnvToken, "env-token")
 	t.Setenv(EnvServer, a)
-	if tok, _ := sshProxyToken(b, ""); tok == "env-token" {
-		t.Error("env token sent to another server")
+	if tok, err := sshProxyToken(b, ""); tok == "env-token" || err == nil || !strings.Contains(err.Error(), "is ignored") {
+		t.Errorf("env token for another server: %q %v", tok, err)
 	}
 	if tok, _ := sshProxyToken(a, ""); tok != "token-a" {
 		t.Errorf("a's file must win over env: %q", tok)

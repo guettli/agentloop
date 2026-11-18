@@ -332,6 +332,11 @@ type Server struct {
 
 // New constructs a Server.
 func New(cfg Config) (*Server, error) {
+	if cfg.SSHAliasPrefix != "" {
+		if err := validSSHAliasPrefix(cfg.SSHAliasPrefix); err != nil {
+			return nil, fmt.Errorf("--ssh-alias-prefix: %w", err)
+		}
+	}
 	if cfg.RPID == "" {
 		return nil, fmt.Errorf("passkey-domain is required")
 	}
