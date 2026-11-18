@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // Gemini CLI (the agent acpx launches for `agent: gemini` via `gemini --acp`)
@@ -306,8 +308,7 @@ func parseEnvLine(line string) (string, string, bool) {
 // handleGeminiAuthStatus (GET /api/v1/gemini-auth) reports whether a Gemini API
 // key is stored, so the SPA can show the reconnect banner and page.
 func (s *Server) handleGeminiAuthStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeRead); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.geminiAuth.Status())
@@ -316,8 +317,7 @@ func (s *Server) handleGeminiAuthStatus(w http.ResponseWriter, r *http.Request) 
 // handleGeminiAuthKey (POST /api/v1/gemini-auth/key) stores a pasted API key
 // and returns the refreshed status.
 func (s *Server) handleGeminiAuthKey(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeAct); !ok {
 		return
 	}
 	var req struct {
@@ -342,8 +342,7 @@ func (s *Server) handleGeminiAuthKey(w http.ResponseWriter, r *http.Request) {
 // handleGeminiAuthDisconnect (POST /api/v1/gemini-auth/disconnect) removes the
 // stored API key.
 func (s *Server) handleGeminiAuthDisconnect(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeAct); !ok {
 		return
 	}
 	st, err := s.geminiAuth.Disconnect()

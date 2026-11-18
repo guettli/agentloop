@@ -120,6 +120,23 @@ func (s *Server) authenticatedPrincipal(r *http.Request) (*principal, bool) {
 	return nil, false
 }
 
+// requireScope authenticates a request on a hand-registered route, which the
+// generated apiAuth middleware does not cover (#1532): 401 without a
+// principal, 403 for a bearer token without scope (a browser session passes,
+// as in apiAuth). It writes the error and returns false.
+func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, scope string) (*principal, bool) {
+	p, ok := s.authenticatedPrincipal(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	if !p.viaCookie && !p.hasScope(scope) {
+		writeJSONError(w, http.StatusForbidden, fmt.Sprintf("token is missing required scope %q", scope))
+		return nil, false
+	}
+	return p, true
+}
+
 // authenticatedUser is the legacy username-only shim — used by handlers that
 // only need the caller's name. New code should prefer authenticatedPrincipal
 // so scope information stays on the call path.

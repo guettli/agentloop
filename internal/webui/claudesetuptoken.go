@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // The long-lived `claude setup-token` credential: a second way to authenticate
@@ -283,6 +284,12 @@ func (s *Server) setupTokenEntryAllowed(w http.ResponseWriter, r *http.Request) 
 		slog.Warn("rejected an unauthenticated setup-token request", "component", "webui", "subsystem", "claude-auth",
 			"method", r.Method, "path", r.URL.Path)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	// act, also for the GET routes: the captures can contain a credential.
+	if _, ok := s.requireScope(w, r, store.TokenScopeAct); !ok {
+		slog.Warn("rejected a setup-token request without act scope", "component", "webui", "subsystem", "claude-auth",
+			"method", r.Method, "path", r.URL.Path)
 		return false
 	}
 	if !claudeSetupTokenEnabled() {
