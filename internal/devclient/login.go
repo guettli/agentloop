@@ -40,8 +40,9 @@ func NewLoginCmd() *cobra.Command {
 		Short: "Get an SSH token for IDE workspaces (approve in the Web UI)",
 		Long: "Starts a login on the AgentLoop server and shows a code. Open the URL it\n" +
 			"prints, sign in, type the code and approve. The CLI then stores a token\n" +
-			"with the ssh scope in ~/.config/agentloop/token (used by ssh-proxy) and\n" +
-			"the server adds your SSH public key to your keys.",
+			"with the ssh scope in ~/.config/agentloop/tokens/<server> (used by\n" +
+			"ssh-proxy), the server adds your SSH public key to your keys, and the CLI\n" +
+			"prints the server's ~/.ssh/config block.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -53,7 +54,7 @@ func NewLoginCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&opts.server, "server", os.Getenv(EnvServer),
 		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+EnvServer)
-	f.StringVar(&opts.tokenFile, "token-file", "", "where to write the token; default ~/.config/agentloop/token")
+	f.StringVar(&opts.tokenFile, "token-file", "", "where to write the token; default ~/.config/agentloop/tokens/<server>")
 	f.StringVar(&opts.sshKey, "ssh-key", "",
 		"public key to add to your keys; default: the first of ~/.ssh/id_ed25519.pub, id_ecdsa.pub, id_rsa.pub")
 	f.BoolVar(&opts.noSSHKey, "no-ssh-key", false, "do not send a public key")
@@ -81,6 +82,7 @@ type loginStart struct {
 	VerificationURL string `json:"verificationUrl"`
 	ExpiresIn       int    `json:"expiresIn"`
 	Interval        int    `json:"interval"`
+	SSHAliasPrefix  string `json:"sshAliasPrefix"`
 }
 
 type loginPoll struct {
@@ -132,9 +134,16 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 		return fmt.Errorf("--server %s: use https; plain http is only allowed for localhost", opts.server)
 	}
 	tokenFile := opts.tokenFile
+	if tokenFile != "" {
+		// ssh starts the ProxyCommand in any directory: the block needs an
+		// absolute path.
+		if tokenFile, err = filepath.Abs(tokenFile); err != nil {
+			return err
+		}
+	}
 	if tokenFile == "" {
-		if tokenFile, err = defaultTokenFile(); err != nil {
-			return fmt.Errorf("no home directory: pass --token-file (%w)", err)
+		if tokenFile, err = serverTokenFile(base.String()); err != nil {
+			return fmt.Errorf("token file: pass --token-file (%w)", err)
 		}
 	}
 	var publicKey string
@@ -208,10 +217,32 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	case poll.KeyProblem != "":
 		_, _ = fmt.Fprintf(out, "SSH key: %s.\n", printable(poll.KeyProblem))
 	}
-	if os.Getenv(EnvToken) != "" && opts.tokenFile == "" {
-		_, _ = fmt.Fprintf(out, "\nNote: $%s is set; agentloop ssh-proxy prefers it over the token file. Unset it, or pass --token-file %s to ssh-proxy.\n", EnvToken, tokenFile)
+	prefix := start.SSHAliasPrefix
+	if prefix == "" {
+		// A daemon from before #1546, or one without a usable prefix.
+		prefix = defaultSSHAliasPrefix
+		_, _ = fmt.Fprintf(out, "\nThe server sent no ssh alias prefix; using %q.\n", prefix)
+	} else if !validAliasPrefix(prefix) {
+		return fmt.Errorf("server sent an invalid ssh alias prefix %q", printable(prefix))
 	}
-	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(selfCommand(), base.String()))
+	blockTokenFile := ""
+	if opts.tokenFile != "" {
+		blockTokenFile = tokenFile
+		if !tokenFileFitsBlock(tokenFile) {
+			_, _ = fmt.Fprintf(out, "\nWarning: the token file path %s has a space, quote or %%; the block cannot name it, so add --token-file to its ProxyCommand by hand (quoted, %% doubled).\n", tokenFile)
+		}
+	}
+	block := sshWildcardBlock(selfCommand(), base.String(), prefix, blockTokenFile)
+	switch state, other := sshBlockState(ctx, prefix, base.String()); state {
+	case sshBlockPresent:
+		_, _ = fmt.Fprintf(out, "\n~/.ssh/config already has the block for %s--*.\n", prefix)
+	case sshBlockOther:
+		_, _ = fmt.Fprintf(out, "\nWarning: ~/.ssh/config already sends %s--… elsewhere:\n  ProxyCommand %s\n"+
+			"ssh uses the first matching block: put the block below before it, or remove the old one.\n\n%s\n",
+			prefix, printable(other), block)
+	default:
+		_, _ = fmt.Fprintf(out, "\nAdd this block to ~/.ssh/config:\n\n%s\n", block)
+	}
 	return nil
 }
 
@@ -278,14 +309,22 @@ func selfCommand() string {
 }
 
 // sshWildcardBlock is the ~/.ssh/config block for every workspace of server,
-// the one the Web UI shows, with command naming the agentloop binary.
-func sshWildcardBlock(command, server string) string {
-	return "Host " + defaultSSHAliasPrefix + "--*\n" +
-		"  ProxyCommand " + command + " ssh-proxy --server " + server + " --host-alias %n\n" +
+// the one the Web UI shows, with command naming the agentloop binary. The
+// prefix is always explicit, so the block does not depend on ssh-proxy's
+// default.
+func sshWildcardBlock(command, server, prefix, tokenFile string) string {
+	extra := ""
+	if tokenFile != "" && tokenFileFitsBlock(tokenFile) {
+		extra = " --token-file " + tokenFile
+	}
+	return "Host " + prefix + "--*\n" +
+		"  ProxyCommand " + command + " ssh-proxy --server " + server + " --alias-prefix " + prefix + extra + " --host-alias %n\n" +
 		"  StrictHostKeyChecking accept-new\n" +
 		"  UserKnownHostsFile ~/.ssh/known_hosts_agentloop\n" +
 		"  ServerAliveInterval 30\n"
 }
+
+func tokenFileFitsBlock(p string) bool { return !strings.ContainsAny(p, " \t\"'%") }
 
 // writeTokenFile replaces the token file atomically, readable only by the
 // user.

@@ -4,7 +4,8 @@
   // workspaces keep the keys they started with.
   import { onMount } from "svelte";
   import { api, ApiError, type SSHKey } from "./api/client";
-  import { sshSetupConfig } from "./workspaceSSH";
+  import { loadServerInfo, serverInfo } from "./serverInfo";
+  import { sshSetupConfig, tokenFileName } from "./workspaceSSH";
 
   let { onKeysChanged }: { onKeysChanged?: (n: number) => void } = $props();
 
@@ -88,7 +89,10 @@
     }
   }
 
-  onMount(() => void load());
+  onMount(() => {
+    void load();
+    loadServerInfo();
+  });
 </script>
 
 <details class="card ssh">
@@ -164,7 +168,7 @@
       Save it on your machine without putting it into your shell history: run
       the command below, paste the token, press Enter and then Ctrl-D.
     </p>
-    <pre class="block">mkdir -p ~/.config/agentloop && (umask 077 && cat &gt; ~/.config/agentloop/token)</pre>
+    <pre class="block">mkdir -p ~/.config/agentloop/tokens && (umask 077 && cat &gt; ~/.config/agentloop/tokens/{tokenFileName()})</pre>
   {:else}
     <button type="button" onclick={mint} disabled={minting}>{minting ? "Creating…" : "Create token"}</button>
   {/if}
@@ -175,7 +179,21 @@
     ones created later. It needs the <code>agentloop</code> binary on your
     <code>PATH</code>.
   </p>
-  <pre class="block">{sshSetupConfig()}</pre>
+  {#if $serverInfo.state === "loading"}
+    <p class="muted">Loading…</p>
+  {:else if $serverInfo.state === "error"}
+    <p class="error">
+      Could not load the server's ssh settings: {$serverInfo.error}.
+      <button type="button" onclick={() => loadServerInfo(true)}>Retry</button>
+    </p>
+  {:else if $serverInfo.info.sshAliasPrefix}
+    <pre class="block">{sshSetupConfig($serverInfo.info.sshAliasPrefix)}</pre>
+  {:else}
+    <p class="error">
+      No shared block: {$serverInfo.info.sshAliasError ?? "no prefix"}. Each workspace's <em>Connect</em> shows a
+      block of its own.
+    </p>
+  {/if}
 </details>
 
 <style>

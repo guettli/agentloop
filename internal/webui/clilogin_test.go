@@ -45,7 +45,7 @@ func TestCLILoginFlow(t *testing.T) {
 		t.Fatalf("start: %d %v", code, start)
 	}
 	device, user := start["deviceCode"].(string), start["userCode"].(string)
-	if len(device) < 40 || len(user) != 9 || !strings.HasSuffix(start["verificationUrl"].(string), "/cli-login") {
+	if len(device) < 40 || len(user) != 9 || !strings.HasSuffix(start["verificationUrl"].(string), "/cli-login") || start["sshAliasPrefix"] == "" {
 		t.Fatalf("start: %v", start)
 	}
 

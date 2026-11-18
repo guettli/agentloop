@@ -155,6 +155,9 @@ type cliLoginStartResponse struct {
 	VerificationURL string `json:"verificationUrl"`
 	ExpiresIn       int    `json:"expiresIn"`
 	Interval        int    `json:"interval"`
+	// SSHAliasPrefix is the daemon's prefix for the ~/.ssh/config block the
+	// CLI prints; empty when the daemon has none (sshprefix.go).
+	SSHAliasPrefix string `json:"sshAliasPrefix,omitempty"`
 }
 
 // handleCLILoginStart (POST /api/v1/cli-login/start, unauthenticated) opens a
@@ -233,6 +236,7 @@ func (s *Server) handleCLILoginStart(w http.ResponseWriter, r *http.Request) {
 		VerificationURL: s.cliLoginURL(r),
 		ExpiresIn:       int(cliLoginTTL / time.Second),
 		Interval:        int(cliLoginInterval / time.Second),
+		SSHAliasPrefix:  s.serverInfo().SSHAliasPrefix,
 	})
 }
 
