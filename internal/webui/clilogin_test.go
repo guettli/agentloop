@@ -152,7 +152,7 @@ func TestCLILoginStartValidation(t *testing.T) {
 			t.Errorf("%s: %d", name, c)
 		}
 	}
-	for i := 0; i < cliLoginMaxPerSource; i++ {
+	for i := range cliLoginMaxPerSource {
 		if c, _ := cliLoginDo(t, s, "/api/v1/cli-login/start", map[string]string{"client": "x"}, nil); c != http.StatusCreated {
 			t.Fatalf("start %d: %d", i, c)
 		}
