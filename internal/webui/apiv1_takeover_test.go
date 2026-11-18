@@ -208,3 +208,22 @@ func TestAgentRunPresent(t *testing.T) {
 	}
 	check("local lock with a dead PID", false)
 }
+
+// A chat message during a Kubernetes run is folded into the run, not refused
+// as idle (#1537): the lock has no PID.
+func TestChatIsIdleKubernetesLock(t *testing.T) {
+	dir := t.TempDir()
+	if err := lock.Write(filepath.Join(dir, "agent.lock"), lock.Info{Match: "agentloop-demo-issue-5-run-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if idle, err := chatIsIdle(dir, "demo", 5, nil); err != nil || idle {
+		t.Errorf("idle=%v err=%v, want busy", idle, err)
+	}
+	if err := lock.Write(filepath.Join(dir, "agent.lock"), lock.Info{PID: 999999999, Match: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale local lock, no prompt: idle.
+	if idle, err := chatIsIdle(dir, "demo", 5, nil); err != nil || !idle {
+		t.Errorf("stale lock: idle=%v err=%v, want idle", idle, err)
+	}
+}

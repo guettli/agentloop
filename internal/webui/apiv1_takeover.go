@@ -225,10 +225,7 @@ func agentRunPresent(metaDir string) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	if info.PID > 0 && !lock.Live(info) {
-		return false, nil
-	}
-	return true, nil
+	return lock.Running(info), nil
 }
 
 // takeoverPR returns the issue's open code PR, or why there is none.
