@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -516,6 +517,8 @@ func TestWorkspaceTemplateGolden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// As Ensure writes it: data and home on PVCs (#1551).
+			WorkspaceStorage{Class: "liqo"}.apply(tmpl)
 			got, err := json.MarshalIndent(tmpl, "", "  ")
 			if err != nil {
 				t.Fatal(err)
@@ -636,7 +639,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	tpl := path + "/" + name
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
@@ -691,7 +694,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	}
 	api.mu.Unlock()
 
-	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+	if err := NewWorkspaceTemplates(WorkspaceStorage{}).Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
 	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
@@ -735,7 +738,7 @@ func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
 	tpl := path + "/" + WorkspaceTemplateName("acme")
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
@@ -797,7 +800,7 @@ func TestWorkspaceTemplatesEnsureReportsAPIError(t *testing.T) {
 		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	if err := w.Ensure(context.Background(), d); err == nil {
 		t.Fatal("expected the 403 to be returned")
 	}
@@ -886,7 +889,7 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{})
 	ctx := context.Background()
 	if err := w.Ensure(ctx, d); err == nil {
 		t.Fatal("Ensure without pool RBAC: want an error")
@@ -903,5 +906,73 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 	denyPools = false
 	if err := w.Ensure(ctx, d); err != nil {
 		t.Fatalf("Ensure once the pool may be written: %v", err)
+	}
+}
+
+func TestWorkspaceStorageApply(t *testing.T) {
+	tmpl := func(volumes ...any) *sandboxTemplate {
+		return &sandboxTemplate{Spec: sandboxTemplateSpec{PodTemplate: sandboxPodTemplate{Spec: PodSpec{"volumes": volumes}}}}
+	}
+	emptyDir := func(name string) map[string]any { return map[string]any{"name": name, "emptyDir": map[string]any{}} }
+	names := func(t *sandboxTemplate) []string {
+		var out []string
+		for _, raw := range t.Spec.PodTemplate.Spec["volumes"].([]any) {
+			out = append(out, fmt.Sprint(raw.(map[string]any)["name"]))
+		}
+		return out
+	}
+
+	// data becomes a PVC; home, bin, cache stay; the original slice is not
+	// rewritten in place.
+	orig := []any{emptyDir("home"), emptyDir("data"), emptyDir("bin")}
+	tp := tmpl(orig...)
+	WorkspaceStorage{}.apply(tp)
+	if got := strings.Join(names(tp), ","); got != "home,bin" {
+		t.Errorf("volumes %s", got)
+	}
+	if len(tp.Spec.VolumeClaimTemplates) != 1 || tp.Spec.VolumeClaimTemplates[0].Metadata.Name != "data" {
+		t.Fatalf("vcts %+v", tp.Spec.VolumeClaimTemplates)
+	}
+	spec := tp.Spec.VolumeClaimTemplates[0].Spec
+	if _, ok := spec["storageClassName"]; ok {
+		t.Error("empty class must leave storageClassName unset (cluster default)")
+	}
+	if fmt.Sprint(spec["resources"]) != "map[requests:map[storage:10Gi]]" || tp.Spec.FailedPodPolicy != "Recreate" {
+		t.Errorf("spec %v policy %q", spec, tp.Spec.FailedPodPolicy)
+	}
+	if orig[1].(map[string]any)["name"] != "data" {
+		t.Error("input slice modified")
+	}
+
+	tp = tmpl(emptyDir("data"))
+	WorkspaceStorage{Class: "liqo", DataSize: "20Gi"}.apply(tp)
+	if s := tp.Spec.VolumeClaimTemplates[0].Spec; s["storageClassName"] != "liqo" || fmt.Sprint(s["resources"]) != "map[requests:map[storage:20Gi]]" {
+		t.Errorf("class/size: %v", s)
+	}
+
+	// Disabled, a data volume that is not an emptyDir, no data volume: no PVC.
+	for name, tp := range map[string]*sandboxTemplate{
+		"disabled":  tmpl(emptyDir("data")),
+		"not empty": tmpl(map[string]any{"name": "data", "configMap": map[string]any{"name": "x"}}),
+		"no data":   tmpl(emptyDir("bin")),
+	} {
+		st := WorkspaceStorage{Disabled: name == "disabled"}
+		st.apply(tp)
+		if len(tp.Spec.VolumeClaimTemplates) != 0 || len(names(tp)) != 1 || tp.Spec.FailedPodPolicy != "Recreate" {
+			t.Errorf("%s: vcts %v volumes %v", name, tp.Spec.VolumeClaimTemplates, names(tp))
+		}
+	}
+}
+
+func TestWorkspaceStorageValidate(t *testing.T) {
+	for _, ok := range []string{"", "10Gi", "500M", "1.5Gi", "1e9", "100"} {
+		if err := (WorkspaceStorage{DataSize: ok}).Validate(); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"10G i", "10GB", "ten", "-1Gi", "10gi"} {
+		if err := (WorkspaceStorage{DataSize: bad}).Validate(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

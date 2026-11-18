@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -334,7 +335,7 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 		{"feature/x", "--branch|feature/x|"},
 		{"x; touch " + marker + " $(touch " + marker + ")", "--branch|x; touch " + marker + " $(touch " + marker + ")|"},
 	} {
-		cmd := exec.Command("/bin/sh", "-c", `git() { for a in "$@"; do printf '%s|' "$a"; done; }; `+script)
+		cmd := exec.Command("/bin/sh", "-c", `git() { for a in "$@"; do printf '%s|' "$a"; done; }; touch() { :; }; `+script)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 		if tc.value != "" {
 			cmd.Env = append(cmd.Env, WorkspaceBranchEnv+"="+tc.value)
@@ -349,5 +350,62 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a branch value ran a command")
+	}
+}
+
+// TestWorkspaceCloneKeepsCheckout: a new Pod of a workspace whose PVC holds a
+// complete checkout (the marker) keeps it and does not run git at all; a
+// checkout without the marker (a clone killed halfway) is cloned again, and
+// the marker is written only after the clone succeeded (#1551).
+func TestWorkspaceCloneKeepsCheckout(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script string
+	for _, raw := range spec["initContainers"].([]any) {
+		if c := raw.(map[string]any); c["name"] == "clone-repo" {
+			script = stringSlice(c["command"])[2]
+		}
+	}
+	dir := filepath.Join(t.TempDir(), "workspace")
+	script = strings.ReplaceAll(script, workspaceCloneDir, dir)
+	run := func(gitExit int) string {
+		t.Helper()
+		// The stub "clones" by creating .git, then exits with gitExit.
+		stub := fmt.Sprintf(`git() { echo "git $*"; mkdir -p %s/.git; return %d; }; `, dir, gitExit)
+		cmd := exec.Command("/bin/sh", "-c", stub+script)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	markerPath := filepath.Join(dir, ".git", workspaceCloneMarker)
+
+	// A failing clone writes no marker.
+	if out := run(1); !strings.Contains(out, "git ") {
+		t.Fatalf("first clone did not run git: %s", out)
+	}
+	if _, err := os.Stat(markerPath); err == nil {
+		t.Fatal("marker written although the clone failed")
+	}
+	// A successful clone writes it.
+	if out := run(0); !strings.Contains(out, "git ") {
+		t.Fatalf("clone did not run git: %s", out)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("no marker after a successful clone: %v", err)
+	}
+	// Unpushed work survives the next Pod: git is not run, nothing removed.
+	work := filepath.Join(dir, "unpushed.txt")
+	if err := os.WriteFile(work, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := run(1)
+	if strings.Contains(out, "git ") || !strings.Contains(out, "keeping the existing checkout") {
+		t.Fatalf("second Pod: %s", out)
+	}
+	if _, err := os.Stat(work); err != nil {
+		t.Fatalf("unpushed work removed: %v", err)
 	}
 }

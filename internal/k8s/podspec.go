@@ -139,8 +139,12 @@ func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.Star
 const WorkspaceBranchEnv = "AGENTLOOP_WORKSPACE_BRANCH"
 
 // workspaceCloneDir is where a workspace Pod's repo checkout lives, on the
-// Pod's own /data volume.
+// workspace's /data volume (a PVC since #1551).
 const workspaceCloneDir = "/data/workspace"
+
+// workspaceCloneMarker, in the checkout's .git, records a complete clone: a
+// later Pod of the same workspace keeps the checkout (#1551).
+const workspaceCloneMarker = "agentloop-workspace-cloned"
 
 // workspaceArgv is a workspace Pod's main process: the image's sshd for the
 // developer's IDE (#1516 A4), run as the devcontainer's user by

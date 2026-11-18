@@ -285,7 +285,7 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 	}
 	// The golden clones the fixture forge into /data/workspace.
 	dst := filepath.Join(tmp, "clone")
-	script = strings.ReplaceAll(script, "'/data/workspace'", "'"+dst+"'")
+	script = strings.ReplaceAll(script, "/data/workspace", dst)
 	script = strings.ReplaceAll(script, "'https://forge.example/acme/acme.git'", "'"+forgeURL+"'")
 	run := func(env ...string) (string, error) {
 		c := exec.Command("sh", "-c", script)
@@ -315,6 +315,19 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 	cfg, _ := runGit(t, dst, nil, "config", "--list", "--local")
 	if !strings.Contains(cfg, "remote.origin.url="+forgeURL) || strings.Contains(cfg, token) || strings.Contains(cfg, "workspace-git") {
 		t.Errorf("checkout config:\n%s", cfg)
+	}
+
+	// A later Pod of the workspace (#1551), its token long expired, keeps
+	// the checkout on the PVC, unpushed work included, instead of cloning.
+	if err := os.WriteFile(filepath.Join(dst, "unpushed"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := s.mintWorkspaceGitToken("demo", s.now().Add(-2*workspaceGitTokenTTL))
+	if out, err := run("AGENTLOOP_WORKSPACE_GIT_URL="+proxyURL, "AGENTLOOP_WORKSPACE_GIT_TOKEN="+old); err != nil || !strings.Contains(out, "keeping the existing checkout") {
+		t.Fatalf("second Pod: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "unpushed")); err != nil {
+		t.Fatalf("unpushed work gone: %v", err)
 	}
 
 	// A fetch with much local history sends gzip bodies; protocol v2 and v0
