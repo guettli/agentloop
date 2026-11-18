@@ -453,3 +453,96 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// StripCodeFile rewrites the snapshot at path without its code delta, keeping
+// the session tree, so the next restore resumes the conversation on the fresh
+// clone as it is. A developer handback (#1516 B3) uses it: the branch already
+// carries the developer's commits, and replaying an older agent delta over
+// them would mix stale edits in. A missing file is not an error. The rewrite
+// goes to a temp file renamed over path, so a reader never sees half of it.
+func StripCodeFile(path string) (stripped bool, err error) {
+	in, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = in.Close() }()
+	gzr, err := gzip.NewReader(in)
+	if err != nil {
+		return false, fmt.Errorf("envsnap: open %s: %w", path, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".strip-*")
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	gzw := gzip.NewWriter(tmp)
+	tw := tar.NewWriter(gzw)
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, rerr := tr.Next()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false, fmt.Errorf("envsnap: read %s: %w", path, rerr)
+		}
+		switch hdr.Name {
+		case codePatchName:
+			stripped = true
+			continue
+		case ManifestFile:
+			b, rerr := io.ReadAll(tr)
+			if rerr != nil {
+				return false, rerr
+			}
+			var man Manifest
+			if err := json.Unmarshal(b, &man); err != nil {
+				return false, fmt.Errorf("envsnap: manifest of %s: %w", path, err)
+			}
+			if man.HasCode {
+				stripped = true
+			}
+			man.HasCode = false
+			out, merr := json.Marshal(man)
+			if merr != nil {
+				return false, merr
+			}
+			if err := writeTarFile(tw, ManifestFile, out); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return false, err
+		}
+		if _, err := io.Copy(tw, tr); err != nil {
+			return false, err
+		}
+	}
+	if !stripped {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return false, nil
+	}
+	if err := tw.Close(); err != nil {
+		return false, err
+	}
+	if err := gzw.Close(); err != nil {
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return false, err
+	}
+	return true, nil
+}

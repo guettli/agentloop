@@ -144,3 +144,9 @@ func (stubServer) AddSSHKey(http.ResponseWriter, *http.Request)            {}
 func (stubServer) DeleteSSHKey(http.ResponseWriter, *http.Request, string) {}
 func (stubServer) DeleteRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
 }
+func (stubServer) GetIssueTakeover(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
+}
+func (stubServer) TakeOverIssue(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
+}
+func (stubServer) HandBackIssue(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
+}

@@ -407,7 +407,22 @@ func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.Sta
 	if spec.PreflightCommands == nil {
 		spec.PreflightCommands = r.Repo.Config.PreflightCommands
 	}
-	return r.dispatcher().Start(ctx, issue, spec)
+	// Backstop for a lane that does not check the developer hold itself
+	// (#1516 B3); the lanes return early so they leave no half-started run.
+	// The gate orders this against a takeover in the web UI: either the
+	// hold is written first and this refuses, or the dispatch is recorded
+	// first and the takeover refuses.
+	g := issueGate(r.Repo.Name, issue.Number)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r.devHeld(issue.Number) {
+		return lock.Info{}, fmt.Errorf("issue %d: %w", issue.Number, ErrDevHeld)
+	}
+	info, err := r.dispatcher().Start(ctx, issue, spec)
+	if err == nil {
+		g.lastDispatch = time.Now()
+	}
+	return info, err
 }
 
 // acpxFor resolves the acpx-config to run for a specific issue. When the
@@ -2455,6 +2470,11 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		// issues here so the next tick does not re-run finishOne (and post
 		// a second failure comment) on the same dead run.
 		if hasLabel(issue, SupervisorLabel) {
+			continue
+		}
+		// A developer has the issue (#1516 B3): a run refused by the
+		// dispatch backstop has no output to finish yet.
+		if r.devHeld(issue.Number) {
 			continue
 		}
 		info, live, err := r.isHeldLive(r.lockPath(issue.Number))
@@ -4742,6 +4762,11 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 //     (relaunchForCIFix), or escalate to NeedSupervisor when the budget is
 //     exhausted.
 func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(issue.Number) {
+		return nil
+	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
 	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
 	if err != nil {
@@ -5513,6 +5538,18 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if issue.State == "closed" {
 		return nil
 	}
+	// A developer has the issue (#1516 B3): their PR comments wait for the
+	// handback, which forwards them together with the handback note.
+	if r.devHeld(n) {
+		return nil
+	}
+	handback, handbackRaw, err := readDevHandbackRaw(r.store(n))
+	if err != nil {
+		return err
+	}
+	if p.UpdateIssueBody {
+		handback = nil // a takeover is of a code PR, never of a plan
+	}
 
 	// A queued "answer & advance" handoff (issue #775) means the user has
 	// already committed to advancing to the next stage. Resuming the session
@@ -5561,6 +5598,11 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			}
 		}
 		if pr == nil {
+			if handback != nil {
+				// The PR was merged or closed while the developer had the
+				// issue: there is no session work left to hand back to.
+				r.dropDevHandback(ctx, n, handbackRaw, "the issue's PR is no longer open")
+			}
 			return nil // no PR yet
 		}
 	}
@@ -5604,7 +5646,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if err != nil {
 		return err
 	}
-	if count >= p.MaxPRFeedback {
+	// A handback is a deliberate request to continue, so the feedback budget
+	// does not hold it back; the cost cap below still does.
+	if count >= p.MaxPRFeedback && handback == nil {
 		return r.baselinePRReviewsIfUnset(ctx, st, pr) // budget exhausted; human must intervene
 	}
 	// Per-issue cost cap: stop resuming to forward PR feedback once the issue's
@@ -5627,7 +5671,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			return err
 		}
 	}
-	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 {
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 && handback == nil {
 		return nil
 	}
 
@@ -5687,6 +5731,15 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	currRun := filepath.Base(runDir)
 
 	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments, reviews.fresh)
+	if handback != nil {
+		// The forge's head, not the mirror's the web UI saw at handback.
+		handback.ToSHA = pr.HeadSHA
+		if len(prNewComments)+len(issueNewComments)+len(reviews.fresh) == 0 {
+			body = devHandbackSection(handback)
+		} else {
+			body = devHandbackSection(handback) + "\n" + body
+		}
+	}
 	promptPath, err := writeRunPrompt(runDir, body, issue)
 	if err != nil {
 		return err
@@ -5697,6 +5750,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// conversational follow-up on the coding work, so it resumes the same
 	// coding-scoped session (p.Name) rather than starting fresh.
 	session := r.sessionName(n, p.Name)
+	if handback != nil {
+		// The branch carries the developer's commits; an older agent code
+		// delta in the session snapshot must not be replayed over them.
+		// Only the conversation is resumed.
+		if err := r.stripSessionSnapshotCode(n, session); err != nil {
+			return err
+		}
+	}
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.acpxFor(ctx, p, issue),
@@ -5707,6 +5768,11 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		StderrPath:  filepath.Join(runDir, agent.StderrFile),
 		TimeoutSecs: promptTimeoutSecs(p),
 	})
+	if errors.Is(err, ErrDevHeld) {
+		// Taken over between this lane's hold check and the dispatch: put
+		// the issue back where the developer found it.
+		return r.moveLoopLabel(ctx, p, issue, p.OutputLabel)
+	}
 	if err != nil {
 		return err
 	}
@@ -5741,6 +5807,13 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	next := count + 1
 	if err := st.Set(prFeedbackAttemptsKey, strconv.Itoa(next)); err != nil {
 		return err
+	}
+	if handback != nil {
+		if err := consumeDevHandback(st, handbackRaw); err != nil {
+			return err
+		}
+		slog.InfoContext(ctx, "developer handback delivered to the agent",
+			"component", "loop", "loop", r.Repo.Name, "issue", n, "prompt", p.Name, "session", session, "by", handback.By)
 	}
 
 	// For plan prompts only: persist the exact feedback comments forwarded
@@ -6597,6 +6670,14 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	}
 	if hasAny(issue, r.excluded()) {
 		return false, "carries an excluded label", false, nil
+	}
+	if r.devHeld(issue.Number) {
+		return false, "a developer has taken this issue over", false, nil
+	}
+	// A handback goes to the coding session first (pollPRFeedbackOne), before
+	// a next prompt whose input label is the code prompt's output label.
+	if r.handbackPendingOn(issue) {
+		return false, "a developer's handback waits for the coding session", false, nil
 	}
 	cd, err := r.getCooldownFile()
 	if err != nil {

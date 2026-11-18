@@ -268,6 +268,11 @@ func (r *Runner) processMentionsInPR(ctx context.Context, prNumber int, botLogin
 // (matching filterNewFeedbackComments) so an unusable mention — refused, or
 // handed to the agent — is not looked at again.
 func (r *Runner) actOnNewMentions(ctx context.Context, n int, surface string, issue forges.Issue, comments []forges.Comment, botLogin string) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(n) {
+		return nil
+	}
 	st := r.store(n)
 	lastID, err := readMentionLastID(st)
 	if err != nil {
