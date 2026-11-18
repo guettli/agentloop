@@ -888,6 +888,27 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
 - Any signed-in user may create and stop workspaces; an API token needs the
   `act` scope (listing: `read`).
 
+- **State survives the Pod (#1551).** The workspace template turns the
+  worker template's `emptyDir` volume `data` into a `volumeClaimTemplate`:
+  each workspace Sandbox gets its own PVC `data-<workspace>`, owned by the
+  Sandbox and deleted with it, i.e. with the workspace. `/data` holds the
+  checkout (`/data/workspace`) and, as the worker template sets
+  `HOME=/data/home`, the home with the sshd host key, shell history and
+  `~/.ssh`. `bin`, `cache` and the `home` volume (mounted at
+  `/home/agentloop`, not `$HOME`) stay `emptyDir`. A new Pod of the same
+  workspace (an eviction, which `failedPodPolicy: Recreate` now replaces,
+  also with `--workspace-ephemeral`; or a later suspend/resume) finds all of
+  it again: `clone-repo` writes `.git/agentloop-workspace-cloned` after a
+  complete clone and skips cloning when it is there, so it never removes a
+  checkout (a clone killed halfway has no marker and is redone). Flags:
+  `--workspace-storage-class` (default: the cluster's default class; on the
+  guettli fleet `liqo`, required for Pods on Liqo virtual nodes, which the
+  template prefers), `--workspace-data-size` (10Gi, checked at start),
+  `--workspace-ephemeral` (back to `emptyDir`). A PV binds the workspace to
+  the node it first ran on. Workspaces created before this keep their
+  `emptyDir`; the template's `volumeClaimTemplatesPolicy` stays
+  `Disallowed`, which only concerns templates a claim adds.
+
 #### SSH into a workspace
 
 `ssh` reaches a workspace through the daemon over HTTPS (#1516, B2); there is

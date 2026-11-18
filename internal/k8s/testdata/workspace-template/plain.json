@@ -166,10 +166,6 @@
         "volumes": [
           {
             "emptyDir": {},
-            "name": "data"
-          },
-          {
-            "emptyDir": {},
             "name": "bin"
           },
           {
@@ -200,6 +196,25 @@
       }
     },
     "networkPolicyManagement": "Unmanaged",
-    "envVarsInjectionPolicy": "Overrides"
+    "envVarsInjectionPolicy": "Overrides",
+    "failedPodPolicy": "Recreate",
+    "volumeClaimTemplates": [
+      {
+        "metadata": {
+          "name": "data"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          },
+          "storageClassName": "liqo"
+        }
+      }
+    ]
   }
 }

@@ -83,6 +83,9 @@ type schedulerOpts struct {
 	// same environment as the agents (#1516, A2). Off unless the daemon's
 	// cluster has agent-sandbox installed.
 	WorkspaceTemplates bool
+	// WorkspaceStorage is where workspaces keep /data and home across Pods
+	// (#1551).
+	WorkspaceStorage k8s.WorkspaceStorage
 
 	// DevcontainerPrebuild runs devcontainer-mode workers and workspaces from
 	// a prebuilt image of the base branch's devcontainer (#1516, A3).
@@ -239,7 +242,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	}
 	var workspaces *k8s.WorkspaceTemplates
 	if opts.WorkspaceTemplates {
-		workspaces = k8s.NewWorkspaceTemplates()
+		workspaces = k8s.NewWorkspaceTemplates(opts.WorkspaceStorage)
 	}
 	var prebuilds *k8s.Prebuilds
 	if opts.DevcontainerPrebuild {

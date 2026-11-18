@@ -1403,6 +1403,16 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 			cloneCmd += fmt.Sprintf(" && git -C %s checkout -q --detach %s",
 				shellQuote(run.Spec.CloneDir), shellQuote(run.CloneCommit))
 		}
+		if run.CloneBranchEnv != "" {
+			// A workspace's checkout lives on a PVC and outlives its Pod
+			// (#1551): a new Pod (resume, eviction) keeps it, unpushed work
+			// included, instead of cloning again (which would rm -rf it once
+			// the clone token has expired). The marker is written only after a
+			// complete clone, so a clone killed halfway is retried.
+			marker := shellQuote(run.Spec.CloneDir + "/.git/" + workspaceCloneMarker)
+			cloneCmd = fmt.Sprintf(`if [ -f %s ]; then echo "agentloop: keeping the existing checkout in %s" >&2; else %s && touch %s; fi`,
+				marker, run.Spec.CloneDir, cloneCmd, marker)
+		}
 		cloneImage := templateImage
 		if cloneImage == "" {
 			// Nothing pinned it and self-resolution failed; keep the historical
