@@ -133,6 +133,7 @@ func newRootCmd() *cobra.Command {
 		newRetroCmd(),
 		newTriageCmd(),
 		newSSHProxyCmd(),
+		newLoginCmd(),
 	)
 	return cmd
 }

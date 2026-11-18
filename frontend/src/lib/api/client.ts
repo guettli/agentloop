@@ -81,6 +81,15 @@ export type IssueTakeoverState = Schemas["IssueTakeoverState"];
 export type IssueHandbackRequest = Schemas["IssueHandbackRequest"];
 export type DevHandback = Schemas["DevHandback"];
 export type SSHKey = Schemas["SSHKey"];
+export type CLILoginDetails = {
+  userCode: string;
+  client: string;
+  keyFingerprint?: string;
+  keyComment?: string;
+  from: string;
+  expiresAt: string;
+};
+export type CLILoginDecision = { status: string; keyAdded?: boolean; keyProblem?: string };
 export type TokenCreated = Schemas["TokenCreated"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 export type ChangelogView = Schemas["ChangelogView"];
@@ -560,6 +569,11 @@ export const api = {
   addSSHKey: (key: string) => request<SSHKey>("POST", "/api/v1/ssh-keys", { key }),
   deleteSSHKey: (id: string) =>
     request<undefined>("DELETE", `/api/v1/ssh-keys/${encodeURIComponent(id)}`),
+  // Device login of `agentloop login` (#1516 B4); hand-written routes.
+  lookupCLILogin: (userCode: string) =>
+    request<CLILoginDetails>("POST", "/api/v1/cli-login/lookup", { userCode }),
+  decideCLILogin: (userCode: string, approve: boolean) =>
+    request<CLILoginDecision>("POST", "/api/v1/cli-login/decide", { userCode, approve }),
   // Mints a token for `agentloop ssh-proxy`: the ssh scope only opens the
   // tunnel to the caller's own workspaces.
   createSSHToken: (expiresInSeconds: number) =>
