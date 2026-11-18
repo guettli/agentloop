@@ -1,4 +1,4 @@
-package main
+package devclient
 
 import (
 	"context"
@@ -29,7 +29,7 @@ type sshProxyOptions struct {
 // agentloop--<repo>--<workspace>.
 const defaultSSHAliasPrefix = "agentloop"
 
-// newSSHProxyCmd implements `agentloop ssh-proxy <repo> <workspace>`, an
+// NewSSHProxyCmd implements `agentloop ssh-proxy <repo> <workspace>`, an
 // OpenSSH ProxyCommand that reaches an IDE workspace's sshd through the
 // daemon's WebSocket tunnel (#1516 B2):
 //
@@ -48,7 +48,7 @@ const defaultSSHAliasPrefix = "agentloop"
 //
 // The token is read at run time, not shown as a flag default, so it stays
 // out of `--help` and process listings.
-func newSSHProxyCmd() *cobra.Command {
+func NewSSHProxyCmd() *cobra.Command {
 	var opts sshProxyOptions
 	cmd := &cobra.Command{
 		Use:   "ssh-proxy (<repo> <workspace> | --host-alias <prefix>--<repo>--<workspace>)",
@@ -59,7 +59,7 @@ func newSSHProxyCmd() *cobra.Command {
 			"With --host-alias %n, one `Host agentloop--*` block serves every workspace:\n" +
 			"the alias agentloop--<repo>--<workspace> names the target.\n\n" +
 			"Needs an API token of the workspace's owner with the `ssh` scope, from\n" +
-			"$" + envRepoToken + " or the token file (default ~/.config/agentloop/token).",
+			"$" + EnvToken + " or the token file (default ~/.config/agentloop/token).",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if opts.hostAlias != "" {
 				return cobra.NoArgs(cmd, args)
@@ -80,10 +80,10 @@ func newSSHProxyCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&opts.server, "server", os.Getenv(envRepoServer),
-		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+envRepoServer)
+	f.StringVar(&opts.server, "server", os.Getenv(EnvServer),
+		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+EnvServer)
 	f.StringVar(&opts.tokenFile, "token-file", "",
-		"file holding the API token; default: $"+envRepoToken+", else ~/.config/agentloop/token")
+		"file holding the API token; default: $"+EnvToken+", else ~/.config/agentloop/token")
 	f.StringVar(&opts.hostAlias, "host-alias", "",
 		"ssh host alias <prefix>--<repo>--<workspace> naming the target (pass %n), instead of the two arguments")
 	f.StringVar(&opts.aliasPrefix, "alias-prefix", defaultSSHAliasPrefix,
@@ -111,18 +111,18 @@ func parseSSHHostAlias(alias, prefix string) (repo, workspace string, err error)
 // shell's environment, hence the file.
 func sshProxyToken(tokenFile string) (string, error) {
 	if tokenFile == "" {
-		if t := strings.TrimSpace(os.Getenv(envRepoToken)); t != "" {
+		if t := strings.TrimSpace(os.Getenv(EnvToken)); t != "" {
 			return t, nil
 		}
 		f, err := defaultTokenFile()
 		if err != nil {
-			return "", fmt.Errorf("no token: set $%s or pass --token-file", envRepoToken)
+			return "", fmt.Errorf("no token: set $%s or pass --token-file", EnvToken)
 		}
 		tokenFile = f
 	}
 	b, err := os.ReadFile(tokenFile)
 	if err != nil {
-		return "", fmt.Errorf("no token: set $%s or write it to %s (%w)", envRepoToken, tokenFile, err)
+		return "", fmt.Errorf("no token: set $%s or write it to %s (%w)", EnvToken, tokenFile, err)
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" {
@@ -156,7 +156,7 @@ func sshTunnelURL(server, repo, workspace string) (string, error) {
 
 func runSSHProxy(ctx context.Context, in io.Reader, out io.Writer, repo, workspace string, opts sshProxyOptions) error {
 	if opts.server == "" {
-		return fmt.Errorf("no server: pass --server or set $%s", envRepoServer)
+		return fmt.Errorf("no server: pass --server or set $%s", EnvServer)
 	}
 	target, err := sshTunnelURL(opts.server, repo, workspace)
 	if err != nil {

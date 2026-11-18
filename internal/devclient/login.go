@@ -1,4 +1,4 @@
-package main
+package devclient
 
 import (
 	"bytes"
@@ -27,13 +27,13 @@ type loginOptions struct {
 	noSSHKey  bool
 }
 
-// newLoginCmd implements `agentloop login` (#1516 B4): a device login. The
+// NewLoginCmd implements `agentloop login` (#1516 B4): a device login. The
 // CLI shows a code, the user types it on the daemon's /cli-login page and
 // approves; the daemon mints a token with the ssh scope (and stores the
 // local public key), which the CLI writes to the token file that
 // `agentloop ssh-proxy` reads. Works over ssh too: nothing needs a local
 // browser.
-func newLoginCmd() *cobra.Command {
+func NewLoginCmd() *cobra.Command {
 	var opts loginOptions
 	cmd := &cobra.Command{
 		Use:   "login",
@@ -51,8 +51,8 @@ func newLoginCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&opts.server, "server", os.Getenv(envRepoServer),
-		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+envRepoServer)
+	f.StringVar(&opts.server, "server", os.Getenv(EnvServer),
+		"base URL of the daemon, e.g. https://agentloop.example.com; default: $"+EnvServer)
 	f.StringVar(&opts.tokenFile, "token-file", "", "where to write the token; default ~/.config/agentloop/token")
 	f.StringVar(&opts.sshKey, "ssh-key", "",
 		"public key to add to your keys; default: the first of ~/.ssh/id_ed25519.pub, id_ecdsa.pub, id_rsa.pub")
@@ -121,7 +121,7 @@ func loginPost(ctx context.Context, hc *http.Client, u string, body, out any) er
 
 func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOptions, sleep func(time.Duration)) error {
 	if opts.server == "" {
-		return fmt.Errorf("no server: pass --server or set $%s", envRepoServer)
+		return fmt.Errorf("no server: pass --server or set $%s", EnvServer)
 	}
 	base, err := url.Parse(strings.TrimRight(opts.server, "/"))
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" {
@@ -208,10 +208,10 @@ func runLogin(ctx context.Context, out io.Writer, hc *http.Client, opts loginOpt
 	case poll.KeyProblem != "":
 		_, _ = fmt.Fprintf(out, "SSH key: %s.\n", printable(poll.KeyProblem))
 	}
-	if os.Getenv(envRepoToken) != "" && opts.tokenFile == "" {
-		_, _ = fmt.Fprintf(out, "\nNote: $%s is set; agentloop ssh-proxy prefers it over the token file. Unset it, or pass --token-file %s to ssh-proxy.\n", envRepoToken, tokenFile)
+	if os.Getenv(EnvToken) != "" && opts.tokenFile == "" {
+		_, _ = fmt.Fprintf(out, "\nNote: $%s is set; agentloop ssh-proxy prefers it over the token file. Unset it, or pass --token-file %s to ssh-proxy.\n", EnvToken, tokenFile)
 	}
-	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(base.String()))
+	_, _ = fmt.Fprintf(out, "\nIf not done yet, add this block to ~/.ssh/config:\n\n%s\n", sshWildcardBlock(selfCommand(), base.String()))
 	return nil
 }
 
@@ -258,11 +258,30 @@ func printable(s string) string {
 	}, s)
 }
 
+// selfCommand is how the ProxyCommand names this binary: by its absolute
+// path, since an IDE started from the desktop (VS Code from the macOS Dock)
+// often lacks ~/.local/bin in its PATH. Quoted when the path has spaces; "%"
+// is doubled for ssh_config's token expansion.
+func selfCommand() string {
+	exe, err := os.Executable()
+	if err != nil || strings.ContainsAny(exe, "\"\n") {
+		return "agentloop"
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	exe = strings.ReplaceAll(exe, "%", "%%")
+	if strings.ContainsAny(exe, " \t") {
+		return `"` + exe + `"`
+	}
+	return exe
+}
+
 // sshWildcardBlock is the ~/.ssh/config block for every workspace of server,
-// the same one the Web UI shows.
-func sshWildcardBlock(server string) string {
+// the one the Web UI shows, with command naming the agentloop binary.
+func sshWildcardBlock(command, server string) string {
 	return "Host " + defaultSSHAliasPrefix + "--*\n" +
-		"  ProxyCommand agentloop ssh-proxy --server " + server + " --host-alias %n\n" +
+		"  ProxyCommand " + command + " ssh-proxy --server " + server + " --host-alias %n\n" +
 		"  StrictHostKeyChecking accept-new\n" +
 		"  UserKnownHostsFile ~/.ssh/known_hosts_agentloop\n" +
 		"  ServerAliveInterval 30\n"

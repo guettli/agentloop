@@ -1,4 +1,4 @@
-package main
+package devclient
 
 import (
 	"context"
@@ -33,7 +33,7 @@ func TestRunSSHProxy(t *testing.T) {
 		_, _ = io.Copy(conn, conn)
 	}))
 	t.Cleanup(ts.Close)
-	t.Setenv(envRepoToken, "tok-123")
+	t.Setenv(EnvToken, "tok-123")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -68,7 +68,7 @@ func TestRunSSHProxy(t *testing.T) {
 }
 
 func TestSSHProxyToken(t *testing.T) {
-	t.Setenv(envRepoToken, "")
+	t.Setenv(EnvToken, "")
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", home)
@@ -85,7 +85,7 @@ func TestSSHProxyToken(t *testing.T) {
 	if tok, err := sshProxyToken(""); tok != "from-file" || err != nil {
 		t.Errorf("file: %q %v", tok, err)
 	}
-	t.Setenv(envRepoToken, "from-env")
+	t.Setenv(EnvToken, "from-env")
 	if tok, _ := sshProxyToken(""); tok != "from-env" {
 		t.Errorf("env: %q", tok)
 	}
@@ -118,14 +118,14 @@ func TestParseSSHHostAlias(t *testing.T) {
 }
 
 func TestSSHProxyCmdHostAlias(t *testing.T) {
-	cmd := newSSHProxyCmd()
+	cmd := NewSSHProxyCmd()
 	cmd.SetArgs([]string{"--server", "https://x.example", "--host-alias", "nope", "extra"})
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
 	if err := cmd.Execute(); err == nil {
 		t.Error("--host-alias with arguments accepted")
 	}
-	cmd = newSSHProxyCmd()
+	cmd = NewSSHProxyCmd()
 	cmd.SetArgs([]string{"--server", "https://x.example", "--host-alias", "nope"})
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
