@@ -4,7 +4,7 @@
   // agent continues in its own session on the new branch head.
   import { onDestroy } from "svelte";
   import { api, ApiError, type IssueTakeoverState, type Workspace } from "./api/client";
-  import { sshConfig } from "./workspaceSSH";
+  import WorkspaceConnect from "./WorkspaceConnect.svelte";
 
   let {
     loop,
@@ -100,12 +100,7 @@
     </p>
     {#if workspace}
       {#if workspace.ready}
-        <pre class="block">{sshConfig(loop, workspace)}</pre>
-        <p class="muted" style="margin:0.25rem 0 0.75rem">
-          Add this to <code>~/.ssh/config</code>, then <code>code --remote ssh-remote+{workspace.name} /data/workspace</code>
-          or in VS Code <em>Remote-SSH: Connect to Host…</em>. Needs the <code>agentloop</code> binary and an
-          <code>ssh</code> token in <code>~/.config/agentloop/token</code> (repo page → Workspaces → SSH access).
-        </p>
+        <WorkspaceConnect repo={loop} ws={workspace} />
       {:else}
         <p class="muted">Workspace <code>{workspace.name}</code> is starting ({workspace.reason || "pending"})…</p>
       {/if}
