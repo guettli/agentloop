@@ -93,6 +93,11 @@ var catalogue = []Check{
 		runFn:    checkMountWritable,
 	},
 	{
+		Name:     "isolation.worker",
+		Profiles: inProfiles(ProfileWorker),
+		runFn:    checkWorkerIsolation,
+	},
+	{
 		Name:     "path.no-shadow",
 		Profiles: inProfiles(ProfileWorker, ProfileCI),
 		runFn:    checkPathNoShadow,
@@ -298,6 +303,49 @@ func checkRequiredEnv(_ context.Context, _ Profile, _ Options) (string, error) {
 		return "", fmt.Errorf("required env vars unset: %s", strings.Join(missing, ", "))
 	}
 	return strings.Join(have, " "), nil
+}
+
+// serviceAccountTokenPath is where the kubelet mounts a Pod's ServiceAccount
+// token. A var so tests can point it at a temp file.
+var serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+// leaderOnlyEnv are env vars only the daemon may hold. A worker runs an
+// untrusted agent, so any of these in its environment is a leak (issue #1541):
+// AGENTLOOP_TOKEN_ENC_KEY decrypts every Web UI user's stored forge token,
+// AGENTLOOP_WEBHOOK_SECRET forges webhook deliveries, CLICKHOUSE_DSN reads
+// every tenant's telemetry, and the *_ADMIN_TOKEN family carries project-admin
+// forge rights (internal/auth AdminTokenForDomain).
+var leaderOnlyEnv = []string{
+	"AGENTLOOP_TOKEN_ENC_KEY",
+	"AGENTLOOP_WEBHOOK_SECRET",
+	"CLICKHOUSE_DSN",
+	"GITHUB_ADMIN_TOKEN",
+	"GITEA_ADMIN_TOKEN",
+	"GITLAB_ADMIN_TOKEN",
+	"FORGE_ADMIN_TOKEN",
+}
+
+// checkWorkerIsolation asserts the worker holds no ServiceAccount token and
+// none of leaderOnlyEnv. Both usually mean the worker Pod template loads the
+// leader's Secret with envFrom or names the leader's ServiceAccount.
+func checkWorkerIsolation(_ context.Context, _ Profile, _ Options) (string, error) {
+	var problems []string
+	if _, err := os.Stat(serviceAccountTokenPath); err == nil {
+		problems = append(problems, "a ServiceAccount token is mounted at "+serviceAccountTokenPath+" (set automountServiceAccountToken: false)")
+	}
+	var leaked []string
+	for _, k := range leaderOnlyEnv {
+		if _, ok := os.LookupEnv(k); ok {
+			leaked = append(leaked, k)
+		}
+	}
+	if len(leaked) > 0 {
+		problems = append(problems, "leader-only env vars are set: "+strings.Join(leaked, ", ")+" (do not envFrom the leader's Secret in the worker template)")
+	}
+	if len(problems) > 0 {
+		return "", fmt.Errorf("worker is not isolated from the leader: %s", strings.Join(problems, "; "))
+	}
+	return "no ServiceAccount token, no leader-only env", nil
 }
 
 // checkMountWritable asserts opts.HomeDir (defaulting to $HOME) is writable by
