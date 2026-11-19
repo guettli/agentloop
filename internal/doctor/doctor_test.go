@@ -334,6 +334,80 @@ func TestCheckCredentialHelperCIUsesFakeToken(t *testing.T) {
 	}
 }
 
+// isolateWorkerEnv points the ServiceAccount token path at a missing file and
+// clears every leader-only env var, so checkWorkerIsolation sees a clean worker.
+func isolateWorkerEnv(t *testing.T) {
+	t.Helper()
+	old := serviceAccountTokenPath
+	serviceAccountTokenPath = filepath.Join(t.TempDir(), "no-token")
+	t.Cleanup(func() { serviceAccountTokenPath = old })
+	for _, k := range leaderOnlyEnvSet(os.Environ()) {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCheckWorkerIsolationClean(t *testing.T) {
+	isolateWorkerEnv(t)
+	if _, err := checkWorkerIsolation(context.Background(), ProfileWorker, Options{}); err != nil {
+		t.Fatalf("clean worker flagged: %v", err)
+	}
+}
+
+func TestCheckWorkerIsolationServiceAccountToken(t *testing.T) {
+	isolateWorkerEnv(t)
+	if err := os.WriteFile(serviceAccountTokenPath, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := checkWorkerIsolation(context.Background(), ProfileWorker, Options{})
+	if err == nil || !strings.Contains(err.Error(), "ServiceAccount token") {
+		t.Fatalf("mounted token not flagged: %v", err)
+	}
+}
+
+func TestCheckWorkerIsolationLeaderEnv(t *testing.T) {
+	isolateWorkerEnv(t)
+	// Present but empty still counts: the template wires the leader's Secret in.
+	t.Setenv("AGENTLOOP_TOKEN_ENC_KEY", "")
+	t.Setenv("CLICKHOUSE_DSN", "clickhouse://x")
+	_, err := checkWorkerIsolation(context.Background(), ProfileWorker, Options{})
+	if err == nil {
+		t.Fatal("leader-only env not flagged")
+	}
+	for _, k := range []string{"AGENTLOOP_TOKEN_ENC_KEY", "CLICKHOUSE_DSN"} {
+		if !strings.Contains(err.Error(), k) {
+			t.Errorf("error should name %s, got %q", k, err)
+		}
+	}
+}
+
+func TestLeaderOnlyEnvSetMatchesAdminTokenSuffix(t *testing.T) {
+	got := leaderOnlyEnvSet([]string{
+		"HOME=/home/agentloop",
+		"GITHUB_TOKEN=ghp_x",
+		"CODEBERG_ADMIN_TOKEN=x",
+		"SOPS_AGE_KEY=AGE-SECRET-KEY-x",
+		"GITHUB_ADMIN_TOKEN=",
+		"OTEL_CLICKHOUSE_PASSWORD=x",
+	})
+	want := []string{"CODEBERG_ADMIN_TOKEN", "GITHUB_ADMIN_TOKEN", "SOPS_AGE_KEY"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("leaderOnlyEnvSet = %v, want %v (GITHUB_TOKEN and the worker's own OTEL_CLICKHOUSE_PASSWORD are allowed)", got, want)
+	}
+}
+
+func TestWorkerIsolationOnlyInWorkerProfile(t *testing.T) {
+	for _, p := range []Profile{ProfileScheduler, ProfileCI} {
+		for _, c := range checksForProfile(p) {
+			if c.Name == "isolation.worker" {
+				t.Errorf("profile %s includes isolation.worker; the leader legitimately holds these", p)
+			}
+		}
+	}
+}
+
 func TestCheckRequiredEnvMissing(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")

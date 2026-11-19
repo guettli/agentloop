@@ -475,6 +475,13 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
+	// A worker runs an untrusted agent and never talks to the Kubernetes API,
+	// so it must not hold a ServiceAccount token (issue #1541). The shipped
+	// template names the leader's ServiceAccount, whose Role reads Secrets and
+	// creates Jobs; forcing this off here keeps a template that still names that
+	// ServiceAccount from handing its token to every agent. Workspaces and
+	// prebuild Pods do the same.
+	podSpec["automountServiceAccountToken"] = false
 	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
 	// environment before the wall (issue #1200). Set
 	// terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack —

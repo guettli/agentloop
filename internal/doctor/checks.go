@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +92,11 @@ var catalogue = []Check{
 		Name:     "mount.writable",
 		Profiles: inProfiles(ProfileWorker, ProfileScheduler, ProfileCI),
 		runFn:    checkMountWritable,
+	},
+	{
+		Name:     "isolation.worker",
+		Profiles: inProfiles(ProfileWorker),
+		runFn:    checkWorkerIsolation,
 	},
 	{
 		Name:     "path.no-shadow",
@@ -298,6 +304,64 @@ func checkRequiredEnv(_ context.Context, _ Profile, _ Options) (string, error) {
 		return "", fmt.Errorf("required env vars unset: %s", strings.Join(missing, ", "))
 	}
 	return strings.Join(have, " "), nil
+}
+
+// serviceAccountTokenPath is where the kubelet mounts a Pod's ServiceAccount
+// token. A var so tests can point it at a temp file.
+var serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+// leaderOnlyEnv are env vars only the daemon may hold. A worker runs an
+// untrusted agent, so any of these in its environment is a leak (issue #1541):
+// AGENTLOOP_TOKEN_ENC_KEY decrypts every Web UI user's stored forge token,
+// AGENTLOOP_WEBHOOK_SECRET forges webhook deliveries, the bootstrap tokens log
+// into the Web UI/API, CLICKHOUSE_DSN / CLICKHOUSE_PASSWORD read every tenant's
+// telemetry, and SOPS_AGE_KEY decrypts a gitops repo's secrets. Any name ending
+// in leaderOnlyEnvSuffix is also leader-only (see leaderOnlyEnvSet).
+var leaderOnlyEnv = []string{
+	"AGENTLOOP_TOKEN_ENC_KEY",
+	"AGENTLOOP_WEBHOOK_SECRET",
+	"AGENTLOOP_BOOTSTRAP_TOKENS",
+	"AGENTLOOP_BOOTSTRAP_TOKENS_FILE",
+	"CLICKHOUSE_DSN",
+	"CLICKHOUSE_PASSWORD",
+	"SOPS_AGE_KEY",
+}
+
+// leaderOnlyEnvSuffix matches the project-admin forge tokens
+// (GITHUB_ADMIN_TOKEN, GITEA_ADMIN_TOKEN, GITLAB_ADMIN_TOKEN, FORGE_ADMIN_TOKEN;
+// internal/auth AdminTokenForDomain) and any future one named the same way.
+const leaderOnlyEnvSuffix = "_ADMIN_TOKEN"
+
+// leaderOnlyEnvSet returns the leader-only names present in environ
+// (os.Environ format), sorted.
+func leaderOnlyEnvSet(environ []string) []string {
+	var found []string
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasSuffix(k, leaderOnlyEnvSuffix) || slices.Contains(leaderOnlyEnv, k) {
+			found = append(found, k)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
+// checkWorkerIsolation asserts the worker holds no ServiceAccount token and
+// none of leaderOnlyEnv. Both usually mean the worker Pod template loads the
+// leader's Secret with envFrom or names the leader's ServiceAccount.
+func checkWorkerIsolation(_ context.Context, _ Profile, _ Options) (string, error) {
+	var problems []string
+	if _, err := os.Stat(serviceAccountTokenPath); err == nil {
+		problems = append(problems, "a ServiceAccount token is mounted at "+serviceAccountTokenPath+" (set automountServiceAccountToken: false)")
+	}
+	leaked := leaderOnlyEnvSet(os.Environ())
+	if len(leaked) > 0 {
+		problems = append(problems, "leader-only env vars are set: "+strings.Join(leaked, ", ")+" (do not envFrom the leader's Secret in the worker template)")
+	}
+	if len(problems) > 0 {
+		return "", fmt.Errorf("worker is not isolated from the leader: %s", strings.Join(problems, "; "))
+	}
+	return "no ServiceAccount token, no leader-only env", nil
 }
 
 // checkMountWritable asserts opts.HomeDir (defaulting to $HOME) is writable by

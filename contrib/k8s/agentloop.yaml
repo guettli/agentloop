@@ -44,6 +44,20 @@ metadata:
 # imagePullSecrets:
 #   - name: ghcr-pull
 ---
+# The worker Jobs' own ServiceAccount: NO RoleBinding, and the dispatcher sets
+# automountServiceAccountToken: false on every worker Pod anyway (issue #1541).
+# Workers run an untrusted agent and never call the Kubernetes API; the leader's
+# `agentloop` ServiceAccount can read Secrets and create Jobs, so it must not be
+# reachable from a worker. If you use a private registry, repeat the
+# imagePullSecrets here (or set them on the worker PodSpec).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentloop-worker
+  namespace: agentloop
+# imagePullSecrets:
+#   - name: ghcr-pull
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -91,8 +105,11 @@ subjects:
     name: agentloop
     namespace: agentloop
 ---
-# Tokens shared between leader and worker — both authenticate to the tracker
-# from their own Pods, so there is no leader-to-worker handover.
+# The leader's Secret. Workers do NOT load it with envFrom (issue #1541): the
+# worker PodSpec below picks only GITHUB_TOKEN and OTLP_JWT out of it with
+# secretKeyRef, so CLICKHOUSE_DSN, AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
+# and any admin token stay leader-only. `agentloop doctor --profile worker`
+# fails if one of them reaches a worker.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -199,8 +216,9 @@ spec:
 # container[0].command and args (agentloop run-issue …), injects the
 # AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the clone
 # flags; the rest (image, securityContext, volumes, envFrom, resources) is
-# passed through verbatim. Auth is handed to the worker by referencing the same
-# Secret you give the leader.
+# passed through verbatim. The worker gets its forge token by referencing that
+# one key of the leader's Secret (secretKeyRef), never the whole Secret via
+# envFrom, and runs as the RBAC-less agentloop-worker ServiceAccount (#1541).
 #
 # The worker is PV-free: /data is a pod-private emptyDir cache, $HOME is an
 # emptyDir the worker seeds from the leader's fleet-global Claude credential
@@ -264,7 +282,8 @@ data:
   pod-spec.json: |
     {
       "restartPolicy": "Never",
-      "serviceAccountName": "agentloop",
+      "serviceAccountName": "agentloop-worker",
+      "automountServiceAccountToken": false,
       "securityContext": {
         "runAsUser": 1000,
         "fsGroup": 1000
@@ -288,10 +307,8 @@ data:
             "--agent", "claude",
             "--home", "/home/agentloop"
           ],
-          "envFrom": [
-            { "secretRef": { "name": "agentloop-secrets" } }
-          ],
           "env": [
+            { "name": "GITHUB_TOKEN", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "GITHUB_TOKEN" } } },
             { "name": "HOME", "value": "/home/agentloop" },
             { "name": "XDG_CACHE_HOME", "value": "/data" }
           ],
@@ -306,10 +323,8 @@ data:
         {
           "name": "worker",
           "image": "ghcr.io/guettli/agentloop:latest",
-          "envFrom": [
-            { "secretRef": { "name": "agentloop-secrets" } }
-          ],
           "env": [
+            { "name": "GITHUB_TOKEN", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "GITHUB_TOKEN" } } },
             { "name": "HOME", "value": "/home/agentloop" },
             { "name": "XDG_CACHE_HOME", "value": "/data" },
             { "name": "OTLP_JWT", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "OTLP_JWT" } } },
