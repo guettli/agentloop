@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/k8s"
@@ -32,6 +33,11 @@ type WorkspaceManager interface {
 	Suspend(ctx context.Context, loop, name string) error
 	// Resume starts a paused workspace again with refreshed credentials.
 	Resume(ctx context.Context, loop, name string, refresh k8s.WorkspaceRefresh) error
+	// ListAll lists the workspaces of every loop, without Pod lookups (the
+	// idle timer).
+	ListAll(ctx context.Context) ([]k8s.Workspace, error)
+	// MarkActive records a workspace's last activity on its claim.
+	MarkActive(ctx context.Context, name string, t time.Time) error
 }
 
 // workspaceBackendError answers a failed agent-sandbox call; the details

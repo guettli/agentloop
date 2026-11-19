@@ -112,7 +112,16 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 	if !h.workspaceRepo(w, r, name) {
 		return
 	}
+	// Counted from here, before the lookup: the idle timer cannot pause the
+	// workspace between this request finding it running and the tunnel
+	// opening (#1551). A refused attempt counts as activity too.
+	endTunnel := h.s.tunnelBegin(name, workspace)
+	ownerTunnel := false
+	defer func() { endTunnel(ownerTunnel) }()
 	ws, addr, err := h.s.cfg.Workspaces.SSHTarget(r.Context(), name, workspace)
+	// The owner's attempt at an existing workspace is activity, also while
+	// it is starting; anything refused before is not.
+	ownerTunnel = ws != nil && ws.Owner == p.username && !errors.Is(err, k8s.ErrWorkspaceNotFound)
 	switch {
 	case errors.Is(err, k8s.ErrWorkspaceNotFound):
 		writeJSONError(w, http.StatusNotFound, "workspace "+workspace+" not found")
@@ -168,6 +177,29 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 	defer cancel()
 	client := websocket.NetConn(ctx, c, websocket.MessageBinary)
 	defer func() { _ = client.Close() }()
+	// A client that is gone without closing (a laptop gone to sleep) would
+	// keep the tunnel, and the workspace's idle timer, open forever: ping it
+	// and end the tunnel when it stops answering (#1551). The relay's reads
+	// process the pongs.
+	go func() {
+		t := time.NewTicker(tunnelPingInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				pctx, pcancel := context.WithTimeout(ctx, tunnelPingTimeout)
+				err := c.Ping(pctx)
+				pcancel()
+				if err != nil && ctx.Err() == nil {
+					slog.InfoContext(ctx, "ssh tunnel: client stopped answering pings", "component", "webui", "repo", name, "workspace", workspace)
+					_ = client.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	start := time.Now()
 	slog.InfoContext(ctx, "ssh tunnel open", "component", "webui", "repo", name, "workspace", workspace, "user", p.username)
@@ -175,6 +207,13 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 	slog.InfoContext(ctx, "ssh tunnel closed", "component", "webui", "repo", name, "workspace", workspace, "user", p.username,
 		"bytes_up", up, "bytes_down", down, "duration", time.Since(start).Round(time.Second))
 }
+
+// tunnelPingInterval and tunnelPingTimeout bound how long a dead client
+// keeps a tunnel open; variables for tests.
+var (
+	tunnelPingInterval = 30 * time.Second
+	tunnelPingTimeout  = 30 * time.Second
+)
 
 // relay copies between a and b until one side ends, then closes both so the
 // other copy ends too. It returns the bytes copied a→b and b→a.

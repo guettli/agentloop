@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 // Suspending and resuming IDE workspaces (#1551 stage B): the workspace's
@@ -177,4 +178,35 @@ func setEnvValues(containers []any, values map[string]string) bool {
 		}
 	}
 	return changed
+}
+
+// ListAllWorkspaces returns every agentloop workspace in namespace, of all
+// loops, as cheaply as one list call: no Pod lookups (the idle timer runs it
+// every minute).
+func ListAllWorkspaces(ctx context.Context, client *Client, namespace string) ([]Workspace, error) {
+	var list struct {
+		Items []sandboxClaim `json:"items"`
+	}
+	sel := workspaceClaimLabel + "=true,app.kubernetes.io/managed-by=agentloop"
+	path := fmt.Sprintf(sandboxClaimsPath, namespace) + "?labelSelector=" + url.QueryEscape(sel)
+	if err := client.do(ctx, http.MethodGet, path, nil, &list); err != nil {
+		return nil, fmt.Errorf("k8s: list SandboxClaims: %w", err)
+	}
+	out := make([]Workspace, len(list.Items))
+	for i, c := range list.Items {
+		out[i] = c.workspace()
+	}
+	return out, nil
+}
+
+// MarkWorkspaceActive records t as the workspace's last activity on its
+// claim, so the idle timer survives a daemon restart.
+func MarkWorkspaceActive(ctx context.Context, client *Client, namespace, name string, t time.Time) error {
+	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]any{
+		workspaceLastActiveAnnotation: t.UTC().Format(time.RFC3339),
+	}}}
+	if err := client.do(ctx, http.MethodPatch, fmt.Sprintf(sandboxClaimsPath, namespace)+"/"+url.PathEscape(name), patch, nil); err != nil {
+		return fmt.Errorf("k8s: mark SandboxClaim %s active: %w", name, err)
+	}
+	return nil
 }
