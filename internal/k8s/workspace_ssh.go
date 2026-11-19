@@ -48,6 +48,9 @@ func WorkspaceSSHTarget(ctx context.Context, client *Client, namespace, loopName
 		}
 	}
 	w := c.workspace()
+	if w.Suspended {
+		return &w, "", ErrWorkspaceSuspended
+	}
 	if !w.Ready || w.Sandbox == "" {
 		return &w, "", ErrWorkspaceNotReady
 	}
@@ -55,7 +58,9 @@ func WorkspaceSSHTarget(ctx context.Context, client *Client, namespace, loopName
 	if err != nil {
 		return &w, "", err
 	}
-	if pod.Status.PodIP == "" || pod.Status.Phase != "Running" {
+	// A terminating Pod is the one before a suspend: right after a resume
+	// the claim may still report it Ready (#1551).
+	if pod.Status.PodIP == "" || pod.Status.Phase != "Running" || pod.Metadata.DeletionTimestamp != nil {
 		return &w, "", ErrWorkspaceNotReady
 	}
 	return &w, sshAddr(pod.Status.PodIP), nil

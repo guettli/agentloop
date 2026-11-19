@@ -930,6 +930,20 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
   `emptyDir`; the template's `volumeClaimTemplatesPolicy` stays
   `Disallowed`, which only concerns templates a claim adds.
 
+- **Pause and resume (#1551).** *Pause* (`POST …/workspaces/<ws>/suspend`)
+  sets the workspace's Sandbox to `operatingMode: Suspended`: agent-sandbox
+  deletes the Pod and keeps the PVC; the claim then reports
+  `Ready=False SandboxSuspended`, shown as *paused*. Only workspaces with a
+  PVC are paused (409 otherwise). *Resume* (`…/resume`) patches the owner's
+  current SSH keys and a fresh clone token into the Sandbox's Pod template
+  (its env is otherwise frozen at creation, so a removed key would work
+  again) and sets it `Running`: a new Pod on the PVC's node, usually ready
+  within seconds. Connecting through the tunnel resumes a paused workspace
+  by itself (owner only; 409 `workspace-starting`), and `agentloop
+  ssh-proxy` retries for up to 3 minutes, printing *workspace is starting*;
+  VS Code needs `remote.SSH.connectTimeout` 180 for that. The daemon needs
+  `get`/`patch` on `sandboxes.agents.x-k8s.io`.
+
 #### SSH into a workspace
 
 `ssh` reaches a workspace through the daemon over HTTPS (#1516, B2); there is

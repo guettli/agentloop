@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 
@@ -23,8 +24,14 @@ type WorkspaceManager interface {
 	Create(ctx context.Context, loop string, req k8s.WorkspaceRequest) (*k8s.Workspace, error)
 	Delete(ctx context.Context, loop, name string) error
 	// SSHTarget returns the workspace and its sshd's address; errors are
-	// k8s.ErrWorkspaceNotFound, k8s.ErrWorkspaceNotReady or a backend error.
+	// k8s.ErrWorkspaceNotFound, k8s.ErrWorkspaceNotReady,
+	// k8s.ErrWorkspaceSuspended or a backend error.
 	SSHTarget(ctx context.Context, loop, name string) (*k8s.Workspace, string, error)
+	// Suspend pauses a workspace (#1551); k8s.ErrWorkspaceNotPersistent for
+	// one whose state is on emptyDir.
+	Suspend(ctx context.Context, loop, name string) error
+	// Resume starts a paused workspace again with refreshed credentials.
+	Resume(ctx context.Context, loop, name string, refresh k8s.WorkspaceRefresh) error
 }
 
 // workspaceBackendError answers a failed agent-sandbox call; the details
@@ -150,5 +157,83 @@ func toAPIWorkspace(ws k8s.Workspace) apiv1.Workspace {
 		Sandbox:   ws.Sandbox,
 		SshKeys:   &ws.SSHKeys,
 		SshUser:   strPtrOrNil(ws.SSHUser),
+		Suspended: &ws.Suspended,
 	}
+}
+
+// SuspendRepoWorkspace pauses one of the repo's workspaces (#1551).
+func (h *apiHandler) SuspendRepoWorkspace(w http.ResponseWriter, r *http.Request, name apiv1.RepoName, workspace string) {
+	if !h.workspaceRepo(w, r, name) {
+		return
+	}
+	err := h.s.cfg.Workspaces.Suspend(r.Context(), name, workspace)
+	if !h.workspaceStateError(w, r, name, workspace, "suspend", err) {
+		return
+	}
+	user, _ := h.s.authenticatedUser(r)
+	slog.InfoContext(r.Context(), "workspace suspended", "component", "webui", "repo", name, "workspace", workspace, "by", user)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ResumeRepoWorkspace starts one of the repo's paused workspaces (#1551).
+func (h *apiHandler) ResumeRepoWorkspace(w http.ResponseWriter, r *http.Request, name apiv1.RepoName, workspace string) {
+	if !h.workspaceRepo(w, r, name) {
+		return
+	}
+	// SSHTarget reads just this claim, and returns it (with its owner) also
+	// while it is paused or not ready.
+	ws, _, err := h.s.cfg.Workspaces.SSHTarget(r.Context(), name, workspace)
+	if ws == nil {
+		if err == nil {
+			err = k8s.ErrWorkspaceNotFound
+		}
+		h.workspaceStateError(w, r, name, workspace, "resume", err)
+		return
+	}
+	refresh, err := h.workspaceRefresh(name, ws.Owner)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	err = h.s.cfg.Workspaces.Resume(r.Context(), name, workspace, refresh)
+	if !h.workspaceStateError(w, r, name, workspace, "resume", err) {
+		return
+	}
+	user, _ := h.s.authenticatedUser(r)
+	slog.InfoContext(r.Context(), "workspace resumed", "component", "webui", "repo", name, "workspace", workspace, "by", user)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// workspaceRefresh is what a resumed workspace of owner gets afresh: the
+// owner's current SSH keys (a removed key stops working) and a new clone
+// token.
+func (h *apiHandler) workspaceRefresh(repo, owner string) (k8s.WorkspaceRefresh, error) {
+	stored, err := h.s.cfg.Store.ListSSHKeys(owner)
+	if err != nil {
+		return k8s.WorkspaceRefresh{}, fmt.Errorf("read SSH keys: %w", err)
+	}
+	keys := make([]string, 0, len(stored))
+	for _, k := range stored {
+		keys = append(keys, k.AuthorizedKey)
+	}
+	return k8s.WorkspaceRefresh{SSHKeys: keys, GitToken: h.s.mintWorkspaceGitToken(repo, h.s.now())}, nil
+}
+
+// workspaceStateError answers a failed suspend/resume and reports whether
+// the handler may go on (err == nil).
+func (h *apiHandler) workspaceStateError(w http.ResponseWriter, r *http.Request, repo, workspace, op string, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, k8s.ErrWorkspaceNotFound):
+		writeJSONError(w, http.StatusNotFound, "workspace "+workspace+" not found")
+	case errors.Is(err, k8s.ErrWorkspaceNotPersistent):
+		writeJSONError(w, http.StatusConflict, "workspace "+workspace+" keeps its state on emptyDir (created before suspend existed); suspending it would lose unpushed work")
+	case errors.Is(err, k8s.ErrWorkspaceNotReady):
+		writeJSONError(w, http.StatusConflict, "workspace "+workspace+" has no Sandbox yet")
+	default:
+		slog.ErrorContext(r.Context(), op+" workspace", "component", "webui", "repo", repo, "workspace", workspace, "err", err)
+		writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
+	}
+	return false
 }

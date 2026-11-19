@@ -33,7 +33,8 @@
     Terminal: <code class="sel">ssh {target}</code> (checkout in <code>{workspaceFolder}</code>).
     Needs the one-time setup under <em>SSH access</em> on the repo's Workspaces tab: the
     <code>agentloop</code> binary, an <code>ssh</code> token and the <code>Host {prefix}--*</code>
-    block. JetBrains Gateway and Cursor take the same host.
+    block. JetBrains Gateway and Cursor take the same host. A paused workspace starts when you
+    connect; set VS Code's <code>remote.SSH.connectTimeout</code> to 180 so it waits for that.
   </p>
 {:else if !sshUsableRepo(repo)}
   <p class="error">

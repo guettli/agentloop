@@ -2348,6 +2348,88 @@ paths:
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
 
+  /api/v1/repos/{name}/workspaces/{workspace}/suspend:
+    post:
+      operationId: suspendRepoWorkspace
+      tags: [workspaces]
+      summary: Pause an IDE workspace (#1551).
+      description: |
+        Stops the workspace's Pod; its PVC keeps the checkout and HOME until
+        the workspace is resumed. Only for workspaces whose /data is on a PVC
+        (created since #1551); suspending a paused workspace does nothing.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Suspended (or already suspended).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The workspace keeps its state on emptyDir (created before #1551) or has no Sandbox yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/repos/{name}/workspaces/{workspace}/resume:
+    post:
+      operationId: resumeRepoWorkspace
+      tags: [workspaces]
+      summary: Resume a paused IDE workspace (#1551).
+      description: |
+        Starts a new Pod for the workspace on the node of its PVC, with the
+        owner's current SSH keys and a fresh clone token. The workspace is
+        ready a few seconds later (`Workspace.ready`); resuming a running
+        workspace does nothing. `agentloop ssh-proxy` resumes a paused
+        workspace by itself.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Resuming (or already running).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The workspace has no Sandbox yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
   /api/v1/repos/{name}/workspaces/{workspace}/ssh:
     get:
       operationId: connectRepoWorkspaceSSH
@@ -2390,7 +2472,9 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: The workspace is not ready yet.
+          description: |
+            The workspace is not ready yet. For a paused workspace the
+            request resumes it first (code `workspace-starting`); retry.
           content:
             application/json:
               schema:
@@ -3186,6 +3270,9 @@ components:
           description: |
             Login name for SSH, read from the workspace's sshd. Absent while
             the workspace is not ready, or when its image predates SSH access.
+        suspended:
+          type: boolean
+          description: The workspace is paused (no Pod); its PVC keeps its state (#1551).
     SSHKey:
       type: object
       description: An SSH public key of the caller (#1516 B2).
