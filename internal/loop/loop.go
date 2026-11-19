@@ -6906,7 +6906,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			return err
 		}
 	}
-	// Activate pre-commit hooks if the clone ships a .pre-commit-config.yaml,
+	// Activate pre-commit hooks if the clone ships a prek.toml or .pre-commit-config.yaml,
 	// so commits the agent makes run the same checks a developer would locally.
 	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
 		return err
