@@ -558,6 +558,17 @@ export const api = {
     request<Workspace[]>("GET", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`),
   createRepoWorkspace: (name: string, body: WorkspaceCreate) =>
     request<Workspace>("POST", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`, body),
+  // Pause / resume a workspace (#1551); its PVC keeps the state.
+  suspendRepoWorkspace: (name: string, workspace: string) =>
+    request<undefined>(
+      "POST",
+      `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}/suspend`,
+    ),
+  resumeRepoWorkspace: (name: string, workspace: string) =>
+    request<undefined>(
+      "POST",
+      `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}/resume`,
+    ),
   deleteRepoWorkspace: (name: string, workspace: string) =>
     request<undefined>(
       "DELETE",

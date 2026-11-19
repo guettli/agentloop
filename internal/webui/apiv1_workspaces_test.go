@@ -25,6 +25,27 @@ type fakeWorkspaces struct {
 	target    *k8s.Workspace
 	targetErr error
 	addr      string
+	suspended []string // "loop name"
+	resumed   []string // "loop name"
+	refreshes []k8s.WorkspaceRefresh
+	stateErr  error
+}
+
+func (f *fakeWorkspaces) Suspend(_ context.Context, loop, name string) error {
+	if f.stateErr != nil {
+		return f.stateErr
+	}
+	f.suspended = append(f.suspended, loop+" "+name)
+	return nil
+}
+
+func (f *fakeWorkspaces) Resume(_ context.Context, loop, name string, refresh k8s.WorkspaceRefresh) error {
+	if f.stateErr != nil {
+		return f.stateErr
+	}
+	f.resumed = append(f.resumed, loop+" "+name)
+	f.refreshes = append(f.refreshes, refresh)
+	return nil
 }
 
 func (f *fakeWorkspaces) SSHTarget(_ context.Context, loop, name string) (*k8s.Workspace, string, error) {
@@ -174,5 +195,69 @@ func TestAPIv1WorkspacesTokenScopes(t *testing.T) {
 	}
 	if len(fake.created)+len(fake.deleted) != 0 {
 		t.Errorf("read token changed workspaces: %v %v", fake.created, fake.deleted)
+	}
+}
+
+func TestAPIv1WorkspaceSuspendResume(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	fake := &fakeWorkspaces{list: []k8s.Workspace{{Name: "ws-demo-1", Loop: "demo", Owner: "alice"}}}
+	s.cfg.Workspaces = fake
+	if w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/ssh-keys", `{"key":"`+testCLIPubKey+`"}`); w.Code != http.StatusCreated {
+		t.Fatalf("add key: %d %s", w.Code, w.Body)
+	}
+	if w := authedAPIAs(t, s, "bob", http.MethodPost, "/api/v1/repos/demo/workspaces/ws-demo-1/suspend", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("suspend: %d %s", w.Code, w.Body)
+	}
+	if w := authedAPIAs(t, s, "bob", http.MethodPost, "/api/v1/repos/demo/workspaces/ws-demo-1/resume", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("resume: %d %s", w.Code, w.Body)
+	}
+	if fmt.Sprint(fake.suspended, fake.resumed) != "[demo ws-demo-1] [demo ws-demo-1]" {
+		t.Errorf("calls %v %v", fake.suspended, fake.resumed)
+	}
+	// The refresh carries the owner's keys (alice's, not the caller's) and a
+	// clone token when the git proxy is configured.
+	if r := fake.refreshes[0]; len(r.SSHKeys) != 1 || !strings.Contains(r.SSHKeys[0], "laptop") {
+		t.Errorf("refresh %+v", r)
+	}
+	if w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/repos/demo/workspaces/missing/resume", ""); w.Code != http.StatusNotFound {
+		t.Errorf("unknown: %d", w.Code)
+	}
+	fake.stateErr = k8s.ErrWorkspaceNotPersistent
+	if w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/repos/demo/workspaces/ws-demo-1/suspend", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "emptyDir") {
+		t.Errorf("not persistent: %d %s", w.Code, w.Body)
+	}
+}
+
+// Connecting to a paused workspace resumes it (#1551) and answers 409
+// workspace-starting; someone else's paused workspace is not touched.
+func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	fake := &fakeWorkspaces{
+		target:    &k8s.Workspace{Name: "ws-demo-1", Owner: "alice", Suspended: true},
+		targetErr: k8s.ErrWorkspaceSuspended,
+	}
+	s.cfg.Workspaces = fake
+	tunnel := func(user string) *httptest.ResponseRecorder {
+		_, tok, err := s.cfg.Store.NewToken(user, "ssh", []string{store.TokenScopeSSH}, time.Time{}, s.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/repos/demo/workspaces/ws-demo-1/ssh", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	if w := tunnel("bob"); w.Code != http.StatusForbidden || len(fake.resumed) != 0 {
+		t.Fatalf("bob: %d, resumed %v", w.Code, fake.resumed)
+	}
+	w := tunnel("alice")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "workspace-starting") {
+		t.Fatalf("alice: %d %s", w.Code, w.Body)
+	}
+	if fmt.Sprint(fake.resumed) != "[demo ws-demo-1]" {
+		t.Errorf("resumed %v", fake.resumed)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,4 +176,57 @@ func TestSSHProxyCmdHostAlias(t *testing.T) {
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "is not agentloop--<repo>--<workspace>") {
 		t.Errorf("bad alias: %v", err)
 	}
+}
+
+// A starting workspace (409, then 502 while its sshd comes up) is waited
+// for; a 502 without a preceding 409 and a 409 past the wait are errors.
+func TestSSHProxyWaitsForStartingWorkspace(t *testing.T) {
+	var calls atomic.Int32
+	answers := []int{http.StatusConflict, http.StatusConflict, http.StatusBadGateway, 0}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(calls.Add(1)) - 1
+		if n < len(answers) && answers[n] != 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(answers[n])
+			_, _ = w.Write([]byte(`{"error":"workspace is starting","code":"workspace-starting"}`))
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = c.Close(websocket.StatusNormalClosure, "")
+	}))
+	t.Cleanup(ts.Close)
+	var progress strings.Builder
+	opts := sshProxyOptions{server: ts.URL, tokenFile: writeTempToken(t), retryEvery: time.Millisecond, progress: &progress}
+	if err := runSSHProxy(context.Background(), strings.NewReader(""), io.Discard, "acme", "ws-1", opts); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 4 || !strings.Contains(progress.String(), "workspace is starting") {
+		t.Errorf("calls %d, progress %q", calls.Load(), progress.String())
+	}
+
+	// 502 straight away: no wait.
+	calls.Store(0)
+	answers = []int{http.StatusBadGateway, 0}
+	if err := runSSHProxy(context.Background(), strings.NewReader(""), io.Discard, "acme", "ws-1", opts); err == nil || calls.Load() != 1 {
+		t.Errorf("502 first: %v after %d calls", err, calls.Load())
+	}
+	// Still starting when the wait is over.
+	calls.Store(0)
+	answers = []int{409, 409, 409, 409, 409, 409, 409, 409, 409, 409}
+	opts.startWait, opts.retryEvery = 5*time.Millisecond, 2*time.Millisecond
+	if err := runSSHProxy(context.Background(), strings.NewReader(""), io.Discard, "acme", "ws-1", opts); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Errorf("never ready: %v", err)
+	}
+}
+
+func writeTempToken(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

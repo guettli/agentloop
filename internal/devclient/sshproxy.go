@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/spf13/cobra"
@@ -23,7 +24,18 @@ type sshProxyOptions struct {
 	tokenFile   string
 	hostAlias   string
 	aliasPrefix string
+	// startWait is how long to wait for a starting (or paused, which the
+	// daemon then resumes) workspace; 0 means defaultStartWait.
+	startWait time.Duration
+	// retryEvery is the pause between attempts; 0 means 3 s.
+	retryEvery time.Duration
+	// progress gets "workspace is starting" notes (ssh shows stderr).
+	progress io.Writer
 }
+
+// defaultStartWait covers a resume: the new Pod is usually up in seconds,
+// but its image may have to be pulled on the node first.
+const defaultStartWait = 3 * time.Minute
 
 // defaultSSHAliasPrefix starts the host aliases of `ssh-proxy --host-alias`:
 // agentloop--<repo>--<workspace>.
@@ -77,6 +89,7 @@ func NewSSHProxyCmd() *cobra.Command {
 				}
 				args = []string{repo, ws}
 			}
+			opts.progress = cmd.ErrOrStderr()
 			return runSSHProxy(cmd.Context(), os.Stdin, os.Stdout, args[0], args[1], opts)
 		},
 	}
@@ -215,14 +228,9 @@ func runSSHProxy(ctx context.Context, in io.Reader, out io.Writer, repo, workspa
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
-	})
-	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
-	}
+	c, err := dialTunnel(ctx, target, token, opts)
 	if err != nil {
-		return sshProxyDialError(resp, err)
+		return err
 	}
 	conn := websocket.NetConn(ctx, c, websocket.MessageBinary)
 	defer func() { _ = conn.Close() }()
@@ -238,6 +246,54 @@ func runSSHProxy(ctx context.Context, in io.Reader, out io.Writer, repo, workspa
 		return fmt.Errorf("ssh tunnel: %w", err)
 	}
 	return nil
+}
+
+// dialTunnel opens the tunnel. While the daemon answers 409 (the workspace
+// is starting, or was paused and is being resumed, #1551) it retries for
+// opts.startWait; once it has seen a 409 it also retries 502, the new Pod
+// whose sshd is not listening yet.
+func dialTunnel(ctx context.Context, target, token string, opts sshProxyOptions) (*websocket.Conn, error) {
+	wait, every := opts.startWait, opts.retryEvery
+	if wait == 0 {
+		wait = defaultStartWait
+	}
+	if every == 0 {
+		every = 3 * time.Second
+	}
+	progress := opts.progress
+	if progress == nil {
+		progress = io.Discard
+	}
+	deadline := time.Now().Add(wait)
+	starting := false
+	for {
+		c, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		})
+		if err == nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return c, nil
+		}
+		derr := sshProxyDialError(resp, err)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		retry := resp != nil && (resp.StatusCode == http.StatusConflict || (starting && resp.StatusCode == http.StatusBadGateway))
+		if !retry || time.Now().After(deadline) {
+			return nil, derr
+		}
+		if !starting {
+			_, _ = fmt.Fprintln(progress, "agentloop: workspace is starting, waiting…")
+			starting = true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(every):
+		}
+	}
 }
 
 // sshProxyDialError turns a refused upgrade into the daemon's message.

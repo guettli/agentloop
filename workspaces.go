@@ -22,6 +22,14 @@ func (k k8sWorkspaces) SSHTarget(ctx context.Context, loop, name string) (*k8s.W
 	return k8s.WorkspaceSSHTarget(ctx, k.client, k.client.Namespace, loop, name)
 }
 
+func (k k8sWorkspaces) Suspend(ctx context.Context, loop, name string) error {
+	return k8s.SuspendWorkspace(ctx, k.client, k.client.Namespace, loop, name)
+}
+
+func (k k8sWorkspaces) Resume(ctx context.Context, loop, name string, refresh k8s.WorkspaceRefresh) error {
+	return k8s.ResumeWorkspace(ctx, k.client, k.client.Namespace, loop, name, refresh)
+}
+
 func (k k8sWorkspaces) Delete(ctx context.Context, loop, name string) error {
 	return k8s.DeleteWorkspace(ctx, k.client, k.client.Namespace, loop, name)
 }

@@ -121,8 +121,23 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 		// Checked before readiness, so others learn nothing about its state.
 		writeJSONError(w, http.StatusForbidden, "only the workspace's owner can connect to it")
 		return
+	case errors.Is(err, k8s.ErrWorkspaceSuspended):
+		// Connecting wakes a paused workspace (#1551): only its owner gets
+		// here. ssh-proxy retries until the new Pod is up.
+		refresh, rerr := h.workspaceRefresh(name, ws.Owner)
+		if rerr == nil {
+			rerr = h.s.cfg.Workspaces.Resume(r.Context(), name, workspace, refresh)
+		}
+		if rerr != nil {
+			slog.ErrorContext(r.Context(), "resume workspace on connect", "component", "webui", "repo", name, "workspace", workspace, "err", rerr)
+			writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
+			return
+		}
+		slog.InfoContext(r.Context(), "workspace resumed on connect", "component", "webui", "repo", name, "workspace", workspace, "user", p.username)
+		writeJSONErrorCode(w, http.StatusConflict, "workspace "+workspace+" was paused and is starting", "workspace-starting")
+		return
 	case errors.Is(err, k8s.ErrWorkspaceNotReady):
-		writeJSONError(w, http.StatusConflict, "workspace "+workspace+" is not ready yet")
+		writeJSONErrorCode(w, http.StatusConflict, "workspace "+workspace+" is not ready yet", "workspace-starting")
 		return
 	case err != nil:
 		slog.ErrorContext(r.Context(), "ssh target", "component", "webui", "repo", name, "workspace", workspace, "err", err)
