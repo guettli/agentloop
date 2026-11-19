@@ -1,0 +1,26 @@
+# Betterleaks config, used by the pre-commit hook (see .pre-commit-config.yaml).
+# Scan all files: betterleaks dir . --config .betterleaks.toml
+#
+# Inherits the built-in rules and filters. The [[allowlists]] below are added
+# on top of them (unlike a top-level `filter`, which would replace the
+# built-in global filter in betterleaks v1).
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Go tests use fake tokens and passwords"
+targetRules = ["generic-api-key", "generic-password", "generic-credential-uri"]
+paths = ['''_test\.go$''']
+
+[[allowlists]]
+description = "Doc comment showing what the redactor rewrites"
+condition = "AND"
+paths = ['''^internal/redact/content\.go$''']
+regexTarget = "line"
+regexes = ['''user:pass@host''']
+
+[[allowlists]]
+description = "Commented-out Secret template with a paste-the-key-here placeholder"
+targetRules = ["private-key"]
+paths = ['''^contrib/k8s/agentloop\.yaml$''']
