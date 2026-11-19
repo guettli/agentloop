@@ -943,6 +943,18 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
   ssh-proxy` retries for up to 3 minutes, printing *workspace is starting*;
   VS Code needs `remote.SSH.connectTimeout` 180 for that. The daemon needs
   `get`/`patch` on `sandboxes.agents.x-k8s.io`.
+- **Idle timer (#1551).** Every minute the daemon pauses a ready workspace
+  with no open SSH tunnel whose last activity is older than
+  `--workspace-idle-timeout` (default 2h; 0 never pauses). Activity is the
+  daemon's count of open tunnels plus the time the last one closed, written
+  to the claim as `agentloop.io/last-active` so a restart does not reset it;
+  after a restart nothing is paused before a full timeout has passed. An
+  open tunnel counts however quiet it is (a VS Code window left open keeps
+  its workspace running); the daemon pings each tunnel every 30 s and ends
+  one whose client stops answering (a laptop gone to sleep). The decision
+  and the start of a new tunnel share a lock, so a connect never lands on a
+  workspace being paused; it finds it paused and resumes it. Workspaces
+  without a PVC are never paused.
 
 #### SSH into a workspace
 

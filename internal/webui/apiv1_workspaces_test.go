@@ -29,9 +29,23 @@ type fakeWorkspaces struct {
 	resumed   []string // "loop name"
 	refreshes []k8s.WorkspaceRefresh
 	stateErr  error
+	all       []k8s.Workspace
+	marked    []string // "name time"
+	// onSuspend runs inside Suspend (to observe the idle timer's lock).
+	onSuspend func()
+}
+
+func (f *fakeWorkspaces) ListAll(_ context.Context) ([]k8s.Workspace, error) { return f.all, nil }
+
+func (f *fakeWorkspaces) MarkActive(_ context.Context, name string, t time.Time) error {
+	f.marked = append(f.marked, name+" "+t.UTC().Format(time.RFC3339))
+	return nil
 }
 
 func (f *fakeWorkspaces) Suspend(_ context.Context, loop, name string) error {
+	if f.onSuspend != nil {
+		f.onSuspend()
+	}
 	if f.stateErr != nil {
 		return f.stateErr
 	}

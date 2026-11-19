@@ -34,8 +34,11 @@ const (
 
 	// workspaceOwnerAnnotation and workspaceBranchAnnotation record who
 	// created a workspace and which branch it checked out.
-	workspaceOwnerAnnotation  = "agentloop.io/workspace-owner"
-	workspaceBranchAnnotation = "agentloop.io/workspace-branch"
+	workspaceOwnerAnnotation = "agentloop.io/workspace-owner"
+	// workspaceLastActiveAnnotation is when the workspace's last SSH tunnel
+	// closed (RFC 3339), for the idle timer (#1551).
+	workspaceLastActiveAnnotation = "agentloop.io/last-active"
+	workspaceBranchAnnotation     = "agentloop.io/workspace-branch"
 	// workspaceSSHKeysAnnotation records how many of the owner's SSH keys the
 	// workspace was given.
 	workspaceSSHKeysAnnotation = "agentloop.io/workspace-ssh-keys"
@@ -178,6 +181,8 @@ type Workspace struct {
 	// Suspended: the workspace's Sandbox is paused (no Pod); its PVC keeps
 	// the state until it is resumed (#1551).
 	Suspended bool
+	// LastActive is when its last SSH tunnel closed; zero if none has.
+	LastActive time.Time
 }
 
 // ErrWorkspaceNotFound is returned for a workspace that does not exist in
@@ -273,6 +278,9 @@ func (c sandboxClaim) workspace() Workspace {
 		Reason:  "Pending",
 	}
 	w.SSHKeys, _ = strconv.Atoi(c.Metadata.Annotations[workspaceSSHKeysAnnotation])
+	if t, err := time.Parse(time.RFC3339, c.Metadata.Annotations[workspaceLastActiveAnnotation]); err == nil {
+		w.LastActive = t
+	}
 	if c.Metadata.CreationTimestamp != nil {
 		w.Created = *c.Metadata.CreationTimestamp
 	}

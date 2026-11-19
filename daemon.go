@@ -50,6 +50,7 @@ func newDaemonCmd() *cobra.Command {
 		debugAddr      string
 		workspaces     bool
 		wsStorage      k8s.WorkspaceStorage
+		wsIdle         time.Duration
 		sshAliasPrefix string
 		prebuild       bool
 		cacheRepo      string
@@ -449,10 +450,13 @@ func newDaemonCmd() *cobra.Command {
 				// but never fails the delete.
 				RepoOffboarder: newRepoOffboarder(webhookBaseURL, webhookSecret),
 				Workspaces:     workspaceMgr,
+				// Pause workspaces without an SSH tunnel (#1551 stage C).
+				WorkspaceIdleTimeout: wsIdle,
 			})
 			if err != nil {
 				return err
 			}
+			go s.RunWorkspaceIdle(ctx)
 
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
@@ -604,6 +608,8 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&wsStorage.Class, "workspace-storage-class", "",
 		"StorageClass of the PVC that keeps a workspace's /data (checkout and HOME) across Pods; default: the cluster's default StorageClass; on Liqo virtual nodes use liqo")
 	cmd.Flags().StringVar(&wsStorage.DataSize, "workspace-data-size", "10Gi", "size of a workspace's /data PVC (checkout and HOME)")
+	cmd.Flags().DurationVar(&wsIdle, "workspace-idle-timeout", 2*time.Hour,
+		"pause an IDE workspace after this long without an open SSH tunnel; it resumes on the next connect (0: never)")
 	cmd.Flags().BoolVar(&wsStorage.Disabled, "workspace-ephemeral", false,
 		"keep workspaces' /data on emptyDir (lost with the Pod), as before #1551")
 	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
