@@ -175,6 +175,9 @@ type Workspace struct {
 	// SSHUser is the login name of the workspace's sshd, read from its
 	// banner; "" while not ready or for an image without it.
 	SSHUser string
+	// Suspended: the workspace's Sandbox is paused (no Pod); its PVC keeps
+	// the state until it is resumed (#1551).
+	Suspended bool
 }
 
 // ErrWorkspaceNotFound is returned for a workspace that does not exist in
@@ -280,6 +283,9 @@ func (c sandboxClaim) workspace() Workspace {
 			w.Message = cond.Message
 		}
 	}
+	// agent-sandbox reports a paused Sandbox on the claim as Ready=False
+	// with this reason (verified on v1.0.8).
+	w.Suspended = !w.Ready && w.Reason == sandboxSuspendedReason
 	return w
 }
 

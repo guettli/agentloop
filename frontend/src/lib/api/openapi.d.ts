@@ -1294,6 +1294,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{name}/workspaces/{workspace}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause an IDE workspace (#1551).
+         * @description Stops the workspace's Pod; its PVC keeps the checkout and HOME until
+         *     the workspace is resumed. Only for workspaces whose /data is on a PVC
+         *     (created since #1551); suspending a paused workspace does nothing.
+         */
+        post: operations["suspendRepoWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/workspaces/{workspace}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume a paused IDE workspace (#1551).
+         * @description Starts a new Pod for the workspace on the node of its PVC, with the
+         *     owner's current SSH keys and a fresh clone token. The workspace is
+         *     ready a few seconds later (`Workspace.ready`); resuming a running
+         *     workspace does nothing. `agentloop ssh-proxy` resumes a paused
+         *     workspace by itself.
+         */
+        post: operations["resumeRepoWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}/workspaces/{workspace}/ssh": {
         parameters: {
             query?: never;
@@ -1736,6 +1782,8 @@ export interface components {
              *     the workspace is not ready, or when its image predates SSH access.
              */
             sshUser?: string;
+            /** @description The workspace is paused (no Pod); its PVC keeps its state (#1551). */
+            suspended?: boolean;
         };
         /** @description An SSH public key of the caller (#1516 B2). */
         SSHKey: {
@@ -6045,6 +6093,86 @@ export interface operations {
             503: components["responses"]["WorkspacesUnavailable"];
         };
     };
+    suspendRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suspended (or already suspended). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The workspace keeps its state on emptyDir (created before */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    resumeRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resuming (or already running). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The workspace has no Sandbox yet. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
     connectRepoWorkspaceSSH: {
         parameters: {
             query?: never;
@@ -6081,7 +6209,10 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            /** @description The workspace is not ready yet. */
+            /**
+             * @description The workspace is not ready yet. For a paused workspace the
+             *     request resumes it first (code `workspace-starting`); retry.
+             */
             409: {
                 headers: {
                     [name: string]: unknown;

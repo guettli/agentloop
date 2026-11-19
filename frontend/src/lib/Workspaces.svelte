@@ -38,7 +38,7 @@
     try {
       const list = await api.listRepoWorkspaces(forRepo);
       if (gen !== generation || !alive) return;
-      workspaces = list;
+      workspaces = applyPending(list);
       error = null;
       unavailable = null;
     } catch (e) {
@@ -59,7 +59,7 @@
   function schedule(gen: number) {
     clearTimeout(timer);
     if (gen !== generation || !alive || unavailable) return;
-    const starting = workspaces.some((w) => !w.ready);
+    const starting = workspaces.some((w) => !w.ready && !w.suspended) || Object.keys(pending).length > 0;
     const delay = error ? 30000 : starting ? 3000 : 15000;
     timer = setTimeout(() => void load(gen), delay);
   }
@@ -77,6 +77,44 @@
       error = formatError(err);
     } finally {
       creating = false;
+    }
+  }
+
+  let toggling = $state<Record<string, boolean>>({});
+  // A pause or resume the server does not show yet: the target state and
+  // since when. Until it does (or two minutes pass) the list keeps the
+  // target state and polls fast.
+  let pending: Record<string, { suspended: boolean; since: number }> = {};
+
+  function applyPending(list: Workspace[]): Workspace[] {
+    const now = Date.now();
+    return list.map((w) => {
+      const p = pending[w.name];
+      if (!p) return w;
+      const done = p.suspended ? !!w.suspended : w.ready;
+      if (done || now - p.since > 120000) {
+        delete pending[w.name];
+        return w;
+      }
+      return { ...w, suspended: p.suspended, ready: false, reason: p.suspended ? "Suspending" : "Resuming" };
+    });
+  }
+
+  // Pause or resume a workspace (#1551); the list poll shows the new state.
+  async function setPaused(ws: Workspace, pause: boolean) {
+    toggling = { ...toggling, [ws.name]: true };
+    error = null;
+    try {
+      if (pause) await api.suspendRepoWorkspace(repo, ws.name);
+      else await api.resumeRepoWorkspace(repo, ws.name);
+      pending[ws.name] = { suspended: pause, since: Date.now() };
+      workspaces = applyPending(workspaces);
+      schedule(generation);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      const { [ws.name]: _, ...rest } = toggling;
+      toggling = rest;
     }
   }
 
@@ -109,6 +147,7 @@
     clearTimeout(timer);
     loaded = false;
     workspaces = [];
+    pending = {};
     error = null;
     unavailable = null;
     void load(gen);
@@ -171,7 +210,9 @@
               <td>{#if ws.branch}<code>{ws.branch}</code>{:else}<span class="muted">base branch</span>{/if}</td>
               <td>{ws.owner}</td>
               <td>
-                {#if ws.ready}
+                {#if ws.suspended}
+                  <span class="badge grey" title="No Pod; the checkout and HOME are kept on its volume">paused</span>
+                {:else if ws.ready}
                   <span class="badge green">ready</span>
                 {:else if ws.reason.includes(": ")}
                   <!-- a stuck container, e.g. "clone-repo: CrashLoopBackOff" -->
@@ -185,6 +226,10 @@
               <td style="text-align:right;white-space:nowrap">
                 {#if ws.ready}
                   <button type="button" onclick={() => (showSSH = ws)}>Connect</button>
+                  <button type="button" disabled={toggling[ws.name]} onclick={() => setPaused(ws, true)}
+                    title="Stop the Pod; the checkout and HOME stay on the workspace's volume">Pause</button>
+                {:else if ws.suspended}
+                  <button type="button" disabled={toggling[ws.name]} onclick={() => setPaused(ws, false)}>Resume</button>
                 {/if}
                 <button type="button" disabled={stopping[ws.name]} onclick={() => (confirmStop = ws)}>
                   {stopping[ws.name] ? "Stopping…" : "Stop"}
