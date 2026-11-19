@@ -341,7 +341,7 @@ func isolateWorkerEnv(t *testing.T) {
 	old := serviceAccountTokenPath
 	serviceAccountTokenPath = filepath.Join(t.TempDir(), "no-token")
 	t.Cleanup(func() { serviceAccountTokenPath = old })
-	for _, k := range leaderOnlyEnv {
+	for _, k := range leaderOnlyEnvSet(os.Environ()) {
 		t.Setenv(k, "")
 		if err := os.Unsetenv(k); err != nil {
 			t.Fatal(err)
@@ -380,6 +380,21 @@ func TestCheckWorkerIsolationLeaderEnv(t *testing.T) {
 		if !strings.Contains(err.Error(), k) {
 			t.Errorf("error should name %s, got %q", k, err)
 		}
+	}
+}
+
+func TestLeaderOnlyEnvSetMatchesAdminTokenSuffix(t *testing.T) {
+	got := leaderOnlyEnvSet([]string{
+		"HOME=/home/agentloop",
+		"GITHUB_TOKEN=ghp_x",
+		"CODEBERG_ADMIN_TOKEN=x",
+		"SOPS_AGE_KEY=AGE-SECRET-KEY-x",
+		"GITHUB_ADMIN_TOKEN=",
+		"OTEL_CLICKHOUSE_PASSWORD=x",
+	})
+	want := []string{"CODEBERG_ADMIN_TOKEN", "GITHUB_ADMIN_TOKEN", "SOPS_AGE_KEY"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("leaderOnlyEnvSet = %v, want %v (GITHUB_TOKEN and the worker's own OTEL_CLICKHOUSE_PASSWORD are allowed)", got, want)
 	}
 }
 

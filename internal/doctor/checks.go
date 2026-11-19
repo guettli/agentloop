@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,17 +313,37 @@ var serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/tok
 // leaderOnlyEnv are env vars only the daemon may hold. A worker runs an
 // untrusted agent, so any of these in its environment is a leak (issue #1541):
 // AGENTLOOP_TOKEN_ENC_KEY decrypts every Web UI user's stored forge token,
-// AGENTLOOP_WEBHOOK_SECRET forges webhook deliveries, CLICKHOUSE_DSN reads
-// every tenant's telemetry, and the *_ADMIN_TOKEN family carries project-admin
-// forge rights (internal/auth AdminTokenForDomain).
+// AGENTLOOP_WEBHOOK_SECRET forges webhook deliveries, the bootstrap tokens log
+// into the Web UI/API, CLICKHOUSE_DSN / CLICKHOUSE_PASSWORD read every tenant's
+// telemetry, and SOPS_AGE_KEY decrypts a gitops repo's secrets. Any name ending
+// in leaderOnlyEnvSuffix is also leader-only (see leaderOnlyEnvSet).
 var leaderOnlyEnv = []string{
 	"AGENTLOOP_TOKEN_ENC_KEY",
 	"AGENTLOOP_WEBHOOK_SECRET",
+	"AGENTLOOP_BOOTSTRAP_TOKENS",
+	"AGENTLOOP_BOOTSTRAP_TOKENS_FILE",
 	"CLICKHOUSE_DSN",
-	"GITHUB_ADMIN_TOKEN",
-	"GITEA_ADMIN_TOKEN",
-	"GITLAB_ADMIN_TOKEN",
-	"FORGE_ADMIN_TOKEN",
+	"CLICKHOUSE_PASSWORD",
+	"SOPS_AGE_KEY",
+}
+
+// leaderOnlyEnvSuffix matches the project-admin forge tokens
+// (GITHUB_ADMIN_TOKEN, GITEA_ADMIN_TOKEN, GITLAB_ADMIN_TOKEN, FORGE_ADMIN_TOKEN;
+// internal/auth AdminTokenForDomain) and any future one named the same way.
+const leaderOnlyEnvSuffix = "_ADMIN_TOKEN"
+
+// leaderOnlyEnvSet returns the leader-only names present in environ
+// (os.Environ format), sorted.
+func leaderOnlyEnvSet(environ []string) []string {
+	var found []string
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasSuffix(k, leaderOnlyEnvSuffix) || slices.Contains(leaderOnlyEnv, k) {
+			found = append(found, k)
+		}
+	}
+	slices.Sort(found)
+	return found
 }
 
 // checkWorkerIsolation asserts the worker holds no ServiceAccount token and
@@ -333,12 +354,7 @@ func checkWorkerIsolation(_ context.Context, _ Profile, _ Options) (string, erro
 	if _, err := os.Stat(serviceAccountTokenPath); err == nil {
 		problems = append(problems, "a ServiceAccount token is mounted at "+serviceAccountTokenPath+" (set automountServiceAccountToken: false)")
 	}
-	var leaked []string
-	for _, k := range leaderOnlyEnv {
-		if _, ok := os.LookupEnv(k); ok {
-			leaked = append(leaked, k)
-		}
-	}
+	leaked := leaderOnlyEnvSet(os.Environ())
 	if len(leaked) > 0 {
 		problems = append(problems, "leader-only env vars are set: "+strings.Join(leaked, ", ")+" (do not envFrom the leader's Secret in the worker template)")
 	}
