@@ -34,7 +34,8 @@ func TestSuspendIdleWorkspaces(t *testing.T) {
 	}}
 	s.cfg.Workspaces = fake
 	endOpen := s.tunnelBegin("demo", "open-tunnel") // still open
-	s.tunnelBegin("demo", "recent-in-memory")()     // closed just now
+	s.tunnelBegin("demo", "recent-in-memory")(true) // closed just now
+	s.tunnelBegin("demo", "idle")(false)            // someone else's refused attempt
 	fake.marked = nil
 
 	s.suspendIdleWorkspaces(context.Background())
@@ -50,7 +51,7 @@ func TestSuspendIdleWorkspaces(t *testing.T) {
 	if len(fake.suspended) != 0 {
 		t.Errorf("after restart: %v", fake.suspended)
 	}
-	endOpen()
+	endOpen(true)
 }
 
 func TestSuspendIdleSkipsEphemeralAndHoldsLock(t *testing.T) {
@@ -99,11 +100,31 @@ func TestTunnelBeginMarksActive(t *testing.T) {
 	if s.wsActivity.open["demo/ws-1"] != 1 {
 		t.Fatalf("open %v", s.wsActivity.open)
 	}
-	end()
+	end(true)
 	if _, ok := s.wsActivity.open["demo/ws-1"]; ok || !s.wsActivity.last["demo/ws-1"].Equal(now) {
 		t.Errorf("after end: open %v last %v", s.wsActivity.open, s.wsActivity.last)
 	}
 	if fmt.Sprint(fake.marked) != "[ws-1 2026-11-19T12:00:00Z]" {
 		t.Errorf("marked %v", fake.marked)
+	}
+}
+
+// A refused attempt (not the owner, unknown workspace) counts while it runs
+// but leaves no activity behind, and gone workspaces are forgotten.
+func TestTunnelRefusedLeavesNoTrace(t *testing.T) {
+	s, _ := newTestServer(t)
+	fake := &fakeWorkspaces{}
+	s.cfg.Workspaces = fake
+	end := s.tunnelBegin("demo", "ws-x")
+	end(false)
+	if len(fake.marked) != 0 || !s.wsActivity.last["demo/ws-x"].IsZero() {
+		t.Errorf("refused attempt recorded: %v %v", fake.marked, s.wsActivity.last)
+	}
+	s.tunnelBegin("demo", "gone")(true)
+	s.cfg.WorkspaceIdleTimeout = time.Hour
+	fake.all = nil
+	s.suspendIdleWorkspaces(context.Background())
+	if _, ok := s.wsActivity.last["demo/gone"]; ok {
+		t.Error("gone workspace not pruned")
 	}
 }

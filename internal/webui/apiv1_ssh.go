@@ -115,8 +115,13 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 	// Counted from here, before the lookup: the idle timer cannot pause the
 	// workspace between this request finding it running and the tunnel
 	// opening (#1551). A refused attempt counts as activity too.
-	defer h.s.tunnelBegin(name, workspace)()
+	endTunnel := h.s.tunnelBegin(name, workspace)
+	ownerTunnel := false
+	defer func() { endTunnel(ownerTunnel) }()
 	ws, addr, err := h.s.cfg.Workspaces.SSHTarget(r.Context(), name, workspace)
+	// The owner's attempt at an existing workspace is activity, also while
+	// it is starting; anything refused before is not.
+	ownerTunnel = ws != nil && ws.Owner == p.username && !errors.Is(err, k8s.ErrWorkspaceNotFound)
 	switch {
 	case errors.Is(err, k8s.ErrWorkspaceNotFound):
 		writeJSONError(w, http.StatusNotFound, "workspace "+workspace+" not found")

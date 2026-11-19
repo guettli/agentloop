@@ -872,7 +872,8 @@ template is written once more.
 Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC in its
 namespace for `extensions.agents.x-k8s.io` `sandboxtemplates` (get, create,
 update), `sandboxwarmpools` (get, create, update) and `sandboxclaims` (get,
-list, create, delete).
+list, create, delete, patch: `agentloop.io/last-active` for the idle timer),
+and for `agents.x-k8s.io` `sandboxes` (get, patch: pause and resume, #1551).
 
 #### Workspaces in the web UI and API
 

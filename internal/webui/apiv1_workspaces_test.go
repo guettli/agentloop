@@ -268,8 +268,8 @@ func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
 		s.ServeHTTP(rec, req)
 		return rec
 	}
-	if w := tunnel("bob"); w.Code != http.StatusForbidden || len(fake.resumed) != 0 {
-		t.Fatalf("bob: %d, resumed %v", w.Code, fake.resumed)
+	if w := tunnel("bob"); w.Code != http.StatusForbidden || len(fake.resumed) != 0 || len(fake.marked) != 0 {
+		t.Fatalf("bob: %d, resumed %v, marked active %v", w.Code, fake.resumed, fake.marked)
 	}
 	w := tunnel("alice")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "workspace-starting") {
@@ -277,6 +277,9 @@ func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
 	}
 	if fmt.Sprint(fake.resumed) != "[demo ws-demo-1]" {
 		t.Errorf("resumed %v", fake.resumed)
+	}
+	if len(fake.marked) != 1 {
+		t.Errorf("owner's attempt not recorded as activity: %v", fake.marked)
 	}
 	// A workspace stuck on a container is not "starting": no retry code.
 	fake.target = &k8s.Workspace{Name: "ws-demo-1", Owner: "alice", Reason: "clone-repo: CrashLoopBackOff"}
