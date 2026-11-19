@@ -59,3 +59,12 @@ repos:
         entry: shellcheck
         language: system
         types: [shell]
+
+  # Block commits that contain secrets. betterleaks is pinned in mise.toml.
+  - repo: local
+    hooks:
+      - id: betterleaks
+        name: betterleaks (secrets)
+        entry: mise exec betterleaks -- betterleaks git --pre-commit --staged --redact --verbose --config .betterleaks.toml
+        language: system
+        pass_filenames: false

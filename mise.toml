@@ -10,6 +10,7 @@
 # toolchain (e.g. inside the node-based worker image, where the Go tools are
 # skipped anyway).
 [tools]
+betterleaks = "1.10.1"
 # Pinned to match go.mod / the golang:1.26 CI build image, so a mise-managed box
 # builds with the same Go as CI. On a box that already has a matching system Go
 # this is redundant; it matters for devcontainers / fresh boxes without Go.
