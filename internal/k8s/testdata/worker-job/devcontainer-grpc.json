@@ -27,6 +27,7 @@
         "name": "agentloop-acme-issue-42-run-20260101t000000z"
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "env": [
