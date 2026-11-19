@@ -50,6 +50,10 @@ type Config struct {
 	// RPDisplayName is shown by the platform's passkey UI.
 	RPDisplayName string
 
+	// WorkspaceIdleTimeout pauses a workspace without an open SSH tunnel
+	// after this long (#1551); 0 never pauses.
+	WorkspaceIdleTimeout time.Duration
+
 	// SSHAliasPrefix overrides the prefix of ssh host aliases
 	// (<prefix>--<repo>--<workspace>); empty derives it from the public
 	// origin (sshprefix.go, #1546).
@@ -319,6 +323,9 @@ type Server struct {
 	// cliLogins holds the device logins of `agentloop login` (#1516 B4).
 	cliLogins *cliLogins
 
+	// wsActivity counts open SSH tunnels for the idle timer (#1551).
+	wsActivity *workspaceActivity
+
 	// workspaceGitTransport, when set, carries the workspace git proxy's
 	// upstream requests (tests point it at a TLS test server).
 	workspaceGitTransport http.RoundTripper
@@ -370,7 +377,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ListForgeRepos == nil {
 		cfg.ListForgeRepos = defaultForgeRepoLister
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth(), cliLogins: newCLILogins()}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth(), cliLogins: newCLILogins(), wsActivity: newWorkspaceActivity(time.Now())}
 	s.routes()
 	return s, nil
 }

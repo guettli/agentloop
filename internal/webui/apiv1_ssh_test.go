@@ -241,3 +241,49 @@ func TestAPIv1WorkspaceSSHTunnel(t *testing.T) {
 		t.Errorf("sshd unreachable: %d", code)
 	}
 }
+
+// A client that stops answering pings (a laptop gone to sleep) loses its
+// tunnel, so the workspace's idle timer is not held open forever (#1551).
+func TestSSHTunnelEndsWithoutPongs(t *testing.T) {
+	oldInterval, oldTimeout := tunnelPingInterval, tunnelPingTimeout
+	tunnelPingInterval, tunnelPingTimeout = 30*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { tunnelPingInterval, tunnelPingTimeout = oldInterval, oldTimeout })
+
+	s, _ := newTestServerWithConfigDB(t)
+	s.cfg.Workspaces = &fakeWorkspaces{
+		target: &k8s.Workspace{Name: "ws-demo-111111", Owner: "alice", Ready: true},
+		addr:   echoSSHD(t),
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	_, tok, err := s.cfg.Store.NewToken("alice", "t", []string{store.TokenScopeSSH}, s.now().Add(time.Hour), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, resp, err := websocket.Dial(ctx, ts.URL+"/api/v1/repos/demo/workspaces/ws-demo-111111/ssh",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseNow() }()
+	// Not reading means not answering pings. Wait until the daemon has
+	// given up on the client and counted the tunnel closed.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.wsActivity.mu.Lock()
+		open := s.wsActivity.open["demo/ws-demo-111111"]
+		s.wsActivity.mu.Unlock()
+		if open == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tunnel still open after the client stopped answering pings")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

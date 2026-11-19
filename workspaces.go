@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"github.com/guettli/agentloop/internal/k8s"
 )
@@ -28,6 +29,14 @@ func (k k8sWorkspaces) Suspend(ctx context.Context, loop, name string) error {
 
 func (k k8sWorkspaces) Resume(ctx context.Context, loop, name string, refresh k8s.WorkspaceRefresh) error {
 	return k8s.ResumeWorkspace(ctx, k.client, k.client.Namespace, loop, name, refresh)
+}
+
+func (k k8sWorkspaces) ListAll(ctx context.Context) ([]k8s.Workspace, error) {
+	return k8s.ListAllWorkspaces(ctx, k.client, k.client.Namespace)
+}
+
+func (k k8sWorkspaces) MarkActive(ctx context.Context, name string, t time.Time) error {
+	return k8s.MarkWorkspaceActive(ctx, k.client, k.client.Namespace, name, t)
 }
 
 func (k k8sWorkspaces) Delete(ctx context.Context, loop, name string) error {
