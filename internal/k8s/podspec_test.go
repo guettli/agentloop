@@ -34,8 +34,13 @@ func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
 			tmpl := PodSpec{
-				"restartPolicy":  "Never",
-				"initContainers": []any{map[string]any{"name": "prep", "command": []any{"/bin/true"}}},
+				// A template that asks for the token (or names the leader's
+				// ServiceAccount and leaves automount at its default) must
+				// still build a worker without one (issue #1541).
+				"automountServiceAccountToken": true,
+				"serviceAccountName":           "agentloop",
+				"restartPolicy":                "Never",
+				"initContainers":               []any{map[string]any{"name": "prep", "command": []any{"/bin/true"}}},
 				"containers": []any{map[string]any{
 					"name":  "worker",
 					"image": "img:1",
@@ -81,6 +86,9 @@ func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
 			}
 			if !reflect.DeepEqual(first, second) {
 				t.Error("two builds from the same input differ")
+			}
+			if first["automountServiceAccountToken"] != false {
+				t.Errorf("automountServiceAccountToken = %v, want false: a worker runs an untrusted agent", first["automountServiceAccountToken"])
 			}
 			_, hasGrace := first["terminationGracePeriodSeconds"]
 			if hasGrace != (m.grpc != nil) {

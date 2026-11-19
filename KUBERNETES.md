@@ -327,15 +327,27 @@ For the repo-side story — how a repo declares its toolchain via
 
 ### Auth handover
 
-The leader does not pass tokens through Job env or args (anyone with
-`get jobs` would then read them). Instead both leader and worker pull from
-the same `Secret` via `envFrom`:
+The leader does not pass forge tokens through Job env or args (anyone with
+`get jobs` would then read them). The leader loads `agentloop-secrets` with
+`envFrom`; the worker PodSpec template does **not** (issue #1541). It picks
+the few keys a worker needs out of the same Secret with `secretKeyRef`, so
+everything else in it stays leader-only:
 
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
-  referenced from the leader Deployment **and** from the worker PodSpec
-  template. Rotating is one `kubectl apply`.
-* `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, referenced from the
-  leader Deployment only (workers never touch it). A base64-encoded 32-byte
+  loaded by the leader Deployment and referenced **by key** from the worker
+  PodSpec template. Rotating is one `kubectl apply`.
+* **Never `envFrom: agentloop-secrets` in the worker template.** A worker runs
+  an untrusted agent; `envFrom` would hand it `AGENTLOOP_TOKEN_ENC_KEY`,
+  `AGENTLOOP_WEBHOOK_SECRET`, `CLICKHOUSE_DSN`, any `*_ADMIN_TOKEN` and
+  whatever else the leader's Secret holds. `agentloop doctor --profile worker`
+  (check `isolation.worker`) fails when one of those reaches a worker, or when
+  a ServiceAccount token is mounted.
+* Workers run as their own `agentloop-worker` ServiceAccount with no RBAC, and
+  the dispatcher sets `automountServiceAccountToken: false` on every worker Pod
+  regardless of the template: the leader's `agentloop` ServiceAccount can read
+  Secrets and create Jobs.
+* `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, loaded by the leader
+  Deployment only; workers must not receive it (see above). A base64-encoded 32-byte
   AES-256 key that seals each Web UI user's personal forge token at rest on
   the `repo-data` PVC (see the "Web UI" note in README.md). Generate one
   with `openssl rand -base64 32`. Leaving it unset disables the interactive
@@ -393,7 +405,7 @@ Trade-offs vs the token path:
 | Least-privilege scope    | Fine-grained PAT can be repo-scoped                       | Per-repo by construction (write access is a checkbox at upload)       |
 | Multi-repo support       | One token covers many repos                               | One key per repo — fleet with N repos needs N keys and N mounts       |
 | Rotation                 | `kubectl apply` the new Secret; agentloop picks it up     | Generate new key, upload, remove old; no expiry to force cadence      |
-| Delivery                 | env var via `envFrom.secretRef`                           | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
+| Delivery                 | env var via `secretKeyRef` (one key, not the whole Secret) | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
 | Host-key verification    | N/A (TLS w/ system CA bundle)                             | Preseed `known_hosts` from a ConfigMap                                |
 | Coupling to agentloop    | git push calls back into `agentloop git-credential`       | git shells out to `ssh` directly — agentloop is not in the auth path  |
 | Blast radius on leak     | Fleet-wide token → every repo it can reach                | One repo                                                              |
@@ -508,7 +520,7 @@ Then attach it at one of two scopes:
   worker Pods — the leader image stays unaffected:
 
   ```jsonc
-  "serviceAccountName": "agentloop",
+  "serviceAccountName": "agentloop-worker",
   "imagePullSecrets": [{ "name": "ghcr-pull" }],
   "containers": [ /* ... */ ]
   ```
@@ -517,9 +529,10 @@ Then attach it at one of two scopes:
   `internal/k8s/dispatcher.go`), so the field is forwarded onto every Job it
   creates without further code changes.
 
-* **ServiceAccount** (cluster-wide). Add `imagePullSecrets` to the `agentloop`
-  ServiceAccount instead. Kubernetes then propagates the field onto every Pod
-  the SA backs, which covers both the daemon Deployment and the worker
+* **ServiceAccount**. Add `imagePullSecrets` to the ServiceAccounts instead.
+  Kubernetes then propagates the field onto every Pod the SA backs. The
+  daemon runs as `agentloop` and the workers as `agentloop-worker` (issue
+  #1541), so set it on **both** to cover the daemon Deployment and the worker
   Jobs:
 
   ```yaml
@@ -527,6 +540,14 @@ Then attach it at one of two scopes:
   kind: ServiceAccount
   metadata:
     name: agentloop
+    namespace: agentloop
+  imagePullSecrets:
+    - name: ghcr-pull
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: agentloop-worker
     namespace: agentloop
   imagePullSecrets:
     - name: ghcr-pull
