@@ -276,11 +276,12 @@ func dialTunnel(ctx context.Context, target, token string, opts sshProxyOptions)
 			}
 			return c, nil
 		}
-		derr := sshProxyDialError(resp, err)
+		code, derr := sshProxyDialError(resp, err)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		retry := resp != nil && (resp.StatusCode == http.StatusConflict || (starting && resp.StatusCode == http.StatusBadGateway))
+		retry := resp != nil && ((resp.StatusCode == http.StatusConflict && code == "workspace-starting") ||
+			(starting && resp.StatusCode == http.StatusBadGateway))
 		if !retry || time.Now().After(deadline) {
 			return nil, derr
 		}
@@ -297,20 +298,22 @@ func dialTunnel(ctx context.Context, target, token string, opts sshProxyOptions)
 }
 
 // sshProxyDialError turns a refused upgrade into the daemon's message.
-func sshProxyDialError(resp *http.Response, err error) error {
+// It also returns the daemon's error code (workspace-starting, …).
+func sshProxyDialError(resp *http.Response, err error) (string, error) {
 	if resp == nil {
-		return fmt.Errorf("ssh tunnel: %w", err)
+		return "", fmt.Errorf("ssh tunnel: %w", err)
 	}
-	msg := resp.Status
+	msg, code := resp.Status, ""
 	if resp.Body != nil {
 		var body struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
 		if b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096)); json.Unmarshal(b, &body) == nil && body.Error != "" {
-			msg = body.Error
+			msg, code = body.Error, body.Code
 		}
 	}
-	return fmt.Errorf("ssh tunnel refused (%d): %s", resp.StatusCode, msg)
+	return code, fmt.Errorf("ssh tunnel refused (%d): %s", resp.StatusCode, msg)
 }
 
 // defaultPort is the port a URL may omit, per scheme.

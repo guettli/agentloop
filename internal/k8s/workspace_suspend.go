@@ -93,8 +93,17 @@ func SuspendWorkspace(ctx context.Context, client *Client, namespace, loopName, 
 
 // ResumeWorkspace sets workspace name of loopName running again, with
 // refreshed credentials in its Pod template. A running workspace is left as
-// it is.
+// it is. Two resumes at once (two connects) are fine: the loser's patch
+// conflicts, and its second look finds the Sandbox running.
 func ResumeWorkspace(ctx context.Context, client *Client, namespace, loopName, name string, refresh WorkspaceRefresh) error {
+	err := resumeWorkspaceOnce(ctx, client, namespace, loopName, name, refresh)
+	if IsConflict(err) {
+		err = resumeWorkspaceOnce(ctx, client, namespace, loopName, name, refresh)
+	}
+	return err
+}
+
+func resumeWorkspaceOnce(ctx context.Context, client *Client, namespace, loopName, name string, refresh WorkspaceRefresh) error {
 	c, sb, err := workspaceSandbox(ctx, client, namespace, loopName, name)
 	if err != nil {
 		return err
@@ -126,6 +135,9 @@ func ResumeWorkspace(ctx context.Context, client *Client, namespace, loopName, n
 	// a change made since the GET (the lists replace the Sandbox's whole).
 	patch := map[string]any{"metadata": map[string]any{"resourceVersion": meta["resourceVersion"]}, "spec": patchSpec}
 	if err := client.do(ctx, http.MethodPatch, fmt.Sprintf(sandboxesPath, namespace)+"/"+url.PathEscape(c.Status.Sandbox.Name), patch, nil); err != nil {
+		if IsConflict(err) {
+			return err
+		}
 		return fmt.Errorf("k8s: resume Sandbox %s: %w", c.Status.Sandbox.Name, err)
 	}
 	return nil

@@ -180,8 +180,14 @@ func (h *apiHandler) ResumeRepoWorkspace(w http.ResponseWriter, r *http.Request,
 	if !h.workspaceRepo(w, r, name) {
 		return
 	}
-	ws, err := h.workspaceByName(r.Context(), name, workspace)
-	if !h.workspaceStateError(w, r, name, workspace, "resume", err) {
+	// SSHTarget reads just this claim, and returns it (with its owner) also
+	// while it is paused or not ready.
+	ws, _, err := h.s.cfg.Workspaces.SSHTarget(r.Context(), name, workspace)
+	if ws == nil {
+		if err == nil {
+			err = k8s.ErrWorkspaceNotFound
+		}
+		h.workspaceStateError(w, r, name, workspace, "resume", err)
 		return
 	}
 	refresh, err := h.workspaceRefresh(name, ws.Owner)
@@ -196,20 +202,6 @@ func (h *apiHandler) ResumeRepoWorkspace(w http.ResponseWriter, r *http.Request,
 	user, _ := h.s.authenticatedUser(r)
 	slog.InfoContext(r.Context(), "workspace resumed", "component", "webui", "repo", name, "workspace", workspace, "by", user)
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// workspaceByName finds a workspace of the repo's loop.
-func (h *apiHandler) workspaceByName(ctx context.Context, repo, name string) (*k8s.Workspace, error) {
-	list, err := h.s.cfg.Workspaces.List(ctx, repo)
-	if err != nil {
-		return nil, err
-	}
-	for i := range list {
-		if list[i].Name == name {
-			return &list[i], nil
-		}
-	}
-	return nil, k8s.ErrWorkspaceNotFound
 }
 
 // workspaceRefresh is what a resumed workspace of owner gets afresh: the

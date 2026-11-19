@@ -200,7 +200,10 @@ func TestAPIv1WorkspacesTokenScopes(t *testing.T) {
 
 func TestAPIv1WorkspaceSuspendResume(t *testing.T) {
 	s, _ := newTestServerWithConfigDB(t)
-	fake := &fakeWorkspaces{list: []k8s.Workspace{{Name: "ws-demo-1", Loop: "demo", Owner: "alice"}}}
+	fake := &fakeWorkspaces{
+		target:    &k8s.Workspace{Name: "ws-demo-1", Loop: "demo", Owner: "alice", Suspended: true},
+		targetErr: k8s.ErrWorkspaceSuspended,
+	}
 	s.cfg.Workspaces = fake
 	if w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/ssh-keys", `{"key":"`+testCLIPubKey+`"}`); w.Code != http.StatusCreated {
 		t.Fatalf("add key: %d %s", w.Code, w.Body)
@@ -219,6 +222,7 @@ func TestAPIv1WorkspaceSuspendResume(t *testing.T) {
 	if r := fake.refreshes[0]; len(r.SSHKeys) != 1 || !strings.Contains(r.SSHKeys[0], "laptop") {
 		t.Errorf("refresh %+v", r)
 	}
+	fake.target, fake.targetErr = nil, k8s.ErrWorkspaceNotFound
 	if w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/repos/demo/workspaces/missing/resume", ""); w.Code != http.StatusNotFound {
 		t.Errorf("unknown: %d", w.Code)
 	}
@@ -259,5 +263,16 @@ func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
 	}
 	if fmt.Sprint(fake.resumed) != "[demo ws-demo-1]" {
 		t.Errorf("resumed %v", fake.resumed)
+	}
+	// A workspace stuck on a container is not "starting": no retry code.
+	fake.target = &k8s.Workspace{Name: "ws-demo-1", Owner: "alice", Reason: "clone-repo: CrashLoopBackOff"}
+	fake.targetErr = k8s.ErrWorkspaceNotReady
+	if w := tunnel("alice"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "workspace-failed") ||
+		!strings.Contains(w.Body.String(), "CrashLoopBackOff") {
+		t.Errorf("stuck: %d %s", w.Code, w.Body)
+	}
+	fake.target.Reason = "Pending"
+	if w := tunnel("alice"); !strings.Contains(w.Body.String(), "workspace-starting") {
+		t.Errorf("pending: %d %s", w.Code, w.Body)
 	}
 }

@@ -16,6 +16,9 @@ type fakeSandboxAPI struct {
 	sandbox map[string]any
 	pod     map[string]any
 	patches []map[string]any
+	// conflictOnce: the first PATCH loses to another resume, which set the
+	// Sandbox running meanwhile.
+	conflictOnce bool
 }
 
 func newFakeSandboxAPI(t *testing.T, ready, reason string, vcts bool, mode string) (*fakeSandboxAPI, *Client) {
@@ -63,6 +66,13 @@ func newFakeSandboxAPI(t *testing.T, ready, reason string, vcts bool, mode strin
 			b, _ := io.ReadAll(r.Body)
 			var p map[string]any
 			_ = json.Unmarshal(b, &p)
+			if f.conflictOnce {
+				f.conflictOnce = false
+				f.sandbox["spec"].(map[string]any)["operatingMode"] = "Running"
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"kind":"Status","code":409,"reason":"Conflict"}`))
+				return
+			}
 			f.patches = append(f.patches, p)
 			_, _ = w.Write([]byte(`{}`))
 		case strings.HasSuffix(r.URL.Path, "/pods/ws-acme-1"):
@@ -154,4 +164,45 @@ func TestWorkspaceSSHTargetSuspendedAndTerminating(t *testing.T) {
 func jsonOf(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// Two connects resume at once: the loser's patch conflicts, its second look
+// finds the Sandbox running, and it succeeds without patching again.
+func TestResumeWorkspaceConcurrent(t *testing.T) {
+	f, c := newFakeSandboxAPI(t, "False", sandboxSuspendedReason, true, "Suspended")
+	f.conflictOnce = true
+	if err := ResumeWorkspace(context.Background(), c, "agentloop", "acme", "ws-acme-1", WorkspaceRefresh{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.patches) != 0 {
+		t.Errorf("patched again: %v", f.patches)
+	}
+}
+
+func TestSuspendWithoutSandbox(t *testing.T) {
+	f, c := newFakeSandboxAPI(t, "False", "Pending", true, "Running")
+	f.claim["status"].(map[string]any)["sandbox"] = map[string]any{}
+	if err := SuspendWorkspace(context.Background(), c, "agentloop", "acme", "ws-acme-1"); !errors.Is(err, ErrWorkspaceNotReady) {
+		t.Errorf("no sandbox: %v", err)
+	}
+}
+
+func TestSetEnvValues(t *testing.T) {
+	containers := []any{map[string]any{"env": []any{
+		map[string]any{"name": "A", "value": "old"},
+		map[string]any{"name": "B", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "s"}}},
+		map[string]any{"name": "C", "value": "c"},
+	}}}
+	if !setEnvValues(containers, map[string]string{"A": "", "B": "x", "D": "d"}) {
+		t.Fatal("no change reported")
+	}
+	got := jsonOf(containers)
+	// A removed key list empties the variable (nobody may log in); valueFrom
+	// and unknown names are left alone.
+	if got != `[{"env":[{"name":"A","value":""},{"name":"B","valueFrom":{"secretKeyRef":{"name":"s"}}},{"name":"C","value":"c"}]}]` {
+		t.Errorf("containers %s", got)
+	}
+	if setEnvValues(containers, map[string]string{"C": "c"}) {
+		t.Error("unchanged value reported as change")
+	}
 }

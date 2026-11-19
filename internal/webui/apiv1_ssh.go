@@ -133,8 +133,14 @@ func (h *apiHandler) ConnectRepoWorkspaceSSH(w http.ResponseWriter, r *http.Requ
 			writeJSONError(w, http.StatusBadGateway, workspaceBackendError)
 			return
 		}
-		slog.InfoContext(r.Context(), "workspace resumed on connect", "component", "webui", "repo", name, "workspace", workspace, "user", p.username)
+		// ssh-proxy retries every few seconds until the claim catches up.
+		slog.DebugContext(r.Context(), "workspace resumed on connect", "component", "webui", "repo", name, "workspace", workspace, "user", p.username)
 		writeJSONErrorCode(w, http.StatusConflict, "workspace "+workspace+" was paused and is starting", "workspace-starting")
+		return
+	case errors.Is(err, k8s.ErrWorkspaceNotReady) && ws != nil && strings.Contains(ws.Reason, ": "):
+		// A stuck container ("clone-repo: CrashLoopBackOff"): waiting will
+		// not help, so no workspace-starting code for ssh-proxy to retry on.
+		writeJSONErrorCode(w, http.StatusConflict, "workspace "+workspace+" cannot start: "+ws.Reason, "workspace-failed")
 		return
 	case errors.Is(err, k8s.ErrWorkspaceNotReady):
 		writeJSONErrorCode(w, http.StatusConflict, "workspace "+workspace+" is not ready yet", "workspace-starting")

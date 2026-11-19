@@ -38,7 +38,7 @@
     try {
       const list = await api.listRepoWorkspaces(forRepo);
       if (gen !== generation || !alive) return;
-      workspaces = list;
+      workspaces = applyPending(list);
       error = null;
       unavailable = null;
     } catch (e) {
@@ -59,7 +59,7 @@
   function schedule(gen: number) {
     clearTimeout(timer);
     if (gen !== generation || !alive || unavailable) return;
-    const starting = workspaces.some((w) => !w.ready && !w.suspended);
+    const starting = workspaces.some((w) => !w.ready && !w.suspended) || Object.keys(pending).length > 0;
     const delay = error ? 30000 : starting ? 3000 : 15000;
     timer = setTimeout(() => void load(gen), delay);
   }
@@ -81,6 +81,24 @@
   }
 
   let toggling = $state<Record<string, boolean>>({});
+  // A pause or resume the server does not show yet: the target state and
+  // since when. Until it does (or two minutes pass) the list keeps the
+  // target state and polls fast.
+  let pending: Record<string, { suspended: boolean; since: number }> = {};
+
+  function applyPending(list: Workspace[]): Workspace[] {
+    const now = Date.now();
+    return list.map((w) => {
+      const p = pending[w.name];
+      if (!p) return w;
+      const done = p.suspended ? !!w.suspended : w.ready;
+      if (done || now - p.since > 120000) {
+        delete pending[w.name];
+        return w;
+      }
+      return { ...w, suspended: p.suspended, ready: false, reason: p.suspended ? "Suspending" : "Resuming" };
+    });
+  }
 
   // Pause or resume a workspace (#1551); the list poll shows the new state.
   async function setPaused(ws: Workspace, pause: boolean) {
@@ -89,9 +107,8 @@
     try {
       if (pause) await api.suspendRepoWorkspace(repo, ws.name);
       else await api.resumeRepoWorkspace(repo, ws.name);
-      workspaces = workspaces.map((w) =>
-        w.name === ws.name ? { ...w, suspended: pause, ready: false, reason: pause ? "Suspending" : "Resuming" } : w,
-      );
+      pending[ws.name] = { suspended: pause, since: Date.now() };
+      workspaces = applyPending(workspaces);
       schedule(generation);
     } catch (err) {
       error = formatError(err);
@@ -130,6 +147,7 @@
     clearTimeout(timer);
     loaded = false;
     workspaces = [];
+    pending = {};
     error = null;
     unavailable = null;
     void load(gen);

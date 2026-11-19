@@ -213,6 +213,20 @@ func TestSSHProxyWaitsForStartingWorkspace(t *testing.T) {
 	if err := runSSHProxy(context.Background(), strings.NewReader(""), io.Discard, "acme", "ws-1", opts); err == nil || calls.Load() != 1 {
 		t.Errorf("502 first: %v after %d calls", err, calls.Load())
 	}
+	// A workspace that cannot start (another 409 code) is not waited for.
+	calls.Store(0)
+	failed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"workspace ws-1 cannot start: clone-repo: CrashLoopBackOff","code":"workspace-failed"}`))
+	}))
+	t.Cleanup(failed.Close)
+	fopts := opts
+	fopts.server = failed.URL
+	if err := runSSHProxy(context.Background(), strings.NewReader(""), io.Discard, "acme", "ws-1", fopts); err == nil ||
+		!strings.Contains(err.Error(), "CrashLoopBackOff") || calls.Load() != 1 {
+		t.Errorf("failed workspace: %v after %d calls", err, calls.Load())
+	}
 	// Still starting when the wait is over.
 	calls.Store(0)
 	answers = []int{409, 409, 409, 409, 409, 409, 409, 409, 409, 409}
