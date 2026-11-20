@@ -182,6 +182,8 @@ type dispatcherFactory func(r *config.Repo) (agent.Dispatcher, error)
 
 // schedulerDispatcherFactory builds a factory that yields a fresh
 // JobDispatcher per loop, configured against the operator's worker template.
+// runLoopForRepo calls it on every tick, so each tick re-reads the template
+// ConfigMap: template edits need no restart.
 // A missing or malformed template is a hard config error — agentloop has no
 // fallback dispatcher.
 func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts schedulerOpts) (dispatcherFactory, error) {
