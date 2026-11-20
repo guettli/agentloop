@@ -233,9 +233,11 @@ type JobDispatcher struct {
 	liveCache *liveCache
 }
 
-// NewJobDispatcher wires a JobDispatcher with the operator-supplied template.
-// The template is fetched once at scheduler startup so a misconfigured
-// ConfigMap fails fast rather than on first dispatch.
+// NewJobDispatcher wires a JobDispatcher with the operator-supplied template,
+// read from the ConfigMap on every call. The scheduler's dispatcherFactory
+// calls it once per loop per tick, so a ConfigMap edit reaches the next
+// dispatch without a daemon restart; a broken template fails that loop's tick
+// rather than dispatching from a stale copy.
 func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary, workerImage string, devcontainer bool) (*JobDispatcher, error) {
 	tmpl, err := loadJobTemplate(ctx, client, namespace, templateConfigMap)
 	if err != nil {
