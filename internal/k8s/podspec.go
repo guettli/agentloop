@@ -79,9 +79,6 @@ type podRun struct {
 	// CloneCommit, when set, is checked out after the clone (the prebuild
 	// builds the commit its key was computed at).
 	CloneCommit string
-	// CloneEnv is the clone init container's env. A worker's carries the
-	// RunStore endpoint and token its credential helper needs.
-	CloneEnv []any
 	// CloneBranchEnv, when set, names an env var of the clone init container
 	// that overrides the branch to clone (default Clone.HeadBranch). A
 	// workspace's SandboxClaim sets it (#1516 B1).
@@ -115,22 +112,21 @@ func (a secretAudience) levels(loopName string, issueNumber int, suffix string) 
 }
 
 // workerRun is an agent run on an issue: `agentloop run-issue …` with the
-// issue's env and, for a PV-free worker, the RunStore endpoint and token.
+// issue's env and, for a PV-free worker, the RunStore endpoint and token file.
+// The clone init container gets neither: its git credential helper reads the
+// forge token, not the RunStore.
 func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) podRun {
 	env := issueEnv(issue)
-	var cloneEnv []any
 	if grpc != nil {
 		env = append(env, runstoreEnv(grpc)...)
-		cloneEnv = runstoreEnv(grpc)
 	}
 	return podRun{
-		Argv:     append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
-		Env:      env,
-		Issue:    issue,
-		Spec:     spec,
-		Clone:    grpc,
-		CloneEnv: cloneEnv,
-		Secrets:  workerSecrets,
+		Argv:    append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
+		Env:     env,
+		Issue:   issue,
+		Spec:    spec,
+		Clone:   grpc,
+		Secrets: workerSecrets,
 	}
 }
 
@@ -457,6 +453,9 @@ type workerPodInput struct {
 	// Issue and Spec are the run the Pod executes.
 	Issue agent.Issue
 	Spec  agent.StartSpec
+	// RunStoreTokenSecs is the lifetime of the PV-free worker's RunStore
+	// token (runStoreTokenSecs of the Job deadline). Required with GRPC.
+	RunStoreTokenSecs int64
 }
 
 // podInput assembles this dispatcher's workerPodInput for one run.
@@ -490,8 +489,27 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 	// deadline, so the hard wall lands strictly after the wind-down + grace.
 	if in.GRPC != nil {
 		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
+		if in.RunStoreTokenSecs <= 0 {
+			return nil, fmt.Errorf("k8s: PV-free worker needs a RunStore token lifetime")
+		}
+		if err := injectRunStoreToken(podSpec, in.helperImage(), in.RunStoreTokenSecs); err != nil {
+			return nil, err
+		}
 	}
 	return podSpec, nil
+}
+
+// helperImage is the image for agentloop's own init containers: the daemon's,
+// else the worker image, else the historical literal (same fallback as the
+// clone init container).
+func (in workerPodInput) helperImage() string {
+	if in.DefaultImage != "" {
+		return in.DefaultImage
+	}
+	if in.WorkerImage != "" {
+		return in.WorkerImage
+	}
+	return "ghcr.io/guettli/agentloop:latest"
 }
 
 // buildWorkspacePodSpec returns the PodSpec of an IDE workspace for the loop's

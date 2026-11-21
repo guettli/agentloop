@@ -100,7 +100,6 @@ var workspaceTestGRPC = &GRPCWorkerConfig{
 	HeadBranch:       "main",
 	CredentialHelper: "!/agentloop-bin/agentloop git-credential",
 	Endpoint:         "agentloop-runstore.agentloop.svc:9090",
-	Token:            "runstore-token",
 }
 
 func workspaceTestEnvs() map[string]podEnv {
@@ -157,6 +156,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	}
 	delete(spec, "terminationGracePeriodSeconds")
 	spec["automountServiceAccountToken"] = false
+	// A workspace never talks to the RunStore, so it has none of the worker's
+	// RunStore token plumbing (injectRunStoreToken).
+	stripRunStoreToken(spec)
 	spec["restartPolicy"] = "Always"
 	for i, raw := range spec["volumes"].([]any) {
 		if v := raw.(map[string]any); v["hostPath"] != nil {
@@ -408,6 +410,7 @@ func TestWorkspacePodDiffersFromWorkerOnlyAsIntended(t *testing.T) {
 					OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 					StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 				},
+				RunStoreTokenSecs: 3600,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -975,4 +978,32 @@ func TestWorkspaceStorageValidate(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
+}
+
+// stripRunStoreToken removes what injectRunStoreToken adds: both volumes, the
+// copying init container and container 0's mount.
+func stripRunStoreToken(spec PodSpec) {
+	isTokenVolume := func(name any) bool { return name == runStoreTokenVolume || name == runStoreTokenSourceVolume }
+	var vols []any
+	for _, raw := range spec["volumes"].([]any) {
+		if !isTokenVolume(raw.(map[string]any)["name"]) {
+			vols = append(vols, raw)
+		}
+	}
+	spec["volumes"] = vols
+	var inits []any
+	for _, raw := range spec["initContainers"].([]any) {
+		if raw.(map[string]any)["name"] != "runstore-token" {
+			inits = append(inits, raw)
+		}
+	}
+	spec["initContainers"] = inits
+	c0 := spec["containers"].([]any)[0].(map[string]any)
+	var mounts []any
+	for _, raw := range c0["volumeMounts"].([]any) {
+		if !isTokenVolume(raw.(map[string]any)["name"]) {
+			mounts = append(mounts, raw)
+		}
+	}
+	c0["volumeMounts"] = mounts
 }

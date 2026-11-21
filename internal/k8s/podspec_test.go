@@ -20,7 +20,7 @@ import (
 // every run of a loop, so building one run's Pod must never write into it, and
 // the same input must always build the same Pod.
 func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
-	grpc := &GRPCWorkerConfig{RepoURL: "https://forge/acme.git", HeadBranch: "main", Endpoint: "rs:9090", Token: "t"}
+	grpc := &GRPCWorkerConfig{RepoURL: "https://forge/acme.git", HeadBranch: "main", Endpoint: "rs:9090"}
 	modes := []struct {
 		name         string
 		devcontainer bool
@@ -66,8 +66,9 @@ func TestBuildWorkerPodSpecLeavesTemplateUntouched(t *testing.T) {
 					EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
 					GRPC:                m.grpc,
 				},
-				Issue: agent.Issue{Number: 42},
-				Spec:  agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s"},
+				Issue:             agent.Issue{Number: 42},
+				Spec:              agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s"},
+				RunStoreTokenSecs: 3600,
 			}
 			first, err := buildWorkerPodSpec(context.Background(), in)
 			if err != nil {
