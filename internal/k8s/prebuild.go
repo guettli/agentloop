@@ -661,9 +661,6 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 		CloneCommit: ref.Commit,
 		Secrets:     noConventionSecrets,
 	}
-	if env.GRPC != nil {
-		run.CloneEnv = runstoreEnv(env.GRPC)
-	}
 	spec, err := buildPodSpec(ctx, env, run)
 	if err != nil {
 		return nil, err

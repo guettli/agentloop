@@ -200,12 +200,18 @@ func TestPrebuildJobShape(t *testing.T) {
 			t.Errorf("prebuild Job carries %q", s)
 		}
 	}
+	// A prebuild Pod never calls the RunStore: no container gets a RunStore
+	// token or token file (#1540).
 	for _, raw := range append(append([]any{}, inits...), containers...) {
 		c := raw.(map[string]any)
-		_, hasToken := envNames(c)["RUNSTORE_TOKEN"]
-		if hasToken != (c["name"] == "clone-repo") {
-			t.Errorf("container %v: RUNSTORE_TOKEN present = %v, want only on clone-repo", c["name"], hasToken)
+		for _, name := range []string{"RUNSTORE_TOKEN", "RUNSTORE_TOKEN_FILE"} {
+			if _, has := envNames(c)[name]; has {
+				t.Errorf("container %v has %s", c["name"], name)
+			}
 		}
+	}
+	if strings.Contains(string(js), RunStoreAudience) {
+		t.Error("prebuild Job requests a RunStore token")
 	}
 }
 

@@ -73,10 +73,9 @@ type schedulerOpts struct {
 	JobTemplate string
 
 	// RunStoreEndpoint is the gRPC address PV-free workers dial (the leader's
-	// in-cluster Service); RunStoreToken is the bearer token they present. Both
-	// are read from the daemon's env (issue #1089).
+	// in-cluster Service), read from the daemon's env (issue #1089). Workers
+	// authenticate with a Pod-bound token, not a shared one (#1540).
 	RunStoreEndpoint string
-	RunStoreToken    string
 
 	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
 	// step with the loop's worker environment, so IDE workspaces run in the
@@ -274,7 +273,6 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			HeadBranch:       r.Config.HeadBranch,
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
-			Token:            opts.RunStoreToken,
 		}
 		if workspaces != nil {
 			// A workspace template that cannot be written must not stop the
