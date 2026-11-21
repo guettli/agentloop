@@ -46,6 +46,10 @@ type Server struct {
 	// block; the daemon's callback only records a hint and does a non-blocking
 	// tick enqueue.
 	onOutputClosed func(RunRef)
+
+	// podAuth, when set, lets worker Pods authenticate with a pod-bound token
+	// instead of the shared one (see WithPodAuthenticator). Serve reads it.
+	podAuth PodAuthenticator
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -69,9 +73,21 @@ func WithOutputClosed(fn func(RunRef)) ServerOption {
 	return func(s *Server) { s.onOutputClosed = fn }
 }
 
-func (s *Server) runDir(ref *runstorepb.RunRef) string {
+// runDir maps ref onto its run directory under base. It refuses a ref that
+// does not name exactly one run directory inside base (see RunRef.Validate),
+// for every caller: a worker would otherwise reach other runs, and anyone
+// holding a token could write outside the data directory.
+func (s *Server) runDir(ref *runstorepb.RunRef) (string, error) {
 	r := RunRef{Loop: ref.GetLoop(), Issue: int(ref.GetIssue()), RunTS: ref.GetRunTs()}
-	return filepath.Join(s.base, r.Path())
+	if err := r.Validate(); err != nil {
+		return "", status.Error(codes.InvalidArgument, err.Error())
+	}
+	dir := filepath.Join(s.base, r.Path())
+	// Backstop: Validate already rules this out.
+	if !strings.HasPrefix(dir, filepath.Clean(s.base)+string(filepath.Separator)) {
+		return "", status.Errorf(codes.InvalidArgument, "runstore: run directory %q escapes the data directory", dir)
+	}
+	return dir, nil
 }
 
 // ensureDir creates the run directory so the first write into it succeeds; the
@@ -87,7 +103,10 @@ func toStatus(err error) error {
 }
 
 func (s *Server) PutPrompt(_ context.Context, req *runstorepb.PutBytesRequest) (*runstorepb.PutBytesReply, error) {
-	dir := s.runDir(req.GetRef())
+	dir, err := s.runDir(req.GetRef())
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -99,7 +118,10 @@ func (s *Server) PutPrompt(_ context.Context, req *runstorepb.PutBytesRequest) (
 }
 
 func (s *Server) PutConfig(_ context.Context, req *runstorepb.PutBytesRequest) (*runstorepb.PutBytesReply, error) {
-	dir := s.runDir(req.GetRef())
+	dir, err := s.runDir(req.GetRef())
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -111,7 +133,11 @@ func (s *Server) PutConfig(_ context.Context, req *runstorepb.PutBytesRequest) (
 }
 
 func (s *Server) GetPrompt(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetPrompt(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetPrompt(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -119,7 +145,11 @@ func (s *Server) GetPrompt(_ context.Context, ref *runstorepb.RunRef) (*runstore
 }
 
 func (s *Server) GetConfig(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetConfig(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetConfig(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -127,7 +157,11 @@ func (s *Server) GetConfig(_ context.Context, ref *runstorepb.RunRef) (*runstore
 }
 
 func (s *Server) GetOutput(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetOutput(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetOutput(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -164,7 +198,10 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 		return nil, err
 	}
 	ref := first.GetRef()
-	dir := s.runDir(ref)
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -200,7 +237,10 @@ func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb
 	if err != nil {
 		return err
 	}
-	dir := s.runDir(first.GetRef())
+	dir, err := s.runDir(first.GetRef())
+	if err != nil {
+		return err
+	}
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
@@ -212,7 +252,11 @@ func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb
 }
 
 func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerStreamingServer[runstorepb.SnapshotChunk]) error {
-	rc, err := s.fs.GetSessionSnapshot(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return err
+	}
+	rc, err := s.fs.GetSessionSnapshot(dir)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -567,34 +611,19 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 
 // Serve registers a RunStore server backed by base (per-run files) and
 // credentialHome (the global Claude credential) on lis and blocks until the
-// listener errors or the server stops. token, when non-empty, is required as a
-// bearer credential on every RPC. It is the leader daemon's entry point for the
-// grpc backend.
+// listener errors or the server stops. Every RPC must carry either token (the
+// shared bearer; full access) or, with WithPodAuthenticator, a pod-bound worker
+// token limited to the worker's own run. With neither, auth is off (tests). It
+// is the leader daemon's entry point for the grpc backend.
 func Serve(lis net.Listener, base, credentialHome, token string, opts ...ServerOption) error {
+	rs := NewServer(base, credentialHome, opts...)
+	auth := newAuthenticator(token, rs.podAuth)
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),
-		grpc.UnaryInterceptor(authUnary(token)),
-		grpc.StreamInterceptor(authStream(token)),
+		grpc.UnaryInterceptor(auth.unary()),
+		grpc.StreamInterceptor(auth.stream()),
 	)
-	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome, opts...))
+	runstorepb.RegisterRunStoreServer(srv, rs)
 	return srv.Serve(lis)
-}
-
-func authUnary(token string) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := checkToken(ctx, token); err != nil {
-			return nil, err
-		}
-		return handler(ctx, req)
-	}
-}
-
-func authStream(token string) grpc.StreamServerInterceptor {
-	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := checkToken(ss.Context(), token); err != nil {
-			return err
-		}
-		return handler(srv, ss)
-	}
 }

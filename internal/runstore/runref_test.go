@@ -88,3 +88,31 @@ func TestChatRunKey(t *testing.T) {
 		t.Fatalf("distinct ids produced the same key")
 	}
 }
+
+func TestRunRefValidate(t *testing.T) {
+	good := []RunRef{
+		{Loop: "agentloop", Issue: 1, RunTS: "20260820T203915.647177841Z"},
+		{Loop: "check-conditions", Issue: ChatRunKey("c"), RunTS: "sess-agentloop-check-conditions-issue-1"},
+	}
+	for _, r := range good {
+		if err := r.Validate(); err != nil {
+			t.Errorf("%+v: %v", r, err)
+		}
+	}
+	bad := []RunRef{
+		{Loop: "demo", Issue: 7, RunTS: "x/../../8.meta/run-v"},
+		{Loop: "demo", Issue: 7, RunTS: `a\b`},
+		{Loop: "demo", Issue: 7, RunTS: ".."},
+		{Loop: "demo", Issue: 7, RunTS: ""},
+		{Loop: "demo", Issue: 7, RunTS: "a\x00b"},
+		{Loop: "../demo", Issue: 7, RunTS: "t"},
+		{Loop: "", Issue: 7, RunTS: "t"},
+		{Loop: "demo", Issue: 0, RunTS: "t"},
+		{Loop: "demo", Issue: -1, RunTS: "t"},
+	}
+	for _, r := range bad {
+		if err := r.Validate(); err == nil {
+			t.Errorf("%+v: accepted", r)
+		}
+	}
+}
