@@ -247,6 +247,33 @@ injects the `AGENTLOOP_ISSUE_*` and `RUNSTORE_*` env vars plus the clone
 flags, while everything else (image, securityContext, envFrom, volumes,
 imagePullSecrets, resource requests) is passed through verbatim.
 
+### RunStore authentication
+
+Every RunStore RPC carries a bearer token. The server accepts two kinds:
+
+- **The shared `RUNSTORE_TOKEN`** from the `agentloop-runstore-token` Secret.
+  It may call every RPC for every run. Workers still use it today; it is being
+  retired (issue #1540). While a pod-bound token can be used too, the leader
+  logs `RPC authenticated with the shared RUNSTORE_TOKEN` at most every ten
+  minutes, so an empty log shows nothing relies on it any more.
+- **A Pod-bound ServiceAccount token** with audience `agentloop-runstore`.
+  The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
+  and reads the run from the Pod's `agentloop.io/loop` and `agentloop.io/issue`
+  labels. Such a caller may only:
+  - read its prompt and acpx-config, write its output and stderr, and save and
+    restore its session snapshot, all for its own loop and issue;
+  - pull and push the agent credential (until #1540 step 3).
+
+  It may not stage prompts or config, read results, or touch another issue's
+  or loop's run. Every message of a stream is checked, not only the first.
+  Workers on Liqo virtual nodes get the same token: Liqo requests it from the
+  local API server for the local Pod.
+
+The `TokenReview` needs the leader's ServiceAccount bound to the built-in
+`system:auth-delegator` ClusterRole (`contrib/k8s/agentloop.yaml`,
+`agentloop-auth-delegator`). Without it, Pod-bound tokens are rejected and the
+shared token keeps working.
+
 ### Repo-triggered jobs
 
 Beyond per-issue agent workers, a loop can run a Job when watched files in the

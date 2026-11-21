@@ -105,6 +105,24 @@ subjects:
     name: agentloop
     namespace: agentloop
 ---
+# The RunStore verifies a worker's Pod-bound token with a TokenReview (issue
+# #1540): the token names the worker Pod, and the Pod's labels name the one
+# loop and issue the worker may access. TokenReview is cluster-scoped, so it
+# needs this ClusterRoleBinding to the built-in system:auth-delegator role
+# (create tokenreviews and subjectaccessreviews, nothing else).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentloop-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: agentloop
+    namespace: agentloop
+---
 # The leader's Secret. Workers do NOT load it with envFrom (issue #1541): the
 # worker PodSpec below picks only GITHUB_TOKEN and OTLP_JWT out of it with
 # secretKeyRef, so CLICKHOUSE_DSN, AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
