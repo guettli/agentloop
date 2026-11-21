@@ -46,6 +46,10 @@ type Server struct {
 	// block; the daemon's callback only records a hint and does a non-blocking
 	// tick enqueue.
 	onOutputClosed func(RunRef)
+
+	// podAuth, when set, lets worker Pods authenticate with a pod-bound token
+	// instead of the shared one (see WithPodAuthenticator). Serve reads it.
+	podAuth PodAuthenticator
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -567,34 +571,19 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 
 // Serve registers a RunStore server backed by base (per-run files) and
 // credentialHome (the global Claude credential) on lis and blocks until the
-// listener errors or the server stops. token, when non-empty, is required as a
-// bearer credential on every RPC. It is the leader daemon's entry point for the
-// grpc backend.
+// listener errors or the server stops. Every RPC must carry either token (the
+// shared bearer; full access) or, with WithPodAuthenticator, a pod-bound worker
+// token limited to the worker's own run. With neither, auth is off (tests). It
+// is the leader daemon's entry point for the grpc backend.
 func Serve(lis net.Listener, base, credentialHome, token string, opts ...ServerOption) error {
+	rs := NewServer(base, credentialHome, opts...)
+	auth := newAuthenticator(token, rs.podAuth)
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),
-		grpc.UnaryInterceptor(authUnary(token)),
-		grpc.StreamInterceptor(authStream(token)),
+		grpc.UnaryInterceptor(auth.unary()),
+		grpc.StreamInterceptor(auth.stream()),
 	)
-	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome, opts...))
+	runstorepb.RegisterRunStoreServer(srv, rs)
 	return srv.Serve(lis)
-}
-
-func authUnary(token string) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := checkToken(ctx, token); err != nil {
-			return nil, err
-		}
-		return handler(ctx, req)
-	}
-}
-
-func authStream(token string) grpc.StreamServerInterceptor {
-	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := checkToken(ss.Context(), token); err != nil {
-			return err
-		}
-		return handler(srv, ss)
-	}
 }

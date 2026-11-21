@@ -1,0 +1,232 @@
+package runstore
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/guettli/agentloop/internal/runstore/runstorepb"
+)
+
+const (
+	testShared   = "shared-s3cr3t"
+	testPodToken = "pod-token-demo-7"
+)
+
+// podAuthServer serves a RunStore that accepts testShared and, through a fake
+// PodAuthenticator, testPodToken as the worker of loop "demo" issue 7. It
+// returns the base dir, a dial function per token and the authenticator's
+// call counter.
+func podAuthServer(t *testing.T) (string, func(token string) runstorepb.RunStoreClient, *atomic.Int32) {
+	t.Helper()
+	base := t.TempDir()
+	var calls atomic.Int32
+	podAuth := func(_ context.Context, token string) (PodCaller, error) {
+		calls.Add(1)
+		if token != testPodToken {
+			return PodCaller{}, errors.New("unknown token")
+		}
+		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7}, nil
+	}
+	lis := bufconn.Listen(1 << 20)
+	go func() { _ = Serve(lis, base, base, testShared, WithPodAuthenticator(podAuth)) }()
+	t.Cleanup(func() { _ = lis.Close() })
+	dial := func(token string) runstorepb.RunStoreClient {
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithPerRPCCredentials(bearerToken(token)))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return runstorepb.NewRunStoreClient(conn)
+	}
+	return base, dial, &calls
+}
+
+func ref(loop string, issue int64) *runstorepb.RunRef {
+	return &runstorepb.RunRef{Loop: loop, Issue: issue, RunTs: "20261121T000000Z"}
+}
+
+func wantCode(t *testing.T, what string, err error, want codes.Code) {
+	t.Helper()
+	if got := status.Code(err); got != want {
+		t.Errorf("%s: got %v (%v), want %v", what, got, err, want)
+	}
+}
+
+// TestPodTokenOwnRun: a worker reaches the handlers for its own loop and
+// issue. A missing file comes back as NotFound, which proves the call got
+// past auth.
+func TestPodTokenOwnRun(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	c := dial(testPodToken)
+	ctx := context.Background()
+	_, err := c.GetPrompt(ctx, ref("demo", 7))
+	wantCode(t, "GetPrompt own run", err, codes.NotFound)
+	_, err = c.GetConfig(ctx, ref("demo", 7))
+	wantCode(t, "GetConfig own run", err, codes.NotFound)
+
+	stream, err := c.PutOutput(ctx)
+	if err != nil {
+		t.Fatalf("PutOutput: %v", err)
+	}
+	if err := stream.Send(&runstorepb.WriteChunk{Ref: ref("demo", 7), Data: []byte("ok")}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_, err = stream.CloseAndRecv()
+	wantCode(t, "PutOutput own run", err, codes.OK)
+}
+
+// TestPodTokenOtherRunDenied is the point of #1540 step 1: the token of the
+// worker for demo#7 cannot read or write another issue's or loop's run.
+func TestPodTokenOtherRunDenied(t *testing.T) {
+	base, dial, _ := podAuthServer(t)
+	c := dial(testPodToken)
+	ctx := context.Background()
+	for _, r := range []*runstorepb.RunRef{ref("demo", 8), ref("other", 7), nil} {
+		_, err := c.GetPrompt(ctx, r)
+		wantCode(t, "GetPrompt "+r.String(), err, codes.PermissionDenied)
+	}
+	snap, err := c.GetSessionSnapshot(ctx, ref("demo", 8))
+	if err != nil {
+		t.Fatalf("GetSessionSnapshot: %v", err)
+	}
+	_, err = snap.Recv()
+	wantCode(t, "GetSessionSnapshot other issue", err, codes.PermissionDenied)
+
+	stream, err := c.PutOutput(ctx)
+	if err != nil {
+		t.Fatalf("PutOutput: %v", err)
+	}
+	_ = stream.Send(&runstorepb.WriteChunk{Ref: ref("demo", 8), Data: []byte("forged")})
+	_, err = stream.CloseAndRecv()
+	wantCode(t, "PutOutput other issue", err, codes.PermissionDenied)
+	if _, err := os.Stat(filepath.Join(base, RunRef{Loop: "demo", Issue: 8, RunTS: "20261121T000000Z"}.Path(), OutputFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("forged output was written: %v", err)
+	}
+}
+
+// TestPodTokenCannotSwitchRunMidStream: every chunk is checked, not only the
+// first, so a stream opened for the worker's own run cannot continue into
+// another one.
+func TestPodTokenCannotSwitchRunMidStream(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	stream, err := dial(testPodToken).PutSessionSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("PutSessionSnapshot: %v", err)
+	}
+	_ = stream.Send(&runstorepb.SnapshotChunk{Ref: ref("demo", 7), Data: []byte("a")})
+	_ = stream.Send(&runstorepb.SnapshotChunk{Ref: ref("demo", 8), Data: []byte("b")})
+	_, err = stream.CloseAndRecv()
+	wantCode(t, "switched run mid-stream", err, codes.PermissionDenied)
+}
+
+// TestPodTokenLeaderOnlyMethods: staging inputs and reading results stay with
+// the leader, even for the worker's own run.
+func TestPodTokenLeaderOnlyMethods(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	c := dial(testPodToken)
+	ctx := context.Background()
+	_, err := c.PutPrompt(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("x")})
+	wantCode(t, "PutPrompt", err, codes.PermissionDenied)
+	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("x")})
+	wantCode(t, "PutConfig", err, codes.PermissionDenied)
+	_, err = c.GetOutput(ctx, ref("demo", 7))
+	wantCode(t, "GetOutput", err, codes.PermissionDenied)
+}
+
+// TestPodTokenCredential: the credential RPCs stay open to workers until
+// #1540 step 3; they are not keyed by a run.
+func TestPodTokenCredential(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	s, err := dial(testPodToken).GetCredential(context.Background(), &runstorepb.GetCredentialRequest{})
+	if err != nil {
+		t.Fatalf("GetCredential: %v", err)
+	}
+	for {
+		_, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("GetCredential Recv: %v", err)
+		}
+	}
+}
+
+// TestSharedTokenKeepsFullAccess: until the shared token is retired, it may
+// still do everything, so this change does not break any caller.
+func TestSharedTokenKeepsFullAccess(t *testing.T) {
+	_, dial, calls := podAuthServer(t)
+	c := dial(testShared)
+	ctx := context.Background()
+	_, err := c.PutPrompt(ctx, &runstorepb.PutBytesRequest{Ref: ref("other", 1), Data: []byte("x")})
+	wantCode(t, "PutPrompt", err, codes.OK)
+	_, err = c.GetPrompt(ctx, ref("other", 1))
+	wantCode(t, "GetPrompt", err, codes.OK)
+	if n := calls.Load(); n != 0 {
+		t.Errorf("shared token went through the pod authenticator %d times", n)
+	}
+}
+
+// TestUnknownTokenRejected: a token neither shared nor accepted by the pod
+// authenticator is Unauthenticated, as is no token.
+func TestUnknownTokenRejected(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	_, err := dial("nope").GetPrompt(context.Background(), ref("demo", 7))
+	wantCode(t, "unknown token", err, codes.Unauthenticated)
+	_, err = dial("").GetPrompt(context.Background(), ref("demo", 7))
+	wantCode(t, "no token", err, codes.Unauthenticated)
+}
+
+// TestPodVerdictCached: several RPCs of one worker cost one TokenReview.
+func TestPodVerdictCached(t *testing.T) {
+	_, dial, calls := podAuthServer(t)
+	c := dial(testPodToken)
+	for range 3 {
+		_, _ = c.GetPrompt(context.Background(), ref("demo", 7))
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("pod authenticator called %d times for 3 RPCs, want 1", n)
+	}
+}
+
+// TestPodMethodsCoverService guards podMethods against a new RPC: every method
+// must be decided on explicitly, so adding one fails here until someone says
+// whether workers may call it.
+func TestPodMethodsCoverService(t *testing.T) {
+	leaderOnly := map[string]bool{
+		runstorepb.RunStore_PutPrompt_FullMethodName: true,
+		runstorepb.RunStore_PutConfig_FullMethodName: true,
+		runstorepb.RunStore_GetOutput_FullMethodName: true,
+	}
+	desc := runstorepb.RunStore_ServiceDesc
+	var all []string
+	for _, m := range desc.Methods {
+		all = append(all, "/"+desc.ServiceName+"/"+m.MethodName)
+	}
+	for _, s := range desc.Streams {
+		all = append(all, "/"+desc.ServiceName+"/"+s.StreamName)
+	}
+	for _, m := range all {
+		if podMethods[m] == leaderOnly[m] {
+			t.Errorf("%s: decide whether worker Pods may call it (podMethods) or not (leaderOnly in this test)", m)
+		}
+	}
+	if len(podMethods)+len(leaderOnly) != len(all) {
+		t.Errorf("podMethods (%d) + leaderOnly (%d) != service methods (%d)", len(podMethods), len(leaderOnly), len(all))
+	}
+}
