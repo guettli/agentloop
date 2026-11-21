@@ -64,7 +64,8 @@ type WorkerRun struct {
 //
 //   - for RunStoreAudience,
 //   - of a ServiceAccount in the client's namespace,
-//   - bound to a Pod that still exists with the same UID and has not finished,
+//   - bound to a Pod that still exists with the same UID and has not finished
+//     (a terminating Pod may still save its state),
 //   - and that Pod being an agentloop worker with loop and issue labels.
 //
 // Workers on Liqo virtual nodes get the same Pod-bound token: Liqo requests it
@@ -108,7 +109,13 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 	// token stays valid until then. Nothing legitimate calls the RunStore after
 	// the agent exits, and a leaked token must not rewrite the run's output or
 	// snapshot once the leader has read it.
-	if pod.Metadata.DeletionTimestamp != nil || pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
+	//
+	// A terminating Pod (DeletionTimestamp set, still running) is accepted on
+	// purpose: after SIGTERM the worker still saves its session snapshot,
+	// output and refreshed credential within the termination grace period
+	// (#1200, workerTerminationGraceSecs). Refusing those saves would lose the
+	// session and could lose a rotated refresh token (#1419).
+	if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
 		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has finished (phase %q)", podName, pod.Status.Phase)
 	}
 	return workerRunFromLabels(podName, pod.Metadata.Labels)

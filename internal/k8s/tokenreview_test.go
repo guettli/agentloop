@@ -100,7 +100,6 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 		"zero issue label":  {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "0" }, want: workerIssueLabel},
 		"pod succeeded":     {pod: func(p *Pod) { p.Status.Phase = "Succeeded" }, want: "finished"},
 		"pod failed":        {pod: func(p *Pod) { p.Status.Phase = "Failed" }, want: "finished"},
-		"pod terminating":   {pod: func(p *Pod) { now := time.Now(); p.Metadata.DeletionTimestamp = &now }, want: "finished"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -117,5 +116,19 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 				t.Errorf("err = %v, want one mentioning %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestReviewWorkerTokenAcceptsTerminatingPod: after SIGTERM a worker still
+// saves its session snapshot and credential during the grace period, so a
+// Pod being deleted but still running must pass.
+func TestReviewWorkerTokenAcceptsTerminatingPod(t *testing.T) {
+	pod := workerPod()
+	now := time.Now()
+	pod.Metadata.DeletionTimestamp = &now
+	pod.Status.Phase = "Running"
+	c, _ := fakeReviewAPI(t, validReview(), pod)
+	if _, err := c.ReviewWorkerToken(context.Background(), "tok"); err != nil {
+		t.Fatalf("terminating Pod rejected: %v", err)
 	}
 }
