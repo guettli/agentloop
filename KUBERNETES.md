@@ -274,6 +274,18 @@ Every RunStore RPC carries a bearer token. The server accepts two kinds:
   Workers on Liqo virtual nodes get the same token: Liqo requests it from the
   local API server for the local Pod.
 
+Two consequences of the copy:
+
+- The token is never refreshed, so it is requested for the Job's deadline plus
+  the termination grace and a 30 minute margin. If the API server caps token
+  lifetimes (`--service-account-max-token-expiration`) below the longest run,
+  long runs fail when the token expires. Neither kube-apiserver nor k3s sets a
+  cap by default.
+- The worker binary must be at least as new as the leader. A worker binary
+  from before #1540 ignores `RUNSTORE_TOKEN_FILE`, sends no token, and fails on
+  its first RPC. The shipped job template sets no image, so workers run the
+  leader's image; only a template that pins an older image is affected.
+
 The `TokenReview` needs the leader's ServiceAccount bound to the built-in
 `system:auth-delegator` ClusterRole (`contrib/k8s/agentloop.yaml`,
 `agentloop-auth-delegator`). Without it, Pod-bound tokens are rejected and the
