@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,34 @@ func (t bearerToken) GetRequestMetadata(context.Context, ...string) (map[string]
 }
 
 func (bearerToken) RequireTransportSecurity() bool { return false }
+
+// tokenFile is a grpc PerRPCCredentials that reads the bearer token from a
+// file on every call: a worker's Pod-bound RunStore token (#1540).
+type tokenFile string
+
+func (f tokenFile) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	token, err := readTokenFile(string(f))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"authorization": "Bearer " + token}, nil
+}
+
+func (tokenFile) RequireTransportSecurity() bool { return false }
+
+// readTokenFile returns the trimmed token in path. An empty file is an error:
+// sending no credential would only fail later with a less clear message.
+func readTokenFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("runstore: read token file: %w", err)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("runstore: token file %s is empty", path)
+	}
+	return token, nil
+}
 
 // PodCaller is the run a pod-bound token belongs to: the worker Pod's own loop
 // and issue, read from labels the worker cannot change.

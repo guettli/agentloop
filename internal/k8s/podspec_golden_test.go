@@ -33,7 +33,6 @@ func TestWorkerJobGolden(t *testing.T) {
 		HeadBranch:       "main",
 		CredentialHelper: "!/usr/local/bin/agentloop git-credential",
 		Endpoint:         "agentloop-runstore.agentloop.svc:9090",
-		Token:            "runstore-token",
 	}
 	// A template shaped like the production Job-template ConfigMap: an
 	// initContainer and a second container without images (filled from

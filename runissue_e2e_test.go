@@ -173,7 +173,15 @@ func setupE2E(t *testing.T) *e2eEnv {
 	t.Cleanup(func() { _ = lis.Close() })
 	endpoint := lis.Addr().String()
 	t.Setenv("RUNSTORE_ENDPOINT", endpoint)
-	t.Setenv("RUNSTORE_TOKEN", token)
+	// The worker reads its token from a file, as a dispatched worker does
+	// (RUNSTORE_TOKEN_FILE, #1540). Which tokens the server accepts is
+	// covered by the runstore auth tests.
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RUNSTORE_TOKEN", "")
+	t.Setenv("RUNSTORE_TOKEN_FILE", tokenPath)
 
 	leader, err := runstore.New(runstore.Config{Endpoint: endpoint, Token: token})
 	if err != nil {

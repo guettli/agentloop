@@ -139,10 +139,9 @@ stringData:
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
 
-  # Bearer token the PV-free workers present when they dial the leader's
-  # RunStore gRPC service. The leader authenticates its server with the same
-  # value (RUNSTORE_TOKEN, injected below), and stamps it onto each worker Job.
-  # Pick any long random string.
+  # Shared bearer token the leader's RunStore gRPC server still accepts while it
+  # is being retired (issue #1540). Workers no longer get it: each presents a
+  # token bound to its own Pod and run. Pick any long random string.
   RUNSTORE_TOKEN: "replace_me_with_a_long_random_string"
 
   # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
@@ -232,7 +231,9 @@ spec:
 ---
 # Operator-supplied PodSpec for the per-issue worker. The leader overlays
 # container[0].command and args (agentloop run-issue …), injects the
-# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the clone
+# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN_FILE env vars, the
+# worker's Pod-bound RunStore token (a projected volume plus an init container
+# that copies it, #1540) and the clone
 # flags; the rest (image, securityContext, volumes, envFrom, resources) is
 # passed through verbatim. The worker gets its forge token by referencing that
 # one key of the leader's Secret (secretKeyRef), never the whole Secret via

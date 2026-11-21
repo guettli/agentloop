@@ -542,11 +542,10 @@ func newDaemonCmd() *cobra.Command {
 				Mirrors:      mirrors,
 				// PV-free worker dispatch (issue #1089). The leader hosts the
 				// RunStore server and tells each worker how to reach it:
-				// RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS,
-				// RUNSTORE_TOKEN the shared bearer token — both from the daemon's env
-				// (the same token the server above authenticates with).
+				// RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS, from
+				// the daemon's env. Workers no longer get RUNSTORE_TOKEN: they
+				// present a Pod-bound token (#1540).
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
-				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
 				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
 				// in step with its worker environment.
 				WorkspaceTemplates: workspaces,

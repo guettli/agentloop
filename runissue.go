@@ -116,11 +116,13 @@ func newRunIssueCmd() *cobra.Command {
 			// nothing has run at that point so there is no peak worth logging.
 			defer logPeakRSS()
 			// The worker routes all worker-visible file I/O over gRPC to the
-			// leader's RunStore (issue #1089); endpoint/token come from the
-			// operator-injected Secret env.
+			// leader's RunStore (issue #1089). The dispatcher sets the endpoint
+			// and the file with the Pod-bound token (#1540). RUNSTORE_TOKEN
+			// still works for a Job dispatched by an older leader.
 			store, err := runstore.New(runstore.Config{
-				Endpoint: os.Getenv("RUNSTORE_ENDPOINT"),
-				Token:    os.Getenv("RUNSTORE_TOKEN"),
+				Endpoint:  os.Getenv("RUNSTORE_ENDPOINT"),
+				Token:     os.Getenv("RUNSTORE_TOKEN"),
+				TokenFile: os.Getenv("RUNSTORE_TOKEN_FILE"),
 			})
 			if err != nil {
 				return err

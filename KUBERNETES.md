@@ -252,12 +252,17 @@ imagePullSecrets, resource requests) is passed through verbatim.
 Every RunStore RPC carries a bearer token. The server accepts two kinds:
 
 - **The shared `RUNSTORE_TOKEN`** from the `agentloop-runstore-token` Secret.
-  It may call every RPC for every run. Workers still use it today; it is being
+  It may call every RPC for every run. Workers no longer get it; it is being
   retired (issue #1540). While a pod-bound token can be used too, the leader
   logs `RPC authenticated with the shared RUNSTORE_TOKEN` at most every ten
   minutes, so an empty log shows nothing relies on it any more.
 - **A Pod-bound ServiceAccount token** with audience `agentloop-runstore`.
-  The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
+  Every PV-free worker gets one: the Job requests it as a projected volume for
+  the Job's whole lifetime, an init container (`runstore-token`) copies it to
+  `/run/agentloop/runstore/token` in a small in-memory `emptyDir`, and the
+  worker reads it from `RUNSTORE_TOKEN_FILE` on every call. The copy is needed
+  because envbuilder fails on read-only mounts, and projected volumes are
+  always read-only. The Job spec itself holds no secret. The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
   and reads the run from the Pod's `agentloop.io/loop` and `agentloop.io/issue`
   labels. Such a caller may only:
   - read its prompt and acpx-config, write its output and stderr, and save and
@@ -268,6 +273,18 @@ Every RunStore RPC carries a bearer token. The server accepts two kinds:
   or loop's run. Every message of a stream is checked, not only the first.
   Workers on Liqo virtual nodes get the same token: Liqo requests it from the
   local API server for the local Pod.
+
+Two consequences of the copy:
+
+- The token is never refreshed, so it is requested for the Job's deadline plus
+  the termination grace and a 30 minute margin. If the API server caps token
+  lifetimes (`--service-account-max-token-expiration`) below the longest run,
+  long runs fail when the token expires. Neither kube-apiserver nor k3s sets a
+  cap by default.
+- The worker binary must be at least as new as the leader. A worker binary
+  from before #1540 ignores `RUNSTORE_TOKEN_FILE`, sends no token, and fails on
+  its first RPC. The shipped job template sets no image, so workers run the
+  leader's image; only a template that pins an older image is affected.
 
 The `TokenReview` needs the leader's ServiceAccount bound to the built-in
 `system:auth-delegator` ClusterRole (`contrib/k8s/agentloop.yaml`,
@@ -790,8 +807,8 @@ three that bite most often:
 * **Agent runs but is unauthenticated.** A PV-free worker seeds `$HOME`
   (e.g. `/home/agentloop/.claude` for Claude) from the leader's fleet-global
   credential over the RunStore at startup. If that credential is missing — the
-  leader itself is signed out, or `RUNSTORE_ENDPOINT`/`RUNSTORE_TOKEN` are wrong
-  so the worker cannot reach the RunStore — the agent starts cleanly but acts as
+  leader itself is signed out, or the worker cannot reach the RunStore
+  (`RUNSTORE_ENDPOINT` is wrong, or the leader logs `rejected worker token`) — the agent starts cleanly but acts as
   an anonymous user. Confirm the leader is signed in with the "Inspecting which
   account is logged in" one-liner under "Agent authentication" below; every
   worker inherits that account.
@@ -1185,8 +1202,8 @@ result (#1516, A3):
 The prebuild Pod is the loop's devcontainer Pod with the same credential
 removal as an IDE workspace: no template Secrets, no convention Secrets, no
 host access, no ServiceAccount token. It keeps the layer-cache credential,
-since pushing is its job, and only its `clone-repo` init container gets the
-RunStore token, to clone private repos. Repo code runs in it (Dockerfile `RUN`
+since pushing is its job. No container of it gets a RunStore token: it never
+calls the RunStore. Repo code runs in it (Dockerfile `RUN`
 steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
 that needs a Secret fails the prebuild, and workers then keep building with
 envbuilder.

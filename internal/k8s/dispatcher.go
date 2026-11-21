@@ -122,9 +122,8 @@ type GRPCWorkerConfig struct {
 	CredentialHelper string
 	// Endpoint is the RunStore gRPC address the worker dials — the leader's
 	// in-cluster Service, reached from a virtual node via Liqo service reflection.
+	// The worker authenticates with its Pod-bound token (runstoretoken.go).
 	Endpoint string
-	// Token is the bearer token the worker presents to the RunStore.
-	Token string
 }
 
 type JobDispatcher struct {
@@ -323,13 +322,6 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, err
 	}
 
-	podSpec, err := buildWorkerPodSpec(ctx, d.podInput(acpxConfigPath, issue, spec))
-	if err != nil {
-		return lock.Info{}, err
-	}
-	if d.Devcontainer {
-		d.warnUndeliveredFileSecrets(ctx, issue.Number)
-	}
 	// The Job's hard deadline is the agent's own budget plus the very same
 	// startup and wind-down allowance the leader's watchdog grants
 	// (WatchdogGrace), plus watchdogHardKillLeadSecs so the two are ordered
@@ -337,6 +329,15 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// is what keeps them from drifting apart, which is exactly how #1327
 	// happened: the deadline grew a devcontainer margin the watchdog never got.
 	timeoutSecs := agentBudgetSecs(spec) + int64(d.WatchdogGrace()/time.Second) + watchdogHardKillLeadSecs
+	in := d.podInput(acpxConfigPath, issue, spec)
+	in.RunStoreTokenSecs = runStoreTokenSecs(timeoutSecs)
+	podSpec, err := buildWorkerPodSpec(ctx, in)
+	if err != nil {
+		return lock.Info{}, err
+	}
+	if d.Devcontainer {
+		d.warnUndeliveredFileSecrets(ctx, issue.Number)
+	}
 	ttl := int32(3600)
 	backoff := int32(0)
 	kind := spec.Kind
@@ -1436,9 +1437,6 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 			},
 			"terminationMessagePolicy": "FallbackToLogsOnError",
 		}
-		if len(run.CloneEnv) > 0 {
-			cloneInit["env"] = run.CloneEnv
-		}
 		if envFrom, ok := c0["envFrom"]; ok {
 			cloneInit["envFrom"] = envFrom
 		}
@@ -1577,7 +1575,7 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 	if grpc != nil {
 		// PV-free worker: it fetches the prompt + acpx-config from the RunStore
 		// (so no --acpx-config path) and clones the repo itself. RUNSTORE_ENDPOINT
-		// / RUNSTORE_TOKEN arrive via env (runstoreEnv).
+		// / RUNSTORE_TOKEN_FILE arrive via env (runstoreEnv).
 		return append(args,
 			"--repo-url", grpc.RepoURL,
 			"--head-branch", grpc.HeadBranch,
@@ -1590,11 +1588,12 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 	return args
 }
 
-// runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore.
+// runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore:
+// the endpoint and the file holding its Pod-bound token (injectRunStoreToken).
 func runstoreEnv(grpc *GRPCWorkerConfig) []any {
 	return []any{
 		envVar("RUNSTORE_ENDPOINT", grpc.Endpoint),
-		envVar("RUNSTORE_TOKEN", grpc.Token),
+		envVar("RUNSTORE_TOKEN_FILE", RunStoreTokenFile),
 	}
 }
 
