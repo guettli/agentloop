@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeReviewAPI answers TokenReviews with status and serves one Pod.
@@ -97,6 +98,9 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 		"no loop label":     {pod: func(p *Pod) { delete(p.Metadata.Labels, workerLoopLabel) }, want: workerLoopLabel},
 		"bad issue label":   {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "x" }, want: workerIssueLabel},
 		"zero issue label":  {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "0" }, want: workerIssueLabel},
+		"pod succeeded":     {pod: func(p *Pod) { p.Status.Phase = "Succeeded" }, want: "finished"},
+		"pod failed":        {pod: func(p *Pod) { p.Status.Phase = "Failed" }, want: "finished"},
+		"pod terminating":   {pod: func(p *Pod) { now := time.Now(); p.Metadata.DeletionTimestamp = &now }, want: "finished"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
