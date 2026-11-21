@@ -157,6 +157,24 @@
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "runstore-token",
+            "resources": {
+              "limits": {
+                "memory": "64Mi"
+              },
+              "requests": {
+                "cpu": "10m",
+                "memory": "16Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "readOnlyRootFilesystem": true
+            },
             "terminationMessagePolicy": "FallbackToLogsOnError",
             "volumeMounts": [
               {

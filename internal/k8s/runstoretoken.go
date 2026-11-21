@@ -81,6 +81,19 @@ func injectRunStoreToken(spec PodSpec, image string, expirationSecs int64) error
 			map[string]any{"name": runStoreTokenVolume, "mountPath": runStoreTokenDir},
 		},
 		"terminationMessagePolicy": "FallbackToLogsOnError",
+		// It only copies one small file, so it needs little and may do
+		// nothing else: this also keeps a namespace that requires limits or
+		// enforces the restricted Pod Security profile from rejecting the Pod
+		// because of a container agentloop added.
+		"resources": map[string]any{
+			"requests": map[string]any{"cpu": "10m", "memory": "16Mi"},
+			"limits":   map[string]any{"memory": "64Mi"},
+		},
+		"securityContext": map[string]any{
+			"allowPrivilegeEscalation": false,
+			"readOnlyRootFilesystem":   true,
+			"capabilities":             map[string]any{"drop": []any{"ALL"}},
+		},
 	})
 	mounts, _ := c0["volumeMounts"].([]any)
 	c0["volumeMounts"] = append(mounts, map[string]any{"name": runStoreTokenVolume, "mountPath": runStoreTokenDir})

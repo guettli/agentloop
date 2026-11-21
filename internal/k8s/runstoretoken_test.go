@@ -106,3 +106,16 @@ func TestPlainWorkerWithoutGRPCHasNoToken(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkerPodSpecRequiresTokenLifetime: a PV-free worker without a token
+// lifetime is a programming error and fails instead of getting a default.
+func TestWorkerPodSpecRequiresTokenLifetime(t *testing.T) {
+	_, err := buildWorkerPodSpec(context.Background(), workerPodInput{
+		podEnv: podEnv{Template: workspaceTestTemplate(), LoopName: "acme", AgentloopBinary: "/usr/local/bin/agentloop", GRPC: workspaceTestGRPC},
+		Issue:  agent.Issue{Number: 42},
+		Spec:   agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s"},
+	})
+	if err == nil {
+		t.Fatal("no error without RunStoreTokenSecs")
+	}
+}

@@ -50,7 +50,8 @@ type Config struct {
 	// or TokenFile, not both.
 	Token string
 	// TokenFile holds the worker's Pod-bound token (RUNSTORE_TOKEN_FILE,
-	// issue #1540). It is read on every RPC, so a refreshed file is picked up.
+	// issue #1540). It is read on every RPC. The dispatcher writes it once
+	// (an init container copies it), with a lifetime covering the whole Job.
 	TokenFile string
 }
 
