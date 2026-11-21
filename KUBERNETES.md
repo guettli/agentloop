@@ -274,6 +274,15 @@ The `TokenReview` needs the leader's ServiceAccount bound to the built-in
 `agentloop-auth-delegator`). Without it, Pod-bound tokens are rejected and the
 shared token keeps working.
 
+Every RunStore request must name exactly one run directory: the loop and the
+run timestamp have to be plain path segments (letters, digits, `.`, `_`, `-`)
+and the issue a positive number. Anything else is refused for every caller,
+so a crafted run timestamp can neither reach another run nor leave the data
+directory.
+
+Without `RUNSTORE_TOKEN` the leader no longer runs the RunStore without auth:
+it still requires a Pod-bound token.
+
 ### Repo-triggered jobs
 
 Beyond per-issue agent workers, a loop can run a Job when watched files in the
