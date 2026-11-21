@@ -221,6 +221,12 @@ func authorize(c caller, method string, msg any) error {
 	if ref == nil {
 		return status.Errorf(codes.PermissionDenied, "runstore: %s: message names no run", method)
 	}
+	// Loop and Issue alone are not enough: the path also contains RunTs, so
+	// it must be a plain segment too (RunRef.Validate). runDir checks this
+	// again for every caller.
+	if err := (RunRef{Loop: ref.GetLoop(), Issue: int(ref.GetIssue()), RunTS: ref.GetRunTs()}).Validate(); err != nil {
+		return status.Errorf(codes.PermissionDenied, "runstore: %s: %v", method, err)
+	}
 	if ref.GetLoop() != c.pod.Loop || ref.GetIssue() != int64(c.pod.Issue) {
 		return status.Error(codes.PermissionDenied, fmt.Sprintf(
 			"runstore: Pod %s may only access loop %q issue %d, not loop %q issue %d",

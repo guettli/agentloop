@@ -69,6 +69,43 @@ func keyspaceDir(issue int) string {
 	return "issues"
 }
 
+// Validate rejects a RunRef whose fields could make Path name a directory
+// other than this run's own. Path joins Loop and RunTS into the path, and
+// path.Join cleans "..", so without this a RunTS such as
+// "x/../../8.meta/run-y" reaches issue 8's run while Loop and Issue still name
+// the caller's own (found in review of #1540 step 1), and enough ".." leaves
+// the data directory entirely. Loop and RunTS must therefore each be one plain
+// path segment: real loop names, run timestamps and "sess-<session>" keys
+// (SessionSnapshotKeyDir) only use letters, digits, '.', '_' and '-'.
+func (r RunRef) Validate() error {
+	if !plainSegment(r.Loop) {
+		return fmt.Errorf("runstore: invalid loop %q", r.Loop)
+	}
+	if r.Issue <= 0 {
+		return fmt.Errorf("runstore: invalid issue %d", r.Issue)
+	}
+	if !plainSegment(r.RunTS) {
+		return fmt.Errorf("runstore: invalid run timestamp %q", r.RunTS)
+	}
+	return nil
+}
+
+// plainSegment reports whether s is a non-empty path segment of letters,
+// digits, '.', '_' and '-' that is not "." or "..".
+func plainSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Path returns the RunRef's relative run-directory path, using forward slashes:
 // <loop>/issues/<N>.meta/run-<ts> for a real issue, or
 // <loop>/chat-runs/<N>.meta/run-<ts> for a synthetic repo-chat key (issue

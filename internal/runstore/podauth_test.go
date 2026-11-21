@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -228,5 +230,98 @@ func TestPodMethodsCoverService(t *testing.T) {
 	}
 	if len(podMethods)+len(leaderOnly) != len(all) {
 		t.Errorf("podMethods (%d) + leaderOnly (%d) != service methods (%d)", len(podMethods), len(leaderOnly), len(all))
+	}
+}
+
+// TestRunTsTraversalRejected is the regression test for the review finding on
+// #1540 step 1: path.Join cleans "..", so a RunTs with separators reached
+// another issue's run (or left the data directory) while Loop and Issue still
+// named the caller's own. It must fail for the pod token and the shared token
+// alike, and must not read or create anything.
+func TestRunTsTraversalRejected(t *testing.T) {
+	base, dial, _ := podAuthServer(t)
+	victim := filepath.Join(base, RunRef{Loop: "demo", Issue: 8, RunTS: "v"}.Path())
+	if err := os.MkdirAll(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(victim, PromptFile), []byte("SECRET-8"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	evil := []string{"x/../../8.meta/run-v", "../8.meta/run-v", "x/../../../../../../escaped", `x\..\y`, "..", ".", ""}
+	for _, token := range []string{testPodToken, testShared} {
+		c := dial(token)
+		for _, ts := range evil {
+			r := &runstorepb.RunRef{Loop: "demo", Issue: 7, RunTs: ts}
+			got, err := c.GetPrompt(ctx, r)
+			if err == nil {
+				t.Errorf("token %s, RunTs %q: GetPrompt returned %q", token, ts, got.GetData())
+			}
+			stream, err := c.PutStderr(ctx)
+			if err != nil {
+				t.Fatalf("PutStderr: %v", err)
+			}
+			_ = stream.Send(&runstorepb.WriteChunk{Ref: r, Data: []byte("planted")})
+			if _, err := stream.CloseAndRecv(); err == nil {
+				t.Errorf("token %s, RunTs %q: PutStderr succeeded", token, ts)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(base), "escaped")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a file escaped the data directory: %v", err)
+	}
+}
+
+// TestSharedTokenRejectsBadLoop: the loop is a path segment too.
+func TestSharedTokenRejectsBadLoop(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	for _, loop := range []string{"../other", "a/b", "..", ""} {
+		_, err := dial(testShared).GetPrompt(context.Background(), &runstorepb.RunRef{Loop: loop, Issue: 1, RunTs: "t"})
+		wantCode(t, "loop "+loop, err, codes.InvalidArgument)
+	}
+}
+
+// TestPodAuthWithoutSharedToken: with only the pod authenticator configured,
+// auth stays on; an unauthenticated call is refused rather than let through.
+func TestPodAuthWithoutSharedToken(t *testing.T) {
+	a := newAuthenticator("", func(context.Context, string) (PodCaller, error) { return PodCaller{}, errors.New("no") })
+	if !a.enabled() {
+		t.Fatal("auth disabled with a pod authenticator set")
+	}
+}
+
+// TestNonBearerHeaderRejected: only "Bearer <token>" counts.
+func TestNonBearerHeaderRejected(t *testing.T) {
+	a := newAuthenticator(testShared, nil)
+	for _, h := range []string{testShared, "Basic " + testShared, "Bearer ", "bearer " + testShared} {
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", h))
+		if _, err := a.authenticate(ctx); status.Code(err) != codes.Unauthenticated {
+			t.Errorf("header %q: got %v, want Unauthenticated", h, err)
+		}
+	}
+}
+
+// TestPodVerdictExpires: a cached verdict is not used past its TTL, so a
+// token is reviewed again (and fails once its Pod is gone).
+func TestPodVerdictExpires(t *testing.T) {
+	var calls int
+	now := time.Unix(1_800_000_000, 0)
+	a := newAuthenticator("", func(context.Context, string) (PodCaller, error) {
+		calls++
+		return PodCaller{Pod: "p", Loop: "demo", Issue: 7}, nil
+	})
+	a.now = func() time.Time { return now }
+	ctx := context.Background()
+	for range 2 {
+		if _, err := a.podCaller(ctx, "t"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(podVerdictTTL)
+	if _, err := a.podCaller(ctx, "t"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Errorf("authenticator called %d times, want 2 (cached once, then expired)", calls)
 	}
 }
