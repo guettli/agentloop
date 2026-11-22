@@ -335,3 +335,22 @@ func TestWorkspaceCloneRepoGetsNoTemplateForgeToken(t *testing.T) {
 		t.Errorf("clone-repo envFrom = %s, want the workspace's own -env Secrets", from)
 	}
 }
+
+// TestCloneEnvIndexes: clone-repo gets the forge-token entries and whatever
+// they interpolate via $(NAME), transitively and in the worker's order, and
+// nothing else.
+func TestCloneEnvIndexes(t *testing.T) {
+	env := []any{
+		map[string]any{"name": "PAT_PART", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "s", "key": "k"}}},
+		map[string]any{"name": "GH_PAT", "value": "ghp_$(PAT_PART)"},
+		map[string]any{"name": "OTHER", "value": "x"},
+		map[string]any{"name": "GITHUB_TOKEN", "value": "$(GH_PAT)"},
+		map[string]any{"name": "UNRELATED", "value": "$(OTHER)"},
+	}
+	if got, want := cloneEnvIndexes(env), []int{0, 1, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("cloneEnvIndexes = %v, want %v", got, want)
+	}
+	if got := cloneEnvIndexes([]any{map[string]any{"name": "OTHER", "value": "x"}}); len(got) != 0 {
+		t.Errorf("no token: cloneEnvIndexes = %v, want none", got)
+	}
+}

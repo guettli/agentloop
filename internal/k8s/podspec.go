@@ -419,16 +419,61 @@ func shareCloneCredentials(spec PodSpec) {
 		}
 		env, _ := ic["env"].([]any)
 		workerEnv, _ := c0["env"].([]any)
-		for _, e := range workerEnv {
-			m, _ := e.(map[string]any)
-			if name, _ := m["name"].(string); name != "" && auth.IsTokenEnvName(name) {
-				env = append(env, maps.Clone(m))
-			}
+		for _, i := range cloneEnvIndexes(workerEnv) {
+			env = append(env, maps.Clone(workerEnv[i].(map[string]any)))
 		}
 		if len(env) > 0 {
 			ic["env"] = env
 		}
 	}
+}
+
+// cloneEnvIndexes returns, in order, the indexes of the env entries clone-repo
+// needs: the forge-token ones, plus every entry one of those builds its value
+// from via $(NAME) (transitively), so GITHUB_TOKEN="$(GH_PAT)" still resolves
+// instead of reaching git as the literal "$(GH_PAT)".
+func cloneEnvIndexes(env []any) []int {
+	names := make([]string, len(env))
+	values := make([]string, len(env))
+	for i, e := range env {
+		m, _ := e.(map[string]any)
+		names[i], _ = m["name"].(string)
+		values[i], _ = m["value"].(string)
+	}
+	picked := make([]bool, len(env))
+	needed := map[string]bool{}
+	for i, n := range names {
+		if n != "" && auth.IsTokenEnvName(n) {
+			picked[i] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range env {
+			if !picked[i] {
+				continue
+			}
+			for _, n := range names {
+				if n != "" && !needed[n] && strings.Contains(values[i], "$("+n+")") {
+					needed[n] = true
+					changed = true
+				}
+			}
+		}
+		for i, n := range names {
+			if needed[n] && !picked[i] {
+				picked[i] = true
+				changed = true
+			}
+		}
+	}
+	var out []int
+	for i, p := range picked {
+		if p {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // buildPodSpec builds the PodSpec of run inside env: the template overlaid
