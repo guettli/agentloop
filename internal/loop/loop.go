@@ -3046,6 +3046,16 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	runBranch = "success"
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
+	if res.Route == "" && p.ReviewsPR {
+		// A review whose verdict marker is on its own line but not last
+		// (findings written below it, issue #1572) is still a decision; only
+		// a declared route counts, so an echoed example cannot route.
+		if rt, rest := agent.OwnLineRoute(res.Text); rt != "" {
+			if _, declared := p.Routes[rt]; declared {
+				res.Route, res.Text = rt, rest
+			}
+		}
+	}
 	res.Route = normalizeRoute(p, res.Route)
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
