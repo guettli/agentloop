@@ -3,9 +3,12 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/auth"
 	"github.com/guettli/agentloop/internal/devcontainersshd"
 )
 
@@ -389,6 +392,45 @@ func isolateHostPathVolumes(spec PodSpec) {
 	}
 }
 
+// shareCloneCredentials gives the clone-repo init container, when there is
+// one, the forge token the worker container has: the worker's envFrom and its
+// env entries named like a forge token (auth.IsTokenEnvName, e.g. a
+// GITHUB_TOKEN secretKeyRef). Its git credential helper reads that variable,
+// so without it a private repo cannot be cloned. clone-repo runs before the
+// agent and gets nothing the worker container does not already have, so this
+// widens no access.
+func shareCloneCredentials(spec PodSpec) {
+	containers, _ := spec["containers"].([]any)
+	if len(containers) == 0 {
+		return
+	}
+	c0, _ := containers[0].(map[string]any)
+	if c0 == nil {
+		return
+	}
+	inits, _ := spec["initContainers"].([]any)
+	for _, raw := range inits {
+		ic, _ := raw.(map[string]any)
+		if ic == nil || ic["name"] != "clone-repo" {
+			continue
+		}
+		if envFrom, ok := c0["envFrom"].([]any); ok && len(envFrom) > 0 {
+			ic["envFrom"] = slices.Clone(envFrom)
+		}
+		env, _ := ic["env"].([]any)
+		workerEnv, _ := c0["env"].([]any)
+		for _, e := range workerEnv {
+			m, _ := e.(map[string]any)
+			if name, _ := m["name"].(string); name != "" && auth.IsTokenEnvName(name) {
+				env = append(env, maps.Clone(m))
+			}
+		}
+		if len(env) > 0 {
+			ic["env"] = env
+		}
+	}
+}
+
 // buildPodSpec builds the PodSpec of run inside env: the template overlaid
 // with the main process (plain or devcontainer), the "-env" Secrets as envFrom
 // and the "-files" Secrets as volumes (not in devcontainer mode).
@@ -408,6 +450,7 @@ func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) 
 	// agent) without any secret value passing through the config DB or the
 	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
 	podSpec = injectSecretEnvFromLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, envSuffix))
+	shareCloneCredentials(podSpec)
 	// Mount the separate "-files" Secrets as files under
 	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
 	// client cert, …). The "-files" family is never envFrom-ed, so such a value
