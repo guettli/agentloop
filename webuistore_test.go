@@ -6,14 +6,18 @@ import (
 	"testing"
 
 	"github.com/guettli/agentloop/internal/configdb"
-	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // openWebUIStore moves an old <data>/webui directory into the config DB once
 // and serves every later open from the DB (agentloop#1516 C3).
 func TestOpenWebUIStoreMigrates(t *testing.T) {
 	data := t.TempDir()
-	if err := store.New(filepath.Join(data, webuiStoreDirName)).SaveUser(&store.User{ID: []byte("h"), Name: "alice"}); err != nil {
+	// An old-layout directory, as a pre-C3 binary left it.
+	users := filepath.Join(data, webuiStoreDirName, "users")
+	if err := os.MkdirAll(users, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(users, "alice.json"), []byte(`{"id":"aA==","name":"alice"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	db, err := configdb.Open(filepath.Join(data, "config.db"))

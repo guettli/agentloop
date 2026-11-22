@@ -23,7 +23,7 @@ func withBootstrapTokens(t *testing.T, s *Server, decl string) {
 	if err != nil {
 		t.Fatalf("ParseBootstrapTokens(%q): %v", decl, err)
 	}
-	s.cfg.Store = store.New(t.TempDir(), store.WithBootstrapTokens(s.now(), tokens))
+	s.cfg.Store = newTestStore(store.WithBootstrapTokens(s.now(), tokens))
 }
 
 func bootstrapHash(plaintext string) string {

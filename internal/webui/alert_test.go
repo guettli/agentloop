@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/alert"
-	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
@@ -33,7 +32,6 @@ func newTestServerForAlert(t *testing.T, withCallback bool) (*Server, *atomic.Va
 	t.Helper()
 	loopDir := t.TempDir()
 	dataDir := t.TempDir()
-	storeDir := t.TempDir()
 
 	writeLoop := func(name, extra string) {
 		if err := os.MkdirAll(filepath.Join(loopDir, name, "prompts"), 0o755); err != nil {
@@ -55,7 +53,7 @@ func newTestServerForAlert(t *testing.T, withCallback bool) (*Server, *atomic.Va
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: otelstore.NewMemoryStore(),
 	}
 	last := new(atomic.Value)

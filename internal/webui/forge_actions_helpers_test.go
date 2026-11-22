@@ -218,7 +218,6 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 	t.Helper()
 	loopDir := t.TempDir()
 	dataDir := t.TempDir()
-	storeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +247,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		RPID:          "localhost",
 		Origins:       []string{"http://localhost"},
 		Data:          NewData(storeFromDir(t, loopDir), dataDir),
-		Store:         store.New(storeDir),
+		Store:         newTestStore(),
 		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,
 		ForgeVerifier: fv,

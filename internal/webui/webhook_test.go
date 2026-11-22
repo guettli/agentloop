@@ -16,7 +16,6 @@ import (
 
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webhook"
-	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
@@ -29,7 +28,6 @@ func newTestServerForWebhook(t *testing.T, withCallback bool) (*Server, *atomic.
 	t.Helper()
 	loopDir := t.TempDir()
 	dataDir := t.TempDir()
-	storeDir := t.TempDir()
 
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
@@ -48,7 +46,7 @@ func newTestServerForWebhook(t *testing.T, withCallback bool) (*Server, *atomic.
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: otelstore.NewMemoryStore(),
 	}
 	calls := new(atomic.Int32)
@@ -600,7 +598,6 @@ func newPushServer(t *testing.T, repoTriggeredJobs bool) *pushProbe {
 	t.Helper()
 	loopDir := t.TempDir()
 	dataDir := t.TempDir()
-	storeDir := t.TempDir()
 
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
@@ -631,7 +628,7 @@ func newPushServer(t *testing.T, repoTriggeredJobs bool) *pushProbe {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: otelstore.NewMemoryStore(),
 		OnWebhook: func(string) { p.webhook.Add(1) },
 		OnRepoPush: func(name string) {

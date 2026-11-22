@@ -121,10 +121,8 @@ type tokenCacheEntry struct {
 // Store is the persistent state for the Web UI (users, passkeys, sessions,
 // tokens, SSH keys, forge identities), kept in a Backend.
 type Store struct {
-	// dir is the root of the directory backend (New); empty for any other.
-	dir string
-	b   Backend
-	mu  sync.Mutex
+	b  Backend
+	mu sync.Mutex
 
 	// sessionCache maps a session token to its last positive lookup; tokenCache
 	// maps a token hash to its last positive lookup. Both avoid a disk read on
@@ -199,16 +197,6 @@ func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
 	}
 }
 
-// New returns a Store on the directory layout rooted at dir (one JSON file
-// per record, sub-directories created on demand). The daemon uses
-// NewWithBackend with the config DB instead; New remains for tests and for
-// reading a not-yet-migrated directory.
-func New(dir string, opts ...Option) *Store {
-	s := NewWithBackend(dirBackend{dir: dir}, opts...)
-	s.dir = dir
-	return s
-}
-
 // NewWithBackend returns a Store that keeps its records in b.
 func NewWithBackend(b Backend, opts ...Option) *Store {
 	s := &Store{
@@ -224,10 +212,6 @@ func NewWithBackend(b Backend, opts ...Option) *Store {
 	}
 	return s
 }
-
-// Dir returns the directory of a directory-backed store (New), or "" for any
-// other backend.
-func (s *Store) Dir() string { return s.dir }
 
 // Ping reports whether the backend is usable, for the readiness probe.
 func (s *Store) Ping() error { return s.b.Ping() }

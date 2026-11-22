@@ -16,11 +16,10 @@ import (
 // and a key within that kind (a username, a session token, a token id). The
 // Store does all encoding, validation and locking; a Backend only moves bytes.
 //
-// Two implementations exist: the historical directory layout (New, one file per
-// record under <dir>/<kind>/<key>.json) and the config DB
-// (configdb.Store.WebUIBackend), which the daemon uses so the Web UI state is
-// replicated by Litestream together with the rest of the config (agentloop#1516
-// C3: users, passkeys and tokens used to be JSON files nothing backed up).
+// The daemon's implementation is the config DB (configDBWebUI in package main),
+// so the Web UI state is replicated by Litestream together with the rest of the
+// config (agentloop#1516 C3: users, passkeys and tokens used to be one JSON file
+// each under <data>/webui, which nothing backed up; MigrateDir moves them).
 type Backend interface {
 	// Get returns the record, or ok=false when it does not exist.
 	Get(kind, key string) (data []byte, ok bool, err error)
@@ -40,9 +39,8 @@ type Object struct {
 	Data []byte
 }
 
-// Record kinds. The values are the historical sub-directory names, so the
-// directory backend keeps its on-disk layout and MigrateDir can map a
-// directory straight to a kind.
+// Record kinds. The values are the historical sub-directory names of
+// <data>/webui, so MigrateDir can map a directory straight to a kind.
 const (
 	kindUsers     = "users"
 	kindPending   = "pending"
@@ -59,78 +57,10 @@ const (
 // corrupt stale session must not block the daemon from starting.
 var durableKinds = []string{kindUsers, kindPending, kindTokens, kindSSHKeys, kindForge}
 
-// dirBackend is the original file layout: <dir>/<kind>/<key>.json, written
-// atomically (temp file + rename) with mode 0600.
-type dirBackend struct{ dir string }
-
-func (d dirBackend) path(kind, key string) (string, error) {
-	// Keys reach this from request input (session and challenge cookies are
-	// hashed first, but usernames and ids are not everywhere): never let one
-	// name a file outside its kind directory.
-	if key == "" || key == "." || key == ".." || strings.ContainsAny(key, `/\`) || strings.Contains(key, "..") {
-		return "", fmt.Errorf("store: invalid record key %q", key)
-	}
-	return filepath.Join(d.dir, kind, key+".json"), nil
-}
-
-func (d dirBackend) Get(kind, key string) ([]byte, bool, error) {
-	path, err := d.path(kind, key)
-	if err != nil {
-		return nil, false, err
-	}
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return b, true, nil
-}
-
-func (d dirBackend) Put(kind, key string, data []byte) error {
-	path, err := d.path(kind, key)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func (d dirBackend) Delete(kind, key string) (bool, error) {
-	path, err := d.path(kind, key)
-	if err != nil {
-		return false, err
-	}
-	err = os.Remove(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (d dirBackend) List(kind string) ([]Object, error) {
-	return listDir(filepath.Join(d.dir, kind), false)
-}
-
-func (d dirBackend) Ping() error {
-	_, err := os.Stat(d.dir)
-	return err
-}
-
-// listDir reads every <key>.json in dir, sorted by key. A missing dir is an
-// empty list. Unreadable files are skipped, like the original loops did,
-// unless strict is set (MigrateDir must not silently leave a record behind).
-func listDir(dir string, strict bool) ([]Object, error) {
+// listDir reads every <key>.json in dir, sorted by key, for MigrateDir. A
+// missing dir is an empty list; an unreadable file is an error, so a record is
+// never silently left behind.
+func listDir(dir string) ([]Object, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -145,10 +75,7 @@ func listDir(dir string, strict bool) ([]Object, error) {
 		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			if strict {
-				return nil, err
-			}
-			continue
+			return nil, err
 		}
 		out = append(out, Object{Key: strings.TrimSuffix(e.Name(), ".json"), Data: b})
 	}
@@ -191,7 +118,7 @@ func MigrateDir(dir string, b Backend, stamp string) (int, error) {
 	}
 	n := 0
 	for _, kind := range durableKinds {
-		objs, err := listDir(filepath.Join(dir, kind), true)
+		objs, err := listDir(filepath.Join(dir, kind))
 		if err != nil {
 			return n, fmt.Errorf("migrate %s: %w", kind, err)
 		}
