@@ -2,7 +2,6 @@ package webui
 
 import (
 	"net/http"
-	"os"
 )
 
 // The three probe endpoints, and the reason they are not the same handler.
@@ -48,7 +47,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	if s.cfg.Store != nil {
-		if _, err := os.Stat(s.cfg.Store.Dir()); err != nil {
+		if err := s.cfg.Store.Ping(); err != nil {
 			http.Error(w, "passkey store unavailable: "+err.Error(), http.StatusServiceUnavailable)
 			return
 		}

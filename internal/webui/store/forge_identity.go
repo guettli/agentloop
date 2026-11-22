@@ -5,12 +5,10 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"sort"
 	"time"
 )
@@ -158,10 +156,6 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func (s *Store) forgeIdentityPath(username string) string {
-	return filepath.Join(s.dir, "forge", username+".json")
-}
-
 // GetForgeIdentity returns the forge identity connected by username, or
 // (nil, false) when none is connected.
 func (s *Store) GetForgeIdentity(username string) (*ForgeIdentity, bool, error) {
@@ -171,7 +165,7 @@ func (s *Store) GetForgeIdentity(username string) (*ForgeIdentity, bool, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var fi ForgeIdentity
-	ok, err := readJSON(s.forgeIdentityPath(username), &fi)
+	ok, err := s.getJSON(kindForge, username, &fi)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -186,7 +180,7 @@ func (s *Store) PutForgeIdentity(fi *ForgeIdentity) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return writeJSON(s.forgeIdentityPath(fi.Username), fi)
+	return s.putJSON(kindForge, fi.Username, fi)
 }
 
 // UpdateForgeIdentity applies fn to username's stored identity and writes it
@@ -201,9 +195,8 @@ func (s *Store) UpdateForgeIdentity(username, tokenEnc string, fn func(*ForgeIde
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := s.forgeIdentityPath(username)
 	var fi ForgeIdentity
-	ok, err := readJSON(path, &fi)
+	ok, err := s.getJSON(kindForge, username, &fi)
 	if err != nil {
 		return false, err
 	}
@@ -211,7 +204,7 @@ func (s *Store) UpdateForgeIdentity(username, tokenEnc string, fn func(*ForgeIde
 		return false, nil
 	}
 	fn(&fi)
-	return true, writeJSON(path, &fi)
+	return true, s.putJSON(kindForge, username, &fi)
 }
 
 // DeleteForgeIdentity removes the forge identity for username. A missing
@@ -222,10 +215,7 @@ func (s *Store) DeleteForgeIdentity(username string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(s.forgeIdentityPath(username))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	_, err := s.b.Delete(kindForge, username)
 	return err
 }
 
@@ -234,26 +224,15 @@ func (s *Store) DeleteForgeIdentity(username string) error {
 func (s *Store) ListForgeIdentities() ([]*ForgeIdentity, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, "forge")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	objs, err := s.b.List(kindForge)
 	if err != nil {
 		return nil, err
 	}
 	var out []*ForgeIdentity
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var fi ForgeIdentity
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &fi)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+		if err := json.Unmarshal(o.Data, &fi); err != nil {
+			return nil, fmt.Errorf("parse %s/%s: %w", kindForge, o.Key, err)
 		}
 		out = append(out, &fi)
 	}

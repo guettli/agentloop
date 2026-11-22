@@ -10,14 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
 func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {
 	t.Helper()
 	loopDir := t.TempDir()
-	storeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +28,7 @@ func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), t.TempDir()),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: mem,
 	})
 	if err != nil {
@@ -56,7 +54,6 @@ func ciAuth(t *testing.T, s *Server, r *http.Request) {
 // OTelStore succeeds and the /ci/ endpoints return 503 Service Unavailable.
 func TestNilOTelStoreReturns503(t *testing.T) {
 	loopDir := t.TempDir()
-	storeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +65,7 @@ func TestNilOTelStoreReturns503(t *testing.T) {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), t.TempDir()),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: nil,
 	})
 	if err != nil {

@@ -6,11 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -146,7 +144,7 @@ func (s *Store) NewToken(username, name string, scopes []string, expiresAt, now 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSON(s.tokenPath(id), t); err != nil {
+	if err := s.putJSON(kindTokens, id, t); err != nil {
 		return nil, "", err
 	}
 	return t, plaintext, nil
@@ -182,21 +180,13 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 		s.tokenCache[wantHash] = tokenCacheEntry{token: t, cachedAt: e.cachedAt}
 		return &t, true, nil
 	}
-	dir := filepath.Join(s.dir, "tokens")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
+	objs, err := s.b.List(kindTokens)
 	if err != nil {
 		return nil, false, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var t Token
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
-		if err != nil || !ok {
+		if err := json.Unmarshal(o.Data, &t); err != nil {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(wantHash)) != 1 {
@@ -223,7 +213,7 @@ func (s *Store) touchTokenLocked(t *Token, now time.Time) error {
 		return nil
 	}
 	t.LastUsedAt = now
-	if err := writeJSON(s.tokenPath(t.ID), t); err != nil {
+	if err := s.putJSON(kindTokens, t.ID, t); err != nil {
 		return err
 	}
 	s.lastUsedWrite[t.ID] = now
@@ -258,7 +248,7 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 		}
 	}
 	var t Token
-	ok, err := readJSON(s.tokenPath(id), &t)
+	ok, err := s.getJSON(kindTokens, id, &t)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -273,25 +263,14 @@ func (s *Store) ListTokens() ([]*Token, error) {
 	// Environment-declared tokens are included so the listing is a complete
 	// inventory of what can authenticate, not just of what was minted here.
 	tokens := s.bootstrapTokensLocked()
-	dir := filepath.Join(s.dir, "tokens")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return tokens, nil
-	}
+	objs, err := s.b.List(kindTokens)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var t Token
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+		if err := json.Unmarshal(o.Data, &t); err != nil {
+			return nil, fmt.Errorf("parse %s/%s: %w", kindTokens, o.Key, err)
 		}
 		tokens = append(tokens, &t)
 	}
@@ -321,12 +300,15 @@ func (s *Store) DeleteToken(id string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(s.tokenPath(id))
-	if errors.Is(err, fs.ErrNotExist) {
+	existed, err := s.b.Delete(kindTokens, id)
+	if err != nil {
+		return err
+	}
+	if !existed {
 		return fs.ErrNotExist
 	}
 	s.evictTokenLocked(id)
-	return err
+	return nil
 }
 
 // evictTokenLocked drops any cached lookup and throttle bookkeeping for the
@@ -340,10 +322,6 @@ func (s *Store) evictTokenLocked(id string) {
 		}
 	}
 	delete(s.lastUsedWrite, id)
-}
-
-func (s *Store) tokenPath(id string) string {
-	return filepath.Join(s.dir, "tokens", id+".json")
 }
 
 // normaliseScopes returns the deduplicated, validated scope set. "read" is

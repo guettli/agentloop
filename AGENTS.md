@@ -71,7 +71,7 @@ live rather than only through a pre-generated report.
 - **Inside an agentloop worker Pod there is no ambient cluster access** (issue #1541). Workers run with no ServiceAccount token, so a bare `kubectl` fails with "unable to load in-cluster configuration" instead of silently using the leader's token. `kubectl` works only when the loop is given a `KUBECONFIG` through `agentloop-repo-<loop>-env` / `-files` (the gitops loop has a read-only one). Without it, use the observability env vars below (ClickHouse, VictoriaMetrics, Parca) for prod data.
 - **Two kinds of forge credentials, which fail independently:**
   - The loops run with the shared bot token `GITHUB_TOKEN` (rotate it with `scripts/rotate-bot-token.sh` in gitops). Its expiry drives the shared banner.
-  - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in `/data/agentloop/webui/forge/<user>.json`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
+  - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in the config DB, table `webui_object`, kind `forge`, key `<user>`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
   - Forge-request log lines carry `credential` (`tracker.WithCredential`), and action errors name the PAT ("post comment on forge as personal github.com token of guettli: …"). Keep both when adding a new forge client or action.
 - **To check a user-facing banner or flow end to end, you need that user's session.** An API token (`AGENTLOOP_TOKEN` / `--token`) acts as its own user, so it never sees another user's personal-token state.
 

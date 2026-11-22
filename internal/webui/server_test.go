@@ -47,7 +47,7 @@ func newTestServerFromLoopDir(t *testing.T, loopDir string) (*Server, string) {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		OTelStore: otelstore.NewMemoryStore(),
 	})
 	if err != nil {
@@ -216,7 +216,6 @@ func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
 	t.Helper()
 	loopDir := t.TempDir()
 	dataDir := t.TempDir()
-	storeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +232,7 @@ func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     store.New(storeDir),
+		Store:     newTestStore(),
 		Metrics:   reg,
 		OTelStore: otelstore.NewMemoryStore(),
 	})
