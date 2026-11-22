@@ -8,7 +8,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
@@ -46,12 +45,11 @@ const maxMsgBytes = 64 << 20
 type Config struct {
 	// Endpoint is the leader's RunStore gRPC address (host:port).
 	Endpoint string
-	// Token is a static bearer token (the shared RUNSTORE_TOKEN). Set Token
-	// or TokenFile, not both.
-	Token string
 	// TokenFile holds the worker's Pod-bound token (RUNSTORE_TOKEN_FILE,
 	// issue #1540). It is read on every RPC. The dispatcher writes it once
 	// (an init container copies it), with a lifetime covering the whole Job.
+	// Empty sends no credential, which only a test server (WithoutAuth)
+	// accepts.
 	TokenFile string
 }
 
@@ -62,19 +60,14 @@ func New(cfg Config) (RunStore, error) {
 	if cfg.Endpoint == "" {
 		return nil, fmt.Errorf("runstore: an endpoint is required")
 	}
-	var creds credentials.PerRPCCredentials = bearerToken(cfg.Token)
-	switch {
-	case cfg.Token != "" && cfg.TokenFile != "":
-		return nil, fmt.Errorf("runstore: set a token or a token file, not both")
-	case cfg.TokenFile != "":
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if cfg.TokenFile != "" {
 		if _, err := readTokenFile(cfg.TokenFile); err != nil {
 			return nil, err
 		}
-		creds = tokenFile(cfg.TokenFile)
+		opts = append(opts, grpc.WithPerRPCCredentials(tokenFile(cfg.TokenFile)))
 	}
-	conn, err := grpc.NewClient(cfg.Endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithPerRPCCredentials(creds),
+	conn, err := grpc.NewClient(cfg.Endpoint, append(opts,
 		// Surface a parked unary call (WaitForReady riding out a runstore
 		// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
 		grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
@@ -108,7 +101,7 @@ func New(cfg Config) (RunStore, error) {
 			// (#1228 root cause A.)
 			grpc.WaitForReady(true),
 		),
-	)
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("runstore: dial %q: %w", cfg.Endpoint, err)
 	}

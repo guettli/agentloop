@@ -196,8 +196,13 @@ func newDaemonCmd() *cobra.Command {
 					hints.markChatFinalize(ref.Loop)
 					queueTick()
 				}
-				// Worker Pods may authenticate with a pod-bound token limited to
-				// their own run instead of the shared RUNSTORE_TOKEN (#1540).
+				// Every RunStore caller is a worker Pod with a pod-bound token
+				// limited to its own run (#1540). The shared RUNSTORE_TOKEN is
+				// gone; say so if the deployment still sets it.
+				if os.Getenv("RUNSTORE_TOKEN") != "" {
+					slog.Warn("RUNSTORE_TOKEN is set but no longer used: the RunStore accepts only Pod-bound worker tokens (#1540); remove it from the deployment",
+						"component", "daemon")
+				}
 				podAuthClient, err := k8s.NewInClusterClient()
 				if err != nil {
 					return fmt.Errorf("daemon: runstore token review client: %w", err)
@@ -211,7 +216,7 @@ func newDaemonCmd() *cobra.Command {
 				}
 				go func() {
 					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
-						os.Getenv("RUNSTORE_TOKEN"), runstore.WithOutputClosed(onOutputClosed),
+						runstore.WithOutputClosed(onOutputClosed),
 						runstore.WithPodAuthenticator(podAuth)); serveErr != nil {
 						slog.Error("runstore gRPC server stopped", "err", serveErr)
 					}

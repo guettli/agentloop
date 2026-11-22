@@ -21,18 +21,49 @@ import (
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
 )
 
-const (
-	testShared   = "shared-s3cr3t"
-	testPodToken = "pod-token-demo-7"
-)
+const testPodToken = "pod-token-demo-7"
 
-// podAuthServer serves a RunStore that accepts testShared and, through a fake
-// PodAuthenticator, testPodToken as the worker of loop "demo" issue 7. It
-// returns the base dir, a dial function per token and the authenticator's
+// testBearer attaches "authorization: Bearer <token>" to every call; an
+// empty token attaches nothing.
+type testBearer string
+
+func (t testBearer) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	if t == "" {
+		return nil, nil
+	}
+	return map[string]string{"authorization": "Bearer " + string(t)}, nil
+}
+
+func (testBearer) RequireTransportSecurity() bool { return false }
+
+// serveTest serves a RunStore with opts and returns the base dir and a dial
+// function per token.
+func serveTest(t *testing.T, opts ...ServerOption) (string, func(token string) runstorepb.RunStoreClient) {
+	t.Helper()
+	base := t.TempDir()
+	lis := bufconn.Listen(1 << 20)
+	go func() { _ = Serve(lis, base, base, opts...) }()
+	t.Cleanup(func() { _ = lis.Close() })
+	dial := func(token string) runstorepb.RunStoreClient {
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithPerRPCCredentials(testBearer(token)))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return runstorepb.NewRunStoreClient(conn)
+	}
+	return base, dial
+}
+
+// podAuthServer serves a RunStore that, through a fake PodAuthenticator,
+// accepts testPodToken as the worker of loop "demo" issue 7 and nothing else.
+// It returns the base dir, a dial function per token and the authenticator's
 // call counter.
 func podAuthServer(t *testing.T) (string, func(token string) runstorepb.RunStoreClient, *atomic.Int32) {
 	t.Helper()
-	base := t.TempDir()
 	var calls atomic.Int32
 	podAuth := func(_ context.Context, token string) (PodCaller, error) {
 		calls.Add(1)
@@ -41,20 +72,7 @@ func podAuthServer(t *testing.T) (string, func(token string) runstorepb.RunStore
 		}
 		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7}, nil
 	}
-	lis := bufconn.Listen(1 << 20)
-	go func() { _ = Serve(lis, base, base, testShared, WithPodAuthenticator(podAuth)) }()
-	t.Cleanup(func() { _ = lis.Close() })
-	dial := func(token string) runstorepb.RunStoreClient {
-		conn, err := grpc.NewClient("passthrough:///bufnet",
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithPerRPCCredentials(bearerToken(token)))
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		return runstorepb.NewRunStoreClient(conn)
-	}
+	base, dial := serveTest(t, WithPodAuthenticator(podAuth))
 	return base, dial, &calls
 }
 
@@ -182,23 +200,16 @@ func TestPodTokenCredential(t *testing.T) {
 	}
 }
 
-// TestSharedTokenKeepsFullAccess: until the shared token is retired, it may
-// still do everything, so this change does not break any caller.
-func TestSharedTokenKeepsFullAccess(t *testing.T) {
-	_, dial, calls := podAuthServer(t)
-	c := dial(testShared)
-	ctx := context.Background()
-	_, err := c.PutPrompt(ctx, &runstorepb.PutBytesRequest{Ref: ref("other", 1), Data: []byte("x")})
-	wantCode(t, "PutPrompt", err, codes.OK)
-	_, err = c.GetPrompt(ctx, ref("other", 1))
-	wantCode(t, "GetPrompt", err, codes.OK)
-	if n := calls.Load(); n != 0 {
-		t.Errorf("shared token went through the pod authenticator %d times", n)
-	}
+// TestSharedTokenGone: the retired shared RUNSTORE_TOKEN is just an unknown
+// token now (#1540).
+func TestSharedTokenGone(t *testing.T) {
+	_, dial, _ := podAuthServer(t)
+	_, err := dial("shared-s3cr3t").PutPrompt(context.Background(), &runstorepb.PutBytesRequest{Ref: ref("other", 1), Data: []byte("x")})
+	wantCode(t, "old shared token", err, codes.Unauthenticated)
 }
 
-// TestUnknownTokenRejected: a token neither shared nor accepted by the pod
-// authenticator is Unauthenticated, as is no token.
+// TestUnknownTokenRejected: a token the pod authenticator does not accept is
+// Unauthenticated, as is no token.
 func TestUnknownTokenRejected(t *testing.T) {
 	_, dial, _ := podAuthServer(t)
 	_, err := dial("nope").GetPrompt(context.Background(), ref("demo", 7))
@@ -247,10 +258,22 @@ func TestPodMethodsCoverService(t *testing.T) {
 // TestRunTsTraversalRejected is the regression test for the review finding on
 // #1540 step 1: path.Join cleans "..", so a RunTs with separators reached
 // another issue's run (or left the data directory) while Loop and Issue still
-// named the caller's own. It must fail for the pod token and the shared token
-// alike, and must not read or create anything.
+// named the caller's own. It must fail for a pod token and, through runDir's
+// own check, even on a server without auth, and must not read or create
+// anything.
 func TestRunTsTraversalRejected(t *testing.T) {
+	for _, mode := range []string{"pod token", "no auth"} {
+		t.Run(mode, func(t *testing.T) { testRunTsTraversal(t, mode == "no auth") })
+	}
+}
+
+func testRunTsTraversal(t *testing.T, noAuth bool) {
 	base, dial, _ := podAuthServer(t)
+	token := testPodToken
+	if noAuth {
+		base, dial = serveTest(t, WithoutAuth())
+		token = ""
+	}
 	victim := filepath.Join(base, RunRef{Loop: "demo", Issue: 8, RunTS: "v"}.Path())
 	if err := os.MkdirAll(victim, 0o755); err != nil {
 		t.Fatal(err)
@@ -260,7 +283,7 @@ func TestRunTsTraversalRejected(t *testing.T) {
 	}
 	ctx := context.Background()
 	evil := []string{"x/../../8.meta/run-v", "../8.meta/run-v", "x/../../../../../../escaped", `x\..\y`, "..", ".", ""}
-	for _, token := range []string{testPodToken, testShared} {
+	{
 		c := dial(token)
 		for _, ts := range evil {
 			r := &runstorepb.RunRef{Loop: "demo", Issue: 7, RunTs: ts}
@@ -283,28 +306,32 @@ func TestRunTsTraversalRejected(t *testing.T) {
 	}
 }
 
-// TestSharedTokenRejectsBadLoop: the loop is a path segment too.
-func TestSharedTokenRejectsBadLoop(t *testing.T) {
-	_, dial, _ := podAuthServer(t)
+// TestBadLoopRejected: the loop is a path segment too, refused by runDir for
+// every caller, even without auth.
+func TestBadLoopRejected(t *testing.T) {
+	_, dial := serveTest(t, WithoutAuth())
 	for _, loop := range []string{"../other", "a/b", "..", ""} {
-		_, err := dial(testShared).GetPrompt(context.Background(), &runstorepb.RunRef{Loop: loop, Issue: 1, RunTs: "t"})
+		_, err := dial("").GetPrompt(context.Background(), &runstorepb.RunRef{Loop: loop, Issue: 1, RunTs: "t"})
 		wantCode(t, "loop "+loop, err, codes.InvalidArgument)
 	}
 }
 
-// TestPodAuthWithoutSharedToken: with only the pod authenticator configured,
-// auth stays on; an unauthenticated call is refused rather than let through.
-func TestPodAuthWithoutSharedToken(t *testing.T) {
-	a := newAuthenticator("", func(context.Context, string) (PodCaller, error) { return PodCaller{}, errors.New("no") })
-	if !a.enabled() {
-		t.Fatal("auth disabled with a pod authenticator set")
+// TestAuthEnabled: auth is on exactly when a pod authenticator is set.
+func TestAuthEnabled(t *testing.T) {
+	if !newAuthenticator(func(context.Context, string) (PodCaller, error) { return PodCaller{}, errors.New("no") }).enabled() {
+		t.Error("auth disabled with a pod authenticator set")
+	}
+	if newAuthenticator(nil).enabled() {
+		t.Error("auth enabled without a pod authenticator")
 	}
 }
 
 // TestNonBearerHeaderRejected: only "Bearer <token>" counts.
 func TestNonBearerHeaderRejected(t *testing.T) {
-	a := newAuthenticator(testShared, nil)
-	for _, h := range []string{testShared, "Basic " + testShared, "Bearer ", "bearer " + testShared} {
+	a := newAuthenticator(func(_ context.Context, token string) (PodCaller, error) {
+		return PodCaller{Pod: "p", Loop: "demo", Issue: 7}, nil
+	})
+	for _, h := range []string{testPodToken, "Basic " + testPodToken, "Bearer ", "bearer " + testPodToken} {
 		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", h))
 		if _, err := a.authenticate(ctx); status.Code(err) != codes.Unauthenticated {
 			t.Errorf("header %q: got %v, want Unauthenticated", h, err)
@@ -317,7 +344,7 @@ func TestNonBearerHeaderRejected(t *testing.T) {
 func TestPodVerdictExpires(t *testing.T) {
 	var calls int
 	now := time.Unix(1_800_000_000, 0)
-	a := newAuthenticator("", func(context.Context, string) (PodCaller, error) {
+	a := newAuthenticator(func(context.Context, string) (PodCaller, error) {
 		calls++
 		return PodCaller{Pod: "p", Loop: "demo", Issue: 7}, nil
 	})

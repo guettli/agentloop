@@ -48,7 +48,7 @@ bare process did not:
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
 | `repo-data` `PersistentVolumeClaim` | The daemon's only durable store (`ReadWriteOnce`, mounted by the leader Pod alone): per-issue meta, locks, rate-limit state, the config DB and the run output workers stream in over the RunStore. |
 | `agentloop-runstore` `Service` | The `:8090` gRPC endpoint PV-free workers dial to reach the leader's RunStore. |
-| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token) and `RUNSTORE_TOKEN`. The agent CLI's own credentials live on the leader's PVC, **not** here — see "Agent authentication" below. |
+| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the leader's PVC, **not** here — see "Agent authentication" below. |
 | The config DB (`/data/config.db`) | The SQLite store on the same PVC that holds every repo's config, prompts and `acpx-config`. Populate it through the Web UI's **Add repo** flow; the file-based `repo/*/config.yaml` layout was removed in issue #839. See "Delivering the repo config" below. |
 | `Deployment` | `agentloop daemon`, a single Pod (`replicas: 1`, `strategy: Recreate`). |
 
@@ -249,15 +249,12 @@ imagePullSecrets, resource requests) is passed through verbatim.
 
 ### RunStore authentication
 
-Every RunStore RPC carries a bearer token. The server accepts two kinds:
+Every RunStore RPC carries a bearer token, and the server accepts one kind:
+a **Pod-bound ServiceAccount token** with audience `agentloop-runstore`
+(issue #1540). The shared `RUNSTORE_TOKEN` it used to accept is gone; a
+daemon that still has it set logs a warning at startup and ignores it.
 
-- **The shared `RUNSTORE_TOKEN`** from the `agentloop-runstore-token` Secret.
-  It may call every RPC for every run. Workers no longer get it; it is being
-  retired (issue #1540). While a pod-bound token can be used too, the leader
-  logs `RPC authenticated with the shared RUNSTORE_TOKEN` at most every ten
-  minutes, so an empty log shows nothing relies on it any more.
-- **A Pod-bound ServiceAccount token** with audience `agentloop-runstore`.
-  Every PV-free worker gets one: the Job requests it as a projected volume for
+- Every PV-free worker gets one: the Job requests it as a projected volume for
   the Job's whole lifetime, an init container (`runstore-token`) copies it to
   `/run/agentloop/runstore/token` in a small in-memory `emptyDir`, and the
   worker reads it from `RUNSTORE_TOKEN_FILE` on every call. The copy is needed
@@ -289,8 +286,8 @@ Two consequences of the copy:
 
 The `TokenReview` needs the leader's ServiceAccount bound to the built-in
 `system:auth-delegator` ClusterRole (`contrib/k8s/agentloop.yaml`,
-`agentloop-auth-delegator`). Without it, Pod-bound tokens are rejected and the
-shared token keeps working.
+`agentloop-auth-delegator`). Without it every worker token is rejected, so no
+worker can reach the RunStore.
 
 Every RunStore request must name exactly one run directory: the loop and the
 run timestamp have to be plain path segments (letters, digits, `.`, `_`, `-`)
@@ -298,8 +295,9 @@ and the issue a positive number. Anything else is refused for every caller,
 so a crafted run timestamp can neither reach another run nor leave the data
 directory.
 
-Without `RUNSTORE_TOKEN` the leader no longer runs the RunStore without auth:
-it still requires a Pod-bound token.
+The leader itself never calls the RunStore: it stages prompts and config and
+reads results directly on its PVC. So no gRPC caller at all may stage a
+prompt (`PutPrompt`).
 
 ### Repo-triggered jobs
 
