@@ -48,8 +48,8 @@ nothing:
   PR advances to the merge step (auto-merge if the issue opted in, otherwise
   a human presses merge).
 - `<!-- loop-route: changes-requested -->` — there are concrete defects the
-  coding agent should fix. List them as a numbered list, each naming the
-  file and line and what is wrong. agentloop sends the issue back to the
+  coding agent should fix. List them as a numbered list above the marker, each
+  naming the file and line and what is wrong. agentloop sends the issue back to the
   coding agent with your findings and re-runs CI and this review afterwards.
 - `<!-- loop-route: blocked -->` — the change cannot be judged or is wrong
   in a way the coding agent cannot fix from your notes (the issue is

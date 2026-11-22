@@ -115,6 +115,74 @@ type Result struct {
 // mistaken for prose.
 var routeMarker = regexp.MustCompile(`(?s)\s*<!--\s*loop-route:\s*([A-Za-z0-9_-]+)\s*-->\s*$`)
 
+// ownLineRouteMarker matches a whole line that is nothing but a route marker,
+// starting in column 0 (so neither an indented code line nor a quoted diff
+// context line " <!-- …" counts) with no newline inside. See OwnLineRoute.
+var ownLineRouteMarker = regexp.MustCompile(`^<!--[ \t]*loop-route:[ \t]*([A-Za-z0-9_-]+)[ \t]*-->[ \t]*$`)
+
+// OwnLineRoute is the review-lane fallback for a final message whose marker is
+// not at the very end (issue #1572): a gemini review put
+// "<!-- loop-route: changes-requested -->" on its own line and wrote the
+// numbered findings below it, so ParseResult's end-anchored match found no
+// verdict and the loop escalated a clear review to a human.
+//
+// It returns the token and the text with that line removed only when the
+// message holds exactly one own-line marker outside fenced (``` / ~~~) code
+// blocks; zero or several (an echoed route list, an undecided review) yield
+// "". It is deliberately NOT applied by ParseResult: for most prompts "no
+// marker" is itself a meaningful default (the CI gate for code, a human for
+// triage), and a marker quoted mid-text must keep meaning nothing there. The
+// caller limits it to review prompts and checks the token is a declared route.
+func OwnLineRoute(text string) (route, rest string) {
+	lines := strings.Split(text, "\n")
+	fence := "" // the opening fence run, e.g. "```" or "~~~~"
+	hit := -1
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if fence != "" {
+			// CommonMark: only a line of the same fence char, at least as
+			// long and with nothing after it, closes the block.
+			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if run := fenceRun(t); run != "" {
+			fence = run
+			continue
+		}
+		m := ownLineRouteMarker.FindStringSubmatch(strings.TrimRight(l, "\r"))
+		if m == nil {
+			continue
+		}
+		if hit >= 0 {
+			return "", text
+		}
+		hit, route = i, m[1]
+	}
+	if hit < 0 {
+		return "", text
+	}
+	out := append(append([]string(nil), lines[:hit]...), lines[hit+1:]...)
+	return route, strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// fenceRun returns the leading run of three or more backticks or tildes that
+// opens a fenced code block, or "".
+func fenceRun(t string) string {
+	if len(t) < 3 || (t[0] != '`' && t[0] != '~') {
+		return ""
+	}
+	n := 0
+	for n < len(t) && t[n] == t[0] {
+		n++
+	}
+	if n < 3 {
+		return ""
+	}
+	return t[:n]
+}
+
 // taskUpdateMarker matches the leading "[Task Update]" header that the agy
 // wrapper prepends to every subprocess transcript it streams as an
 // agent_message_chunk (issue #576). agy narrates background-task stdout/stderr

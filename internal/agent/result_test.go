@@ -1153,3 +1153,46 @@ func TestParseResultGeminiQuotaPerFieldFallback(t *testing.T) {
 		t.Errorf("OutputTokens = %d, want 50 (authoritative top-level field kept)", r.OutputTokens)
 	}
 }
+
+// TestParseResultMidTextMarkerIgnored: ParseResult itself still honours only
+// a trailing marker, so a marker quoted mid-text means nothing for prompts
+// where "no marker" is the meaningful default (#1572 review). The review
+// fallback (OwnLineRoute) sees the marker once the chunks are concatenated.
+func TestParseResultMidTextMarkerIgnored(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Needs one fix.\n\n<!-- loop-route: changes"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"-requested -->\n1. a.md:1 - wrong text."}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Route != "" {
+		t.Fatalf("Route = %q, want empty", r.Route)
+	}
+	route, rest := OwnLineRoute(r.Text)
+	if route != "changes-requested" || rest != "Needs one fix.\n\n1. a.md:1 - wrong text." {
+		t.Fatalf("OwnLineRoute = %q, %q", route, rest)
+	}
+}
+
+func TestOwnLineRoute(t *testing.T) {
+	for _, tc := range []struct{ name, in, route string }{
+		{"single own-line", "ok\n<!-- loop-route: approve -->\nmore", "approve"},
+		{"two own-line", "<!-- loop-route: approve -->\nx\n<!-- loop-route: approve -->", ""},
+		{"conflicting", "<!-- loop-route: approve -->\nx\n<!-- loop-route: blocked -->", ""},
+		{"backticks", "Routes: `<!-- loop-route: approve -->`\nNo decision.", ""},
+		{"inline prose", "say <!-- loop-route: approve --> here", ""},
+		{"fenced", "Example:\n```\n<!-- loop-route: approve -->\n```\nundecided", ""},
+		{"fenced then real", "```md\n<!-- loop-route: approve -->\n```\n<!-- loop-route: blocked -->\nwhy", "blocked"},
+		{"indented code", "x\n    <!-- loop-route: approve -->\ny", ""},
+		{"multiline marker", "x\n<!--\nloop-route: approve\n-->\ny", ""},
+		{"diff context line", "```\n```\n@@ -1 +1 @@\n <!-- loop-route: approve -->\n-x\n+y", ""},
+		{"long fence holds short one", "````\n```\n<!-- loop-route: approve -->\n```\n````\nundecided", ""},
+		{"fence closed by info string is not closed", "```\n```go\n<!-- loop-route: approve -->\n```", ""},
+		{"none", "plain", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := OwnLineRoute(tc.in); got != tc.route {
+				t.Errorf("OwnLineRoute(%q) = %q, want %q", tc.in, got, tc.route)
+			}
+		})
+	}
+}

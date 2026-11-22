@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,7 +31,12 @@ type fakeWorkspaces struct {
 	refreshes []k8s.WorkspaceRefresh
 	stateErr  error
 	all       []k8s.Workspace
-	marked    []string // "name time"
+	// markMu guards marked: MarkActive runs from the tunnel handler's
+	// goroutine when a real (httptest.Server) tunnel closes, so two tunnels
+	// ending together append concurrently (issue #1565). Read it through
+	// markedList.
+	markMu sync.Mutex
+	marked []string // "name time"
 	// onSuspend runs inside Suspend (to observe the idle timer's lock).
 	onSuspend func()
 }
@@ -38,8 +44,16 @@ type fakeWorkspaces struct {
 func (f *fakeWorkspaces) ListAll(_ context.Context) ([]k8s.Workspace, error) { return f.all, nil }
 
 func (f *fakeWorkspaces) MarkActive(_ context.Context, name string, t time.Time) error {
+	f.markMu.Lock()
+	defer f.markMu.Unlock()
 	f.marked = append(f.marked, name+" "+t.UTC().Format(time.RFC3339))
 	return nil
+}
+
+func (f *fakeWorkspaces) markedList() []string {
+	f.markMu.Lock()
+	defer f.markMu.Unlock()
+	return append([]string(nil), f.marked...)
 }
 
 func (f *fakeWorkspaces) Suspend(_ context.Context, loop, name string) error {
@@ -268,8 +282,8 @@ func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
 		s.ServeHTTP(rec, req)
 		return rec
 	}
-	if w := tunnel("bob"); w.Code != http.StatusForbidden || len(fake.resumed) != 0 || len(fake.marked) != 0 {
-		t.Fatalf("bob: %d, resumed %v, marked active %v", w.Code, fake.resumed, fake.marked)
+	if w := tunnel("bob"); w.Code != http.StatusForbidden || len(fake.resumed) != 0 || len(fake.markedList()) != 0 {
+		t.Fatalf("bob: %d, resumed %v, marked active %v", w.Code, fake.resumed, fake.markedList())
 	}
 	w := tunnel("alice")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "workspace-starting") {
@@ -278,8 +292,8 @@ func TestSSHTunnelResumesSuspendedWorkspace(t *testing.T) {
 	if fmt.Sprint(fake.resumed) != "[demo ws-demo-1]" {
 		t.Errorf("resumed %v", fake.resumed)
 	}
-	if len(fake.marked) != 1 {
-		t.Errorf("owner's attempt not recorded as activity: %v", fake.marked)
+	if len(fake.markedList()) != 1 {
+		t.Errorf("owner's attempt not recorded as activity: %v", fake.markedList())
 	}
 	// A workspace stuck on a container is not "starting": no retry code.
 	fake.target = &k8s.Workspace{Name: "ws-demo-1", Owner: "alice", Reason: "clone-repo: CrashLoopBackOff"}

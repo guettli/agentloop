@@ -104,8 +104,8 @@ func TestTunnelBeginMarksActive(t *testing.T) {
 	if _, ok := s.wsActivity.open["demo/ws-1"]; ok || !s.wsActivity.last["demo/ws-1"].Equal(now) {
 		t.Errorf("after end: open %v last %v", s.wsActivity.open, s.wsActivity.last)
 	}
-	if fmt.Sprint(fake.marked) != "[ws-1 2026-11-19T12:00:00Z]" {
-		t.Errorf("marked %v", fake.marked)
+	if fmt.Sprint(fake.markedList()) != "[ws-1 2026-11-19T12:00:00Z]" {
+		t.Errorf("marked %v", fake.markedList())
 	}
 }
 
@@ -117,8 +117,8 @@ func TestTunnelRefusedLeavesNoTrace(t *testing.T) {
 	s.cfg.Workspaces = fake
 	end := s.tunnelBegin("demo", "ws-x")
 	end(false)
-	if len(fake.marked) != 0 || !s.wsActivity.last["demo/ws-x"].IsZero() {
-		t.Errorf("refused attempt recorded: %v %v", fake.marked, s.wsActivity.last)
+	if len(fake.markedList()) != 0 || !s.wsActivity.last["demo/ws-x"].IsZero() {
+		t.Errorf("refused attempt recorded: %v %v", fake.markedList(), s.wsActivity.last)
 	}
 	s.tunnelBegin("demo", "gone")(true)
 	s.cfg.WorkspaceIdleTimeout = time.Hour
