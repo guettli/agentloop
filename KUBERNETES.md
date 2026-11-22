@@ -636,9 +636,12 @@ attach points as commented-out fields; uncomment the one you want.
   deadline carried these margins, so on a devcontainer repo it escalated
   healthy runs to `NeedSupervisor` minutes before their own wind-down.
 * **No background commands for Claude.** A `claude` run gets
-  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `BASH_DEFAULT_TIMEOUT_MS=1800000`
-  and `BASH_MAX_TIMEOUT_MS=3600000`, unless the config's `env` or the worker's
-  environment sets them. By default Claude Code moves a command that hits its
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. Its Bash timeouts are sized to the
+  run's budget: `BASH_MAX_TIMEOUT_MS` is half of it, and
+  `BASH_DEFAULT_TIMEOUT_MS` is 10 minutes or that half, whichever is lower.
+  A command that never ends on its own therefore still stops with time left.
+  The config's `env` or the worker's environment can set any of these
+  instead. By default Claude Code moves a command that hits its
   2-minute timeout to the background. A one-prompt run that then ends its turn
   "waiting" for that command ends the run, and the command dies with the Pod.
   sharedinbox#1348 lost a commit that way, because its pre-commit hook ran a

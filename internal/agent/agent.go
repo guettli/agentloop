@@ -825,12 +825,26 @@ func (s StartSpec) ensureSessionArgs() []string {
 // "waiting" for it, which ends the run, and the command (e.g. a commit whose
 // pre-commit hook runs a long check) dies with the Pod. sharedinbox#1348 lost
 // its commit, push and PR that way. With background tasks disabled a
-// timed-out command stops and the agent sees the result in the same turn; the
-// longer timeouts let a slow hook finish in the foreground.
-var claudeHeadlessEnv = map[string]string{
-	"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
-	"BASH_DEFAULT_TIMEOUT_MS":              "1800000", // 30 min
-	"BASH_MAX_TIMEOUT_MS":                  "3600000", // 60 min
+// timed-out command stops and the agent sees the result in the same turn.
+//
+// The Bash timeouts are raised so a slow hook can finish in the foreground,
+// but stay well inside the run's budget (budgetSecs; 0 = unknown): the most a
+// command may ask for is half of it, and the default is 10 minutes or that
+// cap if lower. A command that never ends on its own (a watcher, an editor
+// prompt) then still stops with time left for the agent to react, instead of
+// blocking until the run winds down.
+func claudeHeadlessEnv(budgetSecs int) map[string]string {
+	const defaultMs = 10 * 60 * 1000
+	maxMs := defaultMs
+	if budgetSecs > 0 {
+		maxMs = budgetSecs * 1000 / 2
+	}
+	defMs := min(defaultMs, maxMs)
+	return map[string]string{
+		"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+		"BASH_DEFAULT_TIMEOUT_MS":              strconv.Itoa(defMs),
+		"BASH_MAX_TIMEOUT_MS":                  strconv.Itoa(maxMs),
+	}
 }
 
 // buildCmdEnv returns the environment variable slice for acpx child processes.
@@ -871,7 +885,8 @@ func (s StartSpec) buildCmdEnv() []string {
 		}
 	}
 	if s.Config != nil && s.Config.Agent == "claude" {
-		for k, v := range claudeHeadlessEnv {
+		headless := claudeHeadlessEnv(s.effectiveTimeoutSecs())
+		for k, v := range headless {
 			if _, set := overlay[k]; set {
 				continue
 			}
@@ -879,7 +894,7 @@ func (s StartSpec) buildCmdEnv() []string {
 				continue
 			}
 			if overlay == nil {
-				overlay = make(map[string]string, len(claudeHeadlessEnv))
+				overlay = make(map[string]string, len(headless))
 			}
 			overlay[k] = v
 		}

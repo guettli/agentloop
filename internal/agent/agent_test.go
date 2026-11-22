@@ -1252,3 +1252,66 @@ func TestOpenRouterBypassesSubscriptionOAuth(t *testing.T) {
 		t.Errorf("base claude with OPENROUTER_API_KEY in env should STILL use subscription OAuth")
 	}
 }
+
+// TestBuildCmdEnvClaudeHeadlessDefaults: a claude child gets no background
+// tasks and Bash timeouts that fit its run budget, an operator value wins,
+// and other agents get none of it.
+func TestBuildCmdEnvClaudeHeadlessDefaults(t *testing.T) {
+	envValue := func(env []string, key string) (string, bool) {
+		for i := len(env) - 1; i >= 0; i-- {
+			if strings.HasPrefix(env[i], key+"=") {
+				return strings.TrimPrefix(env[i], key+"="), true
+			}
+		}
+		return "", false
+	}
+	for k := range claudeHeadlessEnv(0) {
+		if v, ok := os.LookupEnv(k); ok {
+			t.Setenv(k, v) // restored after the test
+			_ = os.Unsetenv(k)
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "x") // keep the setup-token overlay out of it
+
+	cases := []struct {
+		budget          int
+		wantDef, wantMx string
+	}{
+		{budget: 1800, wantDef: "600000", wantMx: "900000"},  // 30 min: 10 / 15 min
+		{budget: 7200, wantDef: "600000", wantMx: "3600000"}, // 2 h: 10 / 60 min
+		{budget: 600, wantDef: "300000", wantMx: "300000"},   // 10 min: 5 / 5 min
+		{budget: 0, wantDef: "600000", wantMx: "600000"},     // unknown
+	}
+	for _, tc := range cases {
+		env := StartSpec{Config: &Config{Agent: "claude", Timeout: tc.budget}}.buildCmdEnv()
+		if got, _ := envValue(env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"); got != "1" {
+			t.Errorf("budget %d: CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = %q, want 1", tc.budget, got)
+		}
+		if got, _ := envValue(env, "BASH_DEFAULT_TIMEOUT_MS"); got != tc.wantDef {
+			t.Errorf("budget %d: BASH_DEFAULT_TIMEOUT_MS = %q, want %s", tc.budget, got, tc.wantDef)
+		}
+		if got, _ := envValue(env, "BASH_MAX_TIMEOUT_MS"); got != tc.wantMx {
+			t.Errorf("budget %d: BASH_MAX_TIMEOUT_MS = %q, want %s", tc.budget, got, tc.wantMx)
+		}
+	}
+	// StartSpec.TimeoutSecs (a resumed run's remaining budget) wins over the config.
+	env := StartSpec{Config: &Config{Agent: "claude", Timeout: 7200}, TimeoutSecs: 1200}.buildCmdEnv()
+	if got, _ := envValue(env, "BASH_MAX_TIMEOUT_MS"); got != "600000" {
+		t.Errorf("TimeoutSecs 1200: BASH_MAX_TIMEOUT_MS = %q, want 600000", got)
+	}
+
+	env = StartSpec{Config: &Config{Agent: "claude", Env: map[string]string{"BASH_DEFAULT_TIMEOUT_MS": "5000"}}}.buildCmdEnv()
+	if got, _ := envValue(env, "BASH_DEFAULT_TIMEOUT_MS"); got != "5000" {
+		t.Errorf("config value: BASH_DEFAULT_TIMEOUT_MS = %q, want the operator's 5000", got)
+	}
+	t.Setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "")
+	env = StartSpec{Config: &Config{Agent: "claude"}}.buildCmdEnv()
+	if got, _ := envValue(env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"); got != "" {
+		t.Errorf("process env value: CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = %q, want the operator's empty value", got)
+	}
+	env = StartSpec{Config: &Config{Agent: "gemini"}}.buildCmdEnv()
+	if _, ok := envValue(env, "BASH_MAX_TIMEOUT_MS"); ok {
+		t.Error("a gemini child got the claude headless env")
+	}
+}
