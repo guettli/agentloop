@@ -615,3 +615,46 @@ func TestReviewSkippedWhenPRAlreadyMerged(t *testing.T) {
 		t.Fatalf("an already-merged PR should land in the coding prompt's terminal state: %v", got)
 	}
 }
+
+// Issue #1572: a review that puts its marker on its own line ABOVE the
+// numbered findings is still a changes-requested verdict, not "no verdict"
+// (which escalated the issue and bumped the session generation).
+func TestReviewMidTextMarkerIsAVerdict(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	finishReviewWith(t, f, r, "One defect.\\n\\n<!-- loop-route: changes-requested -->\\n1. foo.go:10 leaks a file handle.")
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("a mid-text own-line marker is a verdict, not an escalation: %v", got)
+	}
+	if !contains(got, "loop/code") && !contains(got, "loop/code-in-process") {
+		t.Fatalf("changes-requested should hand back to the coding prompt: %v", got)
+	}
+	findings, _, _ := r.store(1).Get(reviewFindingsKey)
+	if !strings.Contains(findings, "leaks a file handle") || strings.Contains(findings, "loop-route") {
+		t.Fatalf("findings must keep the list and drop the marker: %q", findings)
+	}
+}
+
+// A review that only echoes example markers inside a code fence made no
+// decision and still goes to a human.
+func TestReviewFencedMarkerIsNoVerdict(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	finishReviewWith(t, f, r, "I cannot decide. The markers are:\\n```\\n<!-- loop-route: approve -->\\n```\\nPlease look.")
+
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("a fenced example marker is not a verdict: %v", got)
+	}
+}
