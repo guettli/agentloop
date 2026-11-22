@@ -89,9 +89,13 @@ func WithPodAuthenticator(fn PodAuthenticator) ServerOption {
 }
 
 // podMethods are the RPCs a worker Pod may call, for its own run only.
-// PutPrompt, PutConfig and GetOutput are missing on purpose: the leader stages
-// inputs and reads results through the fs backend, so no worker needs them,
-// and with them a worker could rewrite another run's prompt or read its result.
+// PutPrompt is missing on purpose: the leader stages the prompt through the fs
+// backend, and no worker writes one. agent.Run on the worker needs the other
+// two run RPCs #1561 had left out: it reads its own output.json back after the
+// agent exits to parse the result (GetOutput), and it records the agent that
+// finally ran, after a fallback, in its own acpx-config (PutConfig). The
+// leader reads that config only to show it; the worker can already put
+// anything it likes into its own output and stderr.
 //
 // The credential RPCs stay until #1540 step 3 moves the Anthropic credential
 // out of the worker; PutCredential is already filtered to the token file
@@ -99,7 +103,9 @@ func WithPodAuthenticator(fn PodAuthenticator) ServerOption {
 var podMethods = map[string]bool{
 	runstorepb.RunStore_GetPrompt_FullMethodName:          true,
 	runstorepb.RunStore_GetConfig_FullMethodName:          true,
+	runstorepb.RunStore_PutConfig_FullMethodName:          true,
 	runstorepb.RunStore_PutOutput_FullMethodName:          true,
+	runstorepb.RunStore_GetOutput_FullMethodName:          true,
 	runstorepb.RunStore_PutStderr_FullMethodName:          true,
 	runstorepb.RunStore_PutSessionSnapshot_FullMethodName: true,
 	runstorepb.RunStore_GetSessionSnapshot_FullMethodName: true,
