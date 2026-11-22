@@ -1437,9 +1437,9 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 			},
 			"terminationMessagePolicy": "FallbackToLogsOnError",
 		}
-		if envFrom, ok := c0["envFrom"]; ok {
-			cloneInit["envFrom"] = envFrom
-		}
+		// Its forge credentials (envFrom and the forge-token env vars) are
+		// copied from the worker container by shareCloneCredentials, after
+		// buildPodSpec has added the "-env" Secrets.
 		initContainers, _ := clone["initContainers"].([]any)
 		initContainers = append(initContainers, cloneInit)
 		clone["initContainers"] = initContainers

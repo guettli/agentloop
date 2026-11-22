@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -71,6 +72,21 @@ var envTokenNames = map[string][]string{
 	"gitlab.com":    {"GITLAB_TOKEN", "GLAB_TOKEN"},
 	"codeberg.org":  {"GITEA_TOKEN"},
 	"bitbucket.org": {"BITBUCKET_TOKEN"},
+}
+
+// IsTokenEnvName reports whether TokenForDomain reads the environment variable
+// name for some domain (FORGE_TOKEN included). The admin-token variables are
+// not included: a process that only clones and pushes never needs them.
+func IsTokenEnvName(name string) bool {
+	if name == "FORGE_TOKEN" {
+		return true
+	}
+	for _, names := range envTokenNames {
+		if slices.Contains(names, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // envTokenSource returns the name and value of the first environment variable

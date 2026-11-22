@@ -881,7 +881,8 @@ Limits of this first step:
 - **No checkout in plain mode.** `/data/workspace` exists but is empty, and
   a workspace cannot pick a branch.
 - **Private repos clone through the daemon.** The `clone-repo` init container
-  has no RunStore token and no forge token. A workspace created through the
+  has no RunStore token and none of the agents' forge tokens (it gets only
+  the workspace's own `-env` Secrets). A workspace created through the
   API therefore clones through the daemon's read-only git proxy (#1516 B3):
   the claim gives `clone-repo` `AGENTLOOP_WORKSPACE_GIT_URL`
   (`https://<agentloop>/workspace-git/<repo>`) and

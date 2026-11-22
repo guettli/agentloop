@@ -166,6 +166,18 @@
                 "configMapRef": {
                   "name": "agentloop-worker-config"
                 }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-workspace-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-workspace-repo-acme-env",
+                  "optional": true
+                }
               }
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",

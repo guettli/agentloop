@@ -146,6 +146,26 @@
               "-c",
               "git -c credential.helper= -c credential.helper='!/usr/local/bin/agentloop git-credential' clone --branch 'main' -- 'https://forge.example/acme/acme.git' '/data/agentloop/acme/issues/42'"
             ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "agentloop-worker-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-issue-42-env",
+                  "optional": true
+                }
+              }
+            ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "clone-repo",
             "terminationMessagePolicy": "FallbackToLogsOnError",
