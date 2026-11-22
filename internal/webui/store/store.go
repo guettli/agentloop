@@ -17,11 +17,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"sync"
@@ -121,9 +118,12 @@ type tokenCacheEntry struct {
 	cachedAt time.Time
 }
 
-// Store is the on-disk state for the Web UI.
+// Store is the persistent state for the Web UI (users, passkeys, sessions,
+// tokens, SSH keys, forge identities), kept in a Backend.
 type Store struct {
+	// dir is the root of the directory backend (New); empty for any other.
 	dir string
+	b   Backend
 	mu  sync.Mutex
 
 	// sessionCache maps a session token to its last positive lookup; tokenCache
@@ -199,10 +199,20 @@ func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
 	}
 }
 
-// New returns a Store rooted at dir. Sub-directories are created on demand.
+// New returns a Store on the directory layout rooted at dir (one JSON file
+// per record, sub-directories created on demand). The daemon uses
+// NewWithBackend with the config DB instead; New remains for tests and for
+// reading a not-yet-migrated directory.
 func New(dir string, opts ...Option) *Store {
+	s := NewWithBackend(dirBackend{dir: dir}, opts...)
+	s.dir = dir
+	return s
+}
+
+// NewWithBackend returns a Store that keeps its records in b.
+func NewWithBackend(b Backend, opts ...Option) *Store {
 	s := &Store{
-		dir:               dir,
+		b:                 b,
 		sessionCache:      make(map[string]sessionCacheEntry),
 		tokenCache:        make(map[string]tokenCacheEntry),
 		lastUsedWrite:     make(map[string]time.Time),
@@ -215,8 +225,12 @@ func New(dir string, opts ...Option) *Store {
 	return s
 }
 
-// Dir returns the directory the store writes to.
+// Dir returns the directory of a directory-backed store (New), or "" for any
+// other backend.
 func (s *Store) Dir() string { return s.dir }
+
+// Ping reports whether the backend is usable, for the readiness probe.
+func (s *Store) Ping() error { return s.b.Ping() }
 
 // ValidateUsername returns nil iff name is a syntactically valid username.
 func ValidateUsername(name string) error {
@@ -224,22 +238,6 @@ func ValidateUsername(name string) error {
 		return fmt.Errorf("username %q must match %s", name, usernamePattern)
 	}
 	return nil
-}
-
-func (s *Store) userPath(name string) string {
-	return filepath.Join(s.dir, "users", name+".json")
-}
-
-func (s *Store) pendingPath(name string) string {
-	return filepath.Join(s.dir, "pending", name+".json")
-}
-
-func (s *Store) sessionPath(token string) string {
-	return filepath.Join(s.dir, "sessions", token+".json")
-}
-
-func (s *Store) transientPath(id string) string {
-	return filepath.Join(s.dir, "transient", id+".json")
 }
 
 // GetUser returns the approved user with this name, or (nil, false) if no such
@@ -251,7 +249,7 @@ func (s *Store) GetUser(name string) (*User, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var u User
-	ok, err := readJSON(s.userPath(name), &u)
+	ok, err := s.getJSON(kindUsers, name, &u)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -266,8 +264,8 @@ func (s *Store) userExistsLocked(name string) (bool, error) {
 	if err := ValidateUsername(name); err != nil {
 		return false, err
 	}
-	var u User
-	return readJSON(s.userPath(name), &u)
+	_, ok, err := s.b.Get(kindUsers, name)
+	return ok, err
 }
 
 // GetUserByHandle returns the approved user whose ID equals handle.
@@ -277,21 +275,13 @@ func (s *Store) userExistsLocked(name string) (bool, error) {
 func (s *Store) GetUserByHandle(handle []byte) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, "users")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fs.ErrNotExist
-	}
+	objs, err := s.b.List(kindUsers)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var u User
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &u)
-		if err != nil || !ok {
+		if err := json.Unmarshal(o.Data, &u); err != nil {
 			continue
 		}
 		if bytesEqual(u.ID, handle) {
@@ -308,33 +298,39 @@ func (s *Store) SaveUser(u *User) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return writeJSON(s.userPath(u.Name), u)
+	return s.putJSON(kindUsers, u.Name, u)
+}
+
+// DeleteUser removes an approved user. Returns fs.ErrNotExist if there was none.
+func (s *Store) DeleteUser(name string) error {
+	if err := ValidateUsername(name); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existed, err := s.b.Delete(kindUsers, name)
+	if err != nil {
+		return err
+	}
+	if !existed {
+		return fs.ErrNotExist
+	}
+	return nil
 }
 
 // ListUsers returns every approved user, sorted by name.
 func (s *Store) ListUsers() ([]*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, "users")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	objs, err := s.b.List(kindUsers)
 	if err != nil {
 		return nil, err
 	}
 	var users []*User
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var u User
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &u)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+		if err := json.Unmarshal(o.Data, &u); err != nil {
+			return nil, fmt.Errorf("parse %s/%s: %w", kindUsers, o.Key, err)
 		}
 		users = append(users, &u)
 	}
@@ -354,12 +350,12 @@ func (s *Store) SavePending(p *Pending) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := os.Stat(s.userPath(p.User.Name)); err == nil {
-		return fmt.Errorf("user %q already exists; delete first to re-enroll", p.User.Name)
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if _, ok, err := s.b.Get(kindUsers, p.User.Name); err != nil {
 		return err
+	} else if ok {
+		return fmt.Errorf("user %q already exists; delete first to re-enroll", p.User.Name)
 	}
-	return writeJSON(s.pendingPath(p.User.Name), p)
+	return s.putJSON(kindPending, p.User.Name, p)
 }
 
 // GetPending returns the pending registration for name, or (nil, false) if
@@ -371,7 +367,7 @@ func (s *Store) GetPending(name string) (*Pending, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var p Pending
-	ok, err := readJSON(s.pendingPath(name), &p)
+	ok, err := s.getJSON(kindPending, name, &p)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -382,26 +378,15 @@ func (s *Store) GetPending(name string) (*Pending, bool, error) {
 func (s *Store) ListPending() ([]*Pending, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, "pending")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	objs, err := s.b.List(kindPending)
 	if err != nil {
 		return nil, err
 	}
 	var pending []*Pending
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var p Pending
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &p)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+		if err := json.Unmarshal(o.Data, &p); err != nil {
+			return nil, fmt.Errorf("parse %s/%s: %w", kindPending, o.Key, err)
 		}
 		pending = append(pending, &p)
 	}
@@ -418,23 +403,23 @@ func (s *Store) Approve(name string) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var p Pending
-	ok, err := readJSON(s.pendingPath(name), &p)
+	ok, err := s.getJSON(kindPending, name, &p)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, fs.ErrNotExist
 	}
-	if _, err := os.Stat(s.userPath(name)); err == nil {
-		return nil, fmt.Errorf("user %q already exists", name)
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if _, exists, err := s.b.Get(kindUsers, name); err != nil {
 		return nil, err
+	} else if exists {
+		return nil, fmt.Errorf("user %q already exists", name)
 	}
 	user := p.User
-	if err := writeJSON(s.userPath(name), &user); err != nil {
+	if err := s.putJSON(kindUsers, name, &user); err != nil {
 		return nil, err
 	}
-	if err := os.Remove(s.pendingPath(name)); err != nil {
+	if _, err := s.b.Delete(kindPending, name); err != nil {
 		return nil, err
 	}
 	return &user, nil
@@ -448,15 +433,18 @@ func (s *Store) RejectPending(name string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(s.pendingPath(name))
-	if errors.Is(err, fs.ErrNotExist) {
+	existed, err := s.b.Delete(kindPending, name)
+	if err != nil {
+		return err
+	}
+	if !existed {
 		return fs.ErrNotExist
 	}
-	return err
+	return nil
 }
 
 // NewSession creates an authenticated session for username with the given TTL
-// and writes it to disk.
+// and stores it.
 func (s *Store) NewSession(username string, ttl time.Duration, now time.Time) (*Session, error) {
 	token, err := randomToken(32)
 	if err != nil {
@@ -470,14 +458,14 @@ func (s *Store) NewSession(username string, ttl time.Duration, now time.Time) (*
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSON(s.sessionPath(token), sess); err != nil {
+	if err := s.putJSON(kindSessions, token, sess); err != nil {
 		return nil, err
 	}
 	return sess, nil
 }
 
 // GetSession returns the session for token, or (nil, false) if the session
-// does not exist or has expired (in which case the file is removed).
+// does not exist or has expired (in which case the record is removed).
 func (s *Store) GetSession(token string, now time.Time) (*Session, bool, error) {
 	if token == "" {
 		return nil, false, nil
@@ -487,27 +475,27 @@ func (s *Store) GetSession(token string, now time.Time) (*Session, bool, error) 
 	if e, ok := s.sessionCache[token]; ok && now.Sub(e.cachedAt) < authCacheTTL {
 		if now.After(e.sess.ExpiresAt) {
 			delete(s.sessionCache, token)
-			_ = os.Remove(s.sessionPath(token))
+			_, _ = s.b.Delete(kindSessions, token)
 			return nil, false, nil
 		}
 		sess := e.sess
 		return &sess, true, nil
 	}
 	var sess Session
-	ok, err := readJSON(s.sessionPath(token), &sess)
+	ok, err := s.getJSON(kindSessions, token, &sess)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	if now.After(sess.ExpiresAt) {
 		delete(s.sessionCache, token)
-		_ = os.Remove(s.sessionPath(token))
+		_, _ = s.b.Delete(kindSessions, token)
 		return nil, false, nil
 	}
 	s.sessionCache[token] = sessionCacheEntry{sess: sess, cachedAt: now}
 	return &sess, true, nil
 }
 
-// DeleteSession removes the session file for token. Missing files are not an
+// DeleteSession removes the session for token. A missing session is not an
 // error: deleting an already-expired session is the same operation.
 func (s *Store) DeleteSession(token string) error {
 	if token == "" {
@@ -516,10 +504,7 @@ func (s *Store) DeleteSession(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessionCache, token)
-	err := os.Remove(s.sessionPath(token))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	_, err := s.b.Delete(kindSessions, token)
 	return err
 }
 
@@ -540,7 +525,7 @@ func (s *Store) NewTransient(sess webauthn.SessionData, username string, ttl tim
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSON(s.transientPath(id), t); err != nil {
+	if err := s.putJSON(kindTransient, id, t); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -555,64 +540,38 @@ func (s *Store) PopTransient(id string, now time.Time) (*Transient, bool, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var t Transient
-	ok, err := readJSON(s.transientPath(id), &t)
+	ok, err := s.getJSON(kindTransient, id, &t)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
-	_ = os.Remove(s.transientPath(id))
+	_, _ = s.b.Delete(kindTransient, id)
 	if now.After(t.ExpiresAt) {
 		return nil, false, nil
 	}
 	return &t, true, nil
 }
 
-// CleanupExpired removes session and transient files past their ExpiresAt.
+// CleanupExpired removes sessions and transients past their ExpiresAt.
 // Meant to be called occasionally; the Web UI does not rely on it for
 // correctness (GetSession/PopTransient also check expiry on read).
 func (s *Store) CleanupExpired(now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := cleanupDir(filepath.Join(s.dir, "sessions"), now, func(b []byte) (time.Time, error) {
-		var x Session
-		if err := json.Unmarshal(b, &x); err != nil {
-			return time.Time{}, err
-		}
-		return x.ExpiresAt, nil
-	}); err != nil {
-		return err
-	}
-	return cleanupDir(filepath.Join(s.dir, "transient"), now, func(b []byte) (time.Time, error) {
-		var x Transient
-		if err := json.Unmarshal(b, &x); err != nil {
-			return time.Time{}, err
-		}
-		return x.ExpiresAt, nil
-	})
-}
-
-func cleanupDir(dir string, now time.Time, readExpiry func([]byte) (time.Time, error)) error {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
-		path := filepath.Join(dir, e.Name())
-		b, err := os.ReadFile(path)
+	for _, kind := range []string{kindSessions, kindTransient} {
+		objs, err := s.b.List(kind)
 		if err != nil {
-			continue
+			return err
 		}
-		exp, err := readExpiry(b)
-		if err != nil {
-			continue
-		}
-		if now.After(exp) {
-			_ = os.Remove(path)
+		for _, o := range objs {
+			var x struct {
+				ExpiresAt time.Time `json:"expiresAt"`
+			}
+			if err := json.Unmarshal(o.Data, &x); err != nil {
+				continue
+			}
+			if now.After(x.ExpiresAt) {
+				_, _ = s.b.Delete(kind, o.Key)
+			}
 		}
 	}
 	return nil
@@ -633,35 +592,6 @@ func randomToken(n int) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
-}
-
-func readJSON(path string, v any) (bool, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := json.Unmarshal(b, v); err != nil {
-		return false, fmt.Errorf("parse %s: %w", path, err)
-	}
-	return true, nil
-}
-
-func writeJSON(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 func bytesEqual(a, b []byte) bool {
