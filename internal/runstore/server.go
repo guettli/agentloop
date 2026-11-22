@@ -632,9 +632,9 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 // credentialHome (the global Claude credential) on lis and blocks until the
 // listener errors or the server stops. Every RPC must carry a pod-bound worker
 // token (WithPodAuthenticator), which limits it to the worker's own run. A
-// server without an authenticator fails rather than run open; only tests
-// can turn auth off (WithoutAuth in export_test.go). It is the leader daemon's entry
-// point for the grpc backend.
+// server without an authenticator fails rather than run open; only tests can
+// turn auth off (WithoutAuth in export_test.go). It is the leader daemon's
+// entry point for the grpc backend.
 func Serve(lis net.Listener, base, credentialHome string, opts ...ServerOption) error {
 	rs := NewServer(base, credentialHome, opts...)
 	if rs.podAuth == nil && !rs.noAuth {
