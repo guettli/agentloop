@@ -394,7 +394,7 @@ func logDroppedPushEntries(dropped []string) {
 	}
 	var foreign []string
 	for _, name := range dropped {
-		if !insideCredentialEntries(name) {
+		if !insideCredentialEntries(name) && !insideLegacyCredentialRoots(name) {
 			foreign = append(foreign, name)
 		}
 	}
@@ -414,6 +414,22 @@ func insideCredentialEntries(name string) bool {
 	name = strings.TrimSuffix(name, "/")
 	for _, e := range CredentialEntries {
 		e = filepath.ToSlash(e)
+		if name == e || strings.HasPrefix(name, e+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// legacyCredentialRoots are the whole-directory entries the credential blob
+// carried before it became a file allow-list (issue C1). Workers built before
+// #1542 still push those trees, so a drop beneath them is expected rollout
+// noise, not an attack signal.
+var legacyCredentialRoots = []string{".claude", ".claude.json"}
+
+func insideLegacyCredentialRoots(name string) bool {
+	name = strings.TrimSuffix(name, "/")
+	for _, e := range legacyCredentialRoots {
 		if name == e || strings.HasPrefix(name, e+"/") {
 			return true
 		}

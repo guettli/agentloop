@@ -53,8 +53,8 @@ func PackFiltered(dir string, w io.Writer, skip func(name string) bool) ([]strin
 // directories, each given relative to base) to w, with archive names relative to
 // base so Unpack restores them directly under its destination. Missing entries
 // are skipped, so a leader with e.g. no $HOME/.claude.json yet still produces a
-// valid archive. Used for the fleet-global Claude credential blob, which spans
-// two entries at different depths under $HOME (.claude/ and .claude.json).
+// valid archive. Used for the fleet-global Claude credential blob, whose
+// entries sit at different depths under $HOME (.claude/… and .claude.json).
 func PackEntries(base string, entries []string, w io.Writer) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
