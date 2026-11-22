@@ -139,11 +139,6 @@ stringData:
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
 
-  # Shared bearer token the leader's RunStore gRPC server still accepts while it
-  # is being retired (issue #1540). Workers no longer get it: each presents a
-  # token bound to its own Pod and run. Pick any long random string.
-  RUNSTORE_TOKEN: "replace_me_with_a_long_random_string"
-
   # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
   # over OTLP straight to the multi-tenant otelhouse gateway — there is no
   # collector in this namespace — and reads spans/logs/metrics back out of
@@ -427,16 +422,11 @@ spec:
             - name: XDG_CACHE_HOME
               value: /data
 
-            # Where PV-free workers dial the leader's RunStore, and the token
-            # they present (the leader authenticates its server with the same
-            # RUNSTORE_TOKEN). RUNSTORE_ENDPOINT is the Service DNS above.
+            # Where PV-free workers dial the leader's RunStore (the Service
+            # DNS above). Each worker authenticates with a token bound to its
+            # own Pod (issue #1540); see agentloop-auth-delegator.
             - name: RUNSTORE_ENDPOINT
               value: agentloop-runstore.agentloop.svc:8090
-            - name: RUNSTORE_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentloop-secrets
-                  key: RUNSTORE_TOKEN
 
             # Telemetry export (docs/otel.md). Traces, metrics AND logs go
             # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —

@@ -38,7 +38,7 @@ func TestRunSurfacesResultErrorToStderrGRPC(t *testing.T) {
 		}
 		return runstore.PodCaller{Pod: "w", Loop: "demo", Issue: 1}, nil
 	})
-	go func() { _ = runstore.Serve(lis, base, base, "", podAuth) }()
+	go func() { _ = runstore.Serve(lis, base, base, podAuth) }()
 	t.Cleanup(func() { _ = lis.Close() })
 
 	conn, err := grpc.NewClient("passthrough:///bufnet",

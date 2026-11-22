@@ -117,12 +117,15 @@ func newRunIssueCmd() *cobra.Command {
 			defer logPeakRSS()
 			// The worker routes all worker-visible file I/O over gRPC to the
 			// leader's RunStore (issue #1089). The dispatcher sets the endpoint
-			// and the file with the Pod-bound token (#1540). RUNSTORE_TOKEN
-			// still works for a Job dispatched by an older leader.
+			// and the file with the Pod-bound token (#1540), the only
+			// credential the RunStore accepts.
+			tokenFile := os.Getenv("RUNSTORE_TOKEN_FILE")
+			if tokenFile == "" {
+				return fmt.Errorf("RUNSTORE_TOKEN_FILE is not set: the worker needs its Pod-bound RunStore token (#1540)")
+			}
 			store, err := runstore.New(runstore.Config{
 				Endpoint:  os.Getenv("RUNSTORE_ENDPOINT"),
-				Token:     os.Getenv("RUNSTORE_TOKEN"),
-				TokenFile: os.Getenv("RUNSTORE_TOKEN_FILE"),
+				TokenFile: tokenFile,
 			})
 			if err != nil {
 				return err

@@ -40,7 +40,4 @@ func TestTokenFileErrors(t *testing.T) {
 			t.Errorf("New with %s: no error", path)
 		}
 	}
-	if _, err := New(Config{Endpoint: "localhost:1", Token: "a", TokenFile: empty}); err == nil {
-		t.Error("New accepted both a token and a token file")
-	}
 }
