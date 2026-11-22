@@ -149,7 +149,7 @@ func TestPodTokenLeaderOnlyMethods(t *testing.T) {
 // that finally ran in its acpx-config. A worker may do both for its own run,
 // and only its own.
 func TestPodTokenOwnOutputAndConfig(t *testing.T) {
-	base, dial, _ := podAuthServer(t)
+	_, dial, _ := podAuthServer(t)
 	c := dial(testPodToken)
 	ctx := context.Background()
 	_, err := c.GetOutput(ctx, ref("demo", 7))
@@ -157,9 +157,6 @@ func TestPodTokenOwnOutputAndConfig(t *testing.T) {
 	_, err = c.GetOutput(ctx, ref("demo", 8))
 	wantCode(t, "GetOutput other issue", err, codes.PermissionDenied)
 
-	if err := os.MkdirAll(filepath.Join(base, RunRef{Loop: "demo", Issue: 7, RunTS: "20261121T000000Z"}.Path()), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("agent: gemini\n")})
 	wantCode(t, "PutConfig own run", err, codes.OK)
 	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 8), Data: []byte("x")})

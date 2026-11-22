@@ -270,7 +270,8 @@ Every RunStore RPC carries a bearer token. The server accepts two kinds:
     save and restore its session snapshot, all for its own loop and issue;
   - pull and push the agent credential (until #1540 step 3).
 
-  It may not stage a prompt, or touch another issue's or loop's run. Every message of a stream is checked, not only the first.
+  It may not stage a prompt, or touch another issue's or loop's run. Every
+  message of a stream is checked, not only the first.
   Workers on Liqo virtual nodes get the same token: Liqo requests it from the
   local API server for the local Pod.
 

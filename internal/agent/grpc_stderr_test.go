@@ -132,6 +132,11 @@ exit 1
 	if !strings.Contains(got, "agent needs reconnect") {
 		t.Errorf("leader stderr missing the streamed acpx banner (stream + diagnostic must share one file):\n%s", got)
 	}
+	// The worker records the agent that finally ran in its own acpx-config
+	// (PutConfig), which a Pod-bound token must allow too.
+	if _, err := os.Stat(filepath.Join(base, ref.Path(), AcpxConfigFile)); err != nil {
+		t.Errorf("worker's final acpx-config did not reach the leader: %v", err)
+	}
 
 	// The acceptance criterion: no dropped diagnostic, no "no such file" WARN.
 	if strings.Contains(logBuf.String(), "no such file or directory") {
