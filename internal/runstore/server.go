@@ -47,9 +47,12 @@ type Server struct {
 	// tick enqueue.
 	onOutputClosed func(RunRef)
 
-	// podAuth, when set, lets worker Pods authenticate with a pod-bound token
-	// instead of the shared one (see WithPodAuthenticator). Serve reads it.
+	// podAuth verifies the pod-bound worker tokens every RPC must carry (see
+	// WithPodAuthenticator). Serve reads it.
 	podAuth PodAuthenticator
+	// noAuth turns authentication off. Only tests set it (WithoutAuth in
+	// export_test.go); a real server always has podAuth.
+	noAuth bool
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -627,13 +630,20 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 
 // Serve registers a RunStore server backed by base (per-run files) and
 // credentialHome (the global Claude credential) on lis and blocks until the
-// listener errors or the server stops. Every RPC must carry either token (the
-// shared bearer; full access) or, with WithPodAuthenticator, a pod-bound worker
-// token limited to the worker's own run. With neither, auth is off (tests). It
-// is the leader daemon's entry point for the grpc backend.
-func Serve(lis net.Listener, base, credentialHome, token string, opts ...ServerOption) error {
+// listener errors or the server stops. Every RPC must carry a pod-bound worker
+// token (WithPodAuthenticator), which limits it to the worker's own run. A
+// server without an authenticator fails rather than run open; only tests
+// can turn auth off (WithoutAuth in export_test.go). It is the leader daemon's entry
+// point for the grpc backend.
+func Serve(lis net.Listener, base, credentialHome string, opts ...ServerOption) error {
 	rs := NewServer(base, credentialHome, opts...)
-	auth := newAuthenticator(token, rs.podAuth)
+	if rs.podAuth == nil && !rs.noAuth {
+		return errors.New("runstore: Serve needs WithPodAuthenticator (or WithoutAuth in tests)")
+	}
+	if rs.podAuth != nil && rs.noAuth {
+		return errors.New("runstore: WithPodAuthenticator and WithoutAuth are exclusive")
+	}
+	auth := newAuthenticator(rs.podAuth)
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),

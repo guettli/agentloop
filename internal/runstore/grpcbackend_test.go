@@ -28,7 +28,7 @@ import (
 func TestGRPCConformance(t *testing.T) {
 	base := t.TempDir()
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = runstore.Serve(lis, base, base, "") }()
+	go func() { _ = runstore.Serve(lis, base, base, runstore.WithoutAuth()) }()
 	t.Cleanup(func() { _ = lis.Close() })
 
 	conn, err := grpc.NewClient("passthrough:///bufnet",
@@ -63,7 +63,7 @@ func TestGRPCCredentialRoundTrip(t *testing.T) {
 
 	base := t.TempDir()
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = runstore.Serve(lis, base, leaderHome, "") }()
+	go func() { _ = runstore.Serve(lis, base, leaderHome, runstore.WithoutAuth()) }()
 	t.Cleanup(func() { _ = lis.Close() })
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
@@ -163,7 +163,7 @@ func TestGRPCCredentialPushIsOrderedByExpiry(t *testing.T) {
 				mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), tc.leader)
 			}
 			lis := bufconn.Listen(1 << 20)
-			go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+			go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, runstore.WithoutAuth()) }()
 			t.Cleanup(func() { _ = lis.Close() })
 			conn, err := grpc.NewClient("passthrough:///bufnet",
 				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
@@ -210,7 +210,7 @@ func TestGRPCCredentialPushOnlyWritesTheMarker(t *testing.T) {
 	mustWrite(t, filepath.Join(leaderHome, ".claude", ".agentloop-setup-token.json"), `{"token":"leader-setup-token"}`)
 
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, runstore.WithoutAuth()) }()
 	t.Cleanup(func() { _ = lis.Close() })
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
@@ -263,7 +263,7 @@ func TestGRPCCredentialPushOnlyWritesTheMarker(t *testing.T) {
 func credentialTestClient(t *testing.T, leaderHome string) runstore.CredentialSyncer {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+	go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, runstore.WithoutAuth()) }()
 	t.Cleanup(func() { _ = lis.Close() })
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
@@ -417,7 +417,7 @@ func TestGRPCOutputCloseFiresCallback(t *testing.T) {
 	got := make(chan runstore.RunRef, 1)
 	lis := bufconn.Listen(1 << 20)
 	go func() {
-		_ = runstore.Serve(lis, base, base, "", runstore.WithOutputClosed(func(ref runstore.RunRef) {
+		_ = runstore.Serve(lis, base, base, runstore.WithoutAuth(), runstore.WithOutputClosed(func(ref runstore.RunRef) {
 			got <- ref
 		}))
 	}()

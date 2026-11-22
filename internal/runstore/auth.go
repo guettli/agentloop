@@ -3,7 +3,6 @@ package runstore
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"fmt"
 	"log/slog"
 	"os"
@@ -19,23 +18,11 @@ import (
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
 )
 
-// bearerToken is a grpc PerRPCCredentials that attaches "authorization: Bearer
-// <token>" to every call. Transport security is not required because the
-// worker↔leader hop is in-cluster (or over the wg mesh once workers move to the
-// p16/tc virtual nodes); mTLS is a later follow-up (#1089).
-type bearerToken string
-
-func (t bearerToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	if t == "" {
-		return nil, nil
-	}
-	return map[string]string{"authorization": "Bearer " + string(t)}, nil
-}
-
-func (bearerToken) RequireTransportSecurity() bool { return false }
-
 // tokenFile is a grpc PerRPCCredentials that reads the bearer token from a
-// file on every call: a worker's Pod-bound RunStore token (#1540).
+// file on every call: a worker's Pod-bound RunStore token (#1540). Transport
+// security is not required because the worker↔leader hop is in-cluster (or
+// over the wg mesh to the p16/tc virtual nodes); mTLS is a later follow-up
+// (#1089).
 type tokenFile string
 
 func (f tokenFile) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
@@ -81,9 +68,9 @@ type PodCaller struct {
 // implementation (internal/k8s); runstore stays free of Kubernetes code.
 type PodAuthenticator func(ctx context.Context, token string) (PodCaller, error)
 
-// WithPodAuthenticator makes Serve accept pod-bound worker tokens next to the
-// shared token. A caller authenticated this way may only use the RPCs in
-// podMethods, and only for its own loop and issue.
+// WithPodAuthenticator makes Serve accept pod-bound worker tokens, the only
+// credential it takes. A caller authenticated this way may only use the RPCs
+// in podMethods, and only for its own loop and issue.
 func WithPodAuthenticator(fn PodAuthenticator) ServerOption {
 	return func(s *Server) { s.podAuth = fn }
 }
@@ -95,7 +82,9 @@ func WithPodAuthenticator(fn PodAuthenticator) ServerOption {
 // agent exits to parse the result (GetOutput), and it records the agent that
 // finally ran, after a fallback, in its own acpx-config (PutConfig). The
 // leader reads that config only to show it; the worker can already put
-// anything it likes into its own output and stderr.
+// anything it likes into its own output and stderr. With the shared
+// RUNSTORE_TOKEN gone (#1540), no gRPC caller may stage a prompt; only a test
+// server started WithoutAuth serves PutPrompt.
 //
 // The credential RPCs stay until #1540 step 3 moves the Anthropic credential
 // out of the worker; PutCredential is already filtered to the token file
@@ -113,8 +102,8 @@ var podMethods = map[string]bool{
 	runstorepb.RunStore_PutCredential_FullMethodName:      true,
 }
 
-// caller is who an RPC comes from. pod is nil for the shared token, which may
-// call everything (the leader, and workers until the shared token is retired).
+// caller is who an RPC comes from. pod is nil only on a server started
+// WithoutAuth, where every caller may call everything.
 type caller struct {
 	pod *PodCaller
 }
@@ -125,28 +114,22 @@ type caller struct {
 // so this is also how long a token can outlive its Pod here.
 const podVerdictTTL = time.Minute
 
-// sharedTokenLogEvery rate-limits the "shared token used" log line, which
-// tells the operator whether anything still relies on RUNSTORE_TOKEN.
-const sharedTokenLogEvery = 10 * time.Minute
-
 type authenticator struct {
-	shared string
-	pod    PodAuthenticator
-	now    func() time.Time
+	// pod verifies worker tokens. nil means auth is off (WithoutAuth).
+	pod PodAuthenticator
+	now func() time.Time
 
-	mu             sync.Mutex
-	verdicts       map[[sha256.Size]byte]PodCaller
-	lastSharedNote time.Time
+	mu       sync.Mutex
+	verdicts map[[sha256.Size]byte]PodCaller
 }
 
-func newAuthenticator(shared string, pod PodAuthenticator) *authenticator {
-	return &authenticator{shared: shared, pod: pod, now: time.Now, verdicts: map[[sha256.Size]byte]PodCaller{}}
+func newAuthenticator(pod PodAuthenticator) *authenticator {
+	return &authenticator{pod: pod, now: time.Now, verdicts: map[[sha256.Size]byte]PodCaller{}}
 }
 
-// enabled reports whether any credential is required. With neither a shared
-// token nor a pod authenticator, auth is off (tests).
+// enabled reports whether callers must authenticate.
 func (a *authenticator) enabled() bool {
-	return a.shared != "" || a.pod != nil
+	return a.pod != nil
 }
 
 // authenticate resolves the bearer token of an incoming RPC to a caller.
@@ -158,13 +141,6 @@ func (a *authenticator) authenticate(ctx context.Context) (caller, error) {
 	for _, v := range md.Get("authorization") {
 		token, ok := strings.CutPrefix(v, "Bearer ")
 		if !ok || token == "" {
-			continue
-		}
-		if a.shared != "" && subtle.ConstantTimeCompare([]byte(token), []byte(a.shared)) == 1 {
-			a.noteShared(ctx)
-			return caller{}, nil
-		}
-		if a.pod == nil {
 			continue
 		}
 		pc, err := a.podCaller(ctx, token)
@@ -207,34 +183,14 @@ func (a *authenticator) podCaller(ctx context.Context, token string) (PodCaller,
 	return pc, nil
 }
 
-// noteShared logs, at most every sharedTokenLogEvery, that the shared token
-// was used. Once workers present pod-bound tokens, its absence from the log
-// shows the shared token can be retired.
-func (a *authenticator) noteShared(ctx context.Context) {
-	if a.pod == nil {
-		return
-	}
-	now := a.now()
-	a.mu.Lock()
-	due := now.Sub(a.lastSharedNote) >= sharedTokenLogEvery
-	if due {
-		a.lastSharedNote = now
-	}
-	a.mu.Unlock()
-	if due {
-		slog.InfoContext(ctx, "runstore: RPC authenticated with the shared RUNSTORE_TOKEN (logged at most every 10m)",
-			"component", "runstore")
-	}
-}
-
 // refHolder is a request that names a run: PutBytesRequest, WriteChunk and
 // SnapshotChunk.
 type refHolder interface {
 	GetRef() *runstorepb.RunRef
 }
 
-// authorize checks that c may send msg on method. The shared token may do
-// anything; a pod only the podMethods, and only for its own run.
+// authorize checks that c may send msg on method: a pod only the podMethods,
+// and only for its own run. Without auth (pod nil) everything is allowed.
 func authorize(c caller, method string, msg any) error {
 	if c.pod == nil {
 		return nil
