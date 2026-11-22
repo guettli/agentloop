@@ -49,6 +49,7 @@ func newDaemonCmd() *cobra.Command {
 		runstoreAddr   string
 		debugAddr      string
 		workspaces     bool
+		wsOwner        string
 		wsStorage      k8s.WorkspaceStorage
 		wsIdle         time.Duration
 		sshAliasPrefix string
@@ -66,6 +67,9 @@ func newDaemonCmd() *cobra.Command {
 			logStartupBuildInfo()
 			if err := wsStorage.Validate(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
+			}
+			if workspaces && wsOwner == "" {
+				return fmt.Errorf("daemon: --workspace-templates needs --workspace-owner-deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT), the daemon's own Deployment, which owns the templates")
 			}
 			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
 				return fmt.Errorf("daemon: %w", err)
@@ -548,8 +552,9 @@ func newDaemonCmd() *cobra.Command {
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
 				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
 				// in step with its worker environment.
-				WorkspaceTemplates: workspaces,
-				WorkspaceStorage:   wsStorage,
+				WorkspaceTemplates:       workspaces,
+				WorkspaceOwnerDeployment: wsOwner,
+				WorkspaceStorage:         wsStorage,
 				// Prebuilt devcontainer images (#1516, A3) and the registry
 				// envbuilder caches and pushes to.
 				DevcontainerPrebuild:  prebuild,
@@ -625,6 +630,8 @@ func newDaemonCmd() *cobra.Command {
 		"pause an IDE workspace after this long without an open SSH tunnel; it resumes on the next connect (0: never)")
 	cmd.Flags().BoolVar(&wsStorage.Disabled, "workspace-ephemeral", false,
 		"keep workspaces' /data on emptyDir (lost with the Pod), as before #1551")
+	cmd.Flags().StringVar(&wsOwner, "workspace-owner-deployment", os.Getenv("AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT"),
+		"the daemon's own Deployment (in its namespace); it owns the SandboxTemplates, so they are deleted with agentloop. Required with --workspace-templates; needs get on that Deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT)")
 	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
