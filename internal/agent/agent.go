@@ -819,6 +819,20 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
+// claudeHeadlessEnv keeps a one-prompt claude run from losing work to a
+// background command. By default Claude Code moves a Bash command that hits
+// its timeout (2 min) to the background; the agent may then end its turn
+// "waiting" for it, which ends the run, and the command (e.g. a commit whose
+// pre-commit hook runs a long check) dies with the Pod. sharedinbox#1348 lost
+// its commit, push and PR that way. With background tasks disabled a
+// timed-out command stops and the agent sees the result in the same turn; the
+// longer timeouts let a slow hook finish in the foreground.
+var claudeHeadlessEnv = map[string]string{
+	"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+	"BASH_DEFAULT_TIMEOUT_MS":              "1800000", // 30 min
+	"BASH_MAX_TIMEOUT_MS":                  "3600000", // 60 min
+}
+
 // buildCmdEnv returns the environment variable slice for acpx child processes.
 // It merges os.Environ() with s.Config.Env, and for OpenRouter runs injects
 // ANTHROPIC_AUTH_TOKEN from OPENROUTER_API_KEY at execution time without
@@ -836,6 +850,9 @@ func (s StartSpec) ensureSessionArgs() []string {
 //     cfg.Env or the process env is left alone, matching
 //     claudeUsesSubscriptionOAuth's reading of the same variable as an
 //     operator override agentloop must not second-guess.
+//
+// For a `claude` run it also sets claudeHeadlessEnv, unless the operator set a
+// variable (in cfg.Env or the process env).
 func (s StartSpec) buildCmdEnv() []string {
 	base := os.Environ()
 	var overlay map[string]string
@@ -851,6 +868,20 @@ func (s StartSpec) buildCmdEnv() []string {
 				overlay = make(map[string]string, 1)
 			}
 			overlay[claudeSetupTokenEnvVar] = tok.Token
+		}
+	}
+	if s.Config != nil && s.Config.Agent == "claude" {
+		for k, v := range claudeHeadlessEnv {
+			if _, set := overlay[k]; set {
+				continue
+			}
+			if _, set := os.LookupEnv(k); set {
+				continue
+			}
+			if overlay == nil {
+				overlay = make(map[string]string, len(claudeHeadlessEnv))
+			}
+			overlay[k] = v
 		}
 	}
 	if s.Config != nil && s.Config.IsOpenRouter() {
