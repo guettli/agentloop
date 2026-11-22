@@ -118,24 +118,31 @@ func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) e
 		labels[k] = v
 	}
 	meta["labels"] = labels
-	refs, _ := meta["ownerReferences"].([]any)
-	kept := make([]any, 0, len(refs)+len(want.Metadata.OwnerReferences))
-	for _, raw := range refs {
-		ref, _ := raw.(map[string]any)
-		if ownsSameAs(ref, want.Metadata.OwnerReferences) {
-			continue
-		}
-		kept = append(kept, raw)
-	}
-	for _, ref := range want.Metadata.OwnerReferences {
-		kept = append(kept, ref)
-	}
-	meta["ownerReferences"] = kept
+	meta["ownerReferences"] = mergeOwnerReferences(meta, want.Metadata.OwnerReferences)
 	existing["spec"] = want.Spec
 	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
 		return fmt.Errorf("k8s: update SandboxWarmPool %s: %w", path, err)
 	}
 	return nil
+}
+
+// mergeOwnerReferences returns the stored object's owner references with ours
+// in place of any reference to the same owner (an earlier UID, another
+// version of its group); references to other owners are kept.
+func mergeOwnerReferences(meta map[string]any, ours []OwnerReference) []any {
+	refs, _ := meta["ownerReferences"].([]any)
+	kept := make([]any, 0, len(refs)+len(ours))
+	for _, raw := range refs {
+		ref, _ := raw.(map[string]any)
+		if ownsSameAs(ref, ours) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	for _, ref := range ours {
+		kept = append(kept, ref)
+	}
+	return kept
 }
 
 // ownsSameAs reports whether a stored owner reference names the same owner

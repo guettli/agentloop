@@ -641,7 +641,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	tpl := path + "/" + name
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates(WorkspaceStorage{})
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
@@ -652,6 +652,10 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	poolSpec, _ := json.Marshal(api.objects[pool]["spec"])
 	if string(poolSpec) != `{"replicas":0,"sandboxTemplateRef":{"name":"`+name+`"}}` {
 		t.Errorf("warm pool spec = %s, want no replicas and the loop's template", poolSpec)
+	}
+	ownerJSON := `{"apiVersion":"apps/v1","kind":"Deployment","name":"agentloop","uid":"deploy-uid"}`
+	if owners, _ := json.Marshal(api.objects[tpl]["metadata"].(map[string]any)["ownerReferences"]); string(owners) != "["+ownerJSON+"]" {
+		t.Errorf("template owners = %s, want the daemon's Deployment", owners)
 	}
 	tplUID := api.objects[tpl]["metadata"].(map[string]any)["uid"].(string)
 	wantOwner := `[{"apiVersion":"extensions.agents.x-k8s.io/v1beta1","kind":"SandboxTemplate","name":"` + name + `","uid":"` + tplUID + `"}]`
@@ -684,6 +688,12 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	meta["annotations"] = map[string]any{"example.com/owner": "someone-else"}
 	meta["finalizers"] = []any{"example.com/finalizer"}
 	meta["labels"].(map[string]any)["example.com/team"] = "ide"
+	// A template from before #1553 owned by an earlier Deployment of the same
+	// name gets the current one; other owners stay.
+	meta["ownerReferences"] = []any{
+		map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": "agentloop", "uid": "old-deploy-uid"},
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "cm-uid"},
+	}
 	api.mu.Unlock()
 
 	// A pool from before owner references, or owned by an earlier template of
@@ -696,7 +706,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	}
 	api.mu.Unlock()
 
-	if err := NewWorkspaceTemplates(WorkspaceStorage{}).Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+	if err := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner).Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
 	}
 	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
@@ -713,6 +723,9 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	}
 	if fin, _ := meta["finalizers"].([]any); len(fin) != 1 {
 		t.Errorf("update dropped another writer's finalizer: %v", meta)
+	}
+	if owners, _ := json.Marshal(meta["ownerReferences"]); string(owners) != `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},`+ownerJSON+"]" {
+		t.Errorf("template owners after restart = %s, want the other owner and the current Deployment", owners)
 	}
 	labels := meta["labels"].(map[string]any)
 	if labels["example.com/team"] != "ide" || labels["app.kubernetes.io/name"] != "agentloop-workspace" {
@@ -740,7 +753,7 @@ func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
 	tpl := path + "/" + WorkspaceTemplateName("acme")
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates(WorkspaceStorage{})
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
@@ -766,6 +779,40 @@ func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
 	owner := api.objects[pool]["metadata"].(map[string]any)["ownerReferences"].([]any)[0].(map[string]any)
 	if owner["uid"] != newUID {
 		t.Errorf("re-created pool owner UID = %v, want the new template's %v", owner["uid"], newUID)
+	}
+}
+
+var testWorkspaceOwner = OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "agentloop", UID: "deploy-uid"}
+
+// TestResolveWorkspaceOwner: the owner is the named Deployment in the
+// daemon's namespace, with its UID; a missing name, a failed read or a
+// response without UID is an error.
+func TestResolveWorkspaceOwner(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/apps/v1/namespaces/agentloop/deployments/agentloop":
+			_, _ = w.Write([]byte(`{"metadata":{"name":"agentloop","uid":"deploy-uid"}}`))
+		case "/apis/apps/v1/namespaces/agentloop/deployments/no-uid":
+			_, _ = w.Write([]byte(`{"metadata":{"name":"no-uid"}}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":403,"reason":"Forbidden"}`))
+		}
+	}))
+	defer ts.Close()
+	client := newTestClient(t, ts.URL)
+	ctx := context.Background()
+	got, err := ResolveWorkspaceOwner(ctx, client, "agentloop", "agentloop")
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceOwner: %v", err)
+	}
+	if got != testWorkspaceOwner {
+		t.Errorf("owner = %+v, want %+v", got, testWorkspaceOwner)
+	}
+	for _, name := range []string{"", "forbidden", "no-uid"} {
+		if _, err := ResolveWorkspaceOwner(ctx, client, "agentloop", name); err == nil {
+			t.Errorf("ResolveWorkspaceOwner(%q) succeeded, want an error", name)
+		}
 	}
 }
 
@@ -802,7 +849,7 @@ func TestWorkspaceTemplatesEnsureReportsAPIError(t *testing.T) {
 		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 	}
-	w := NewWorkspaceTemplates(WorkspaceStorage{})
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 	if err := w.Ensure(context.Background(), d); err == nil {
 		t.Fatal("expected the 403 to be returned")
 	}
@@ -891,7 +938,7 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
 	}
-	w := NewWorkspaceTemplates(WorkspaceStorage{})
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 	ctx := context.Background()
 	if err := w.Ensure(ctx, d); err == nil {
 		t.Fatal("Ensure without pool RBAC: want an error")
