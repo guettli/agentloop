@@ -707,7 +707,7 @@ func acpxSessionsDir() string {
 func claudeTranscriptsDir(home, cwd string) string {
 	key := []byte(cwd)
 	for i, c := range key {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
 			key[i] = '-'
 		}
 	}
