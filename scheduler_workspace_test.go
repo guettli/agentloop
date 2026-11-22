@@ -40,6 +40,9 @@ func (f *fakeDaemonAPI) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{"allowed": true}})
 	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/agentloop/deployments/agentloop", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"metadata":{"name":"agentloop","uid":"deploy-uid"}}`))
+	})
 	mux.HandleFunc("/apis/extensions.agents.x-k8s.io/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.sandboxCalls = append(f.sandboxCalls, r.Method+" "+r.URL.Path)
@@ -90,9 +93,10 @@ func TestSchedulerFactoryEnsuresWorkspaceTemplate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			api, client := newFakeDaemon(t, http.StatusOK)
 			factory, err := schedulerDispatcherFactory(context.Background(), client, schedulerOpts{
-				JobTemplate:        "agentloop-job-template",
-				WorkerBinary:       "/agentloop-bin/agentloop",
-				WorkspaceTemplates: enabled,
+				JobTemplate:              "agentloop-job-template",
+				WorkerBinary:             "/agentloop-bin/agentloop",
+				WorkspaceTemplates:       enabled,
+				WorkspaceOwnerDeployment: "agentloop",
 			})
 			if err != nil {
 				t.Fatalf("factory: %v", err)
@@ -126,9 +130,10 @@ func TestSchedulerFactoryEnsuresWorkspaceTemplate(t *testing.T) {
 func TestSchedulerFactoryToleratesWorkspaceTemplateFailure(t *testing.T) {
 	api, client := newFakeDaemon(t, http.StatusForbidden)
 	factory, err := schedulerDispatcherFactory(context.Background(), client, schedulerOpts{
-		JobTemplate:        "agentloop-job-template",
-		WorkerBinary:       "/agentloop-bin/agentloop",
-		WorkspaceTemplates: true,
+		JobTemplate:              "agentloop-job-template",
+		WorkerBinary:             "/agentloop-bin/agentloop",
+		WorkspaceTemplates:       true,
+		WorkspaceOwnerDeployment: "agentloop",
 	})
 	if err != nil {
 		t.Fatalf("factory: %v", err)
@@ -142,6 +147,29 @@ func TestSchedulerFactoryToleratesWorkspaceTemplateFailure(t *testing.T) {
 	}
 	if calls := api.calls(); len(calls) == 0 || !strings.HasPrefix(calls[0], "GET ") {
 		t.Fatalf("expected the factory to try the SandboxTemplate, got %v", calls)
+	}
+}
+
+// TestSchedulerFactoryNeedsWorkspaceOwner: the templates' owner, the daemon's
+// Deployment, is resolved once at start; if it is unset or cannot be read the
+// daemon does not start, rather than write templates without an owner (#1553).
+func TestSchedulerFactoryNeedsWorkspaceOwner(t *testing.T) {
+	for _, owner := range []string{"", "missing"} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			api, client := newFakeDaemon(t, http.StatusOK)
+			_, err := schedulerDispatcherFactory(context.Background(), client, schedulerOpts{
+				JobTemplate:              "agentloop-job-template",
+				WorkerBinary:             "/agentloop-bin/agentloop",
+				WorkspaceTemplates:       true,
+				WorkspaceOwnerDeployment: owner,
+			})
+			if err == nil {
+				t.Fatal("factory started without the templates' owner")
+			}
+			if calls := api.calls(); len(calls) != 0 {
+				t.Fatalf("agent-sandbox API called without an owner: %v", calls)
+			}
+		})
 	}
 }
 

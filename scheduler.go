@@ -82,6 +82,9 @@ type schedulerOpts struct {
 	// same environment as the agents (#1516, A2). Off unless the daemon's
 	// cluster has agent-sandbox installed.
 	WorkspaceTemplates bool
+	// WorkspaceOwnerDeployment is the daemon's own Deployment, the owner of
+	// the templates (#1553). Required with WorkspaceTemplates.
+	WorkspaceOwnerDeployment string
 	// WorkspaceStorage is where workspaces keep /data and home across Pods
 	// (#1551).
 	WorkspaceStorage k8s.WorkspaceStorage
@@ -243,7 +246,11 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	}
 	var workspaces *k8s.WorkspaceTemplates
 	if opts.WorkspaceTemplates {
-		workspaces = k8s.NewWorkspaceTemplates(opts.WorkspaceStorage)
+		owner, err := k8s.ResolveWorkspaceOwner(ctx, client, client.Namespace, opts.WorkspaceOwnerDeployment)
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: %w", err)
+		}
+		workspaces = k8s.NewWorkspaceTemplates(opts.WorkspaceStorage, owner)
 	}
 	var prebuilds *k8s.Prebuilds
 	if opts.DevcontainerPrebuild {

@@ -184,6 +184,10 @@ func (d *JobDispatcher) buildWorkspaceTemplate(ctx context.Context) (*sandboxTem
 // written once more.
 type WorkspaceTemplates struct {
 	storage WorkspaceStorage
+	// owner is the daemon's Deployment. It owns every template, so the
+	// templates (and through them the pools) are garbage-collected with
+	// agentloop, and konmon sees them as managed (#1553).
+	owner OwnerReference
 
 	mu      sync.Mutex
 	applied map[string][sha256.Size]byte
@@ -194,9 +198,31 @@ type WorkspaceTemplates struct {
 }
 
 // NewWorkspaceTemplates returns an empty WorkspaceTemplates whose templates
-// keep workspace state as storage says.
-func NewWorkspaceTemplates(storage WorkspaceStorage) *WorkspaceTemplates {
-	return &WorkspaceTemplates{storage: storage, applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]string{}}
+// keep workspace state as storage says and are owned by owner, the daemon's
+// Deployment (see ResolveWorkspaceOwner).
+func NewWorkspaceTemplates(storage WorkspaceStorage, owner OwnerReference) *WorkspaceTemplates {
+	return &WorkspaceTemplates{storage: storage, owner: owner, applied: map[string][sha256.Size]byte{}, uids: map[string]string{}, pools: map[string]string{}}
+}
+
+// ResolveWorkspaceOwner returns an owner reference to the Deployment name in
+// namespace, the daemon's own. The templates live in the same namespace, as
+// an owner reference requires: one to an object in another namespace would
+// make the garbage collector delete the template.
+// Not a controller reference: the Deployment controller does not manage
+// templates. blockOwnerDeletion stays unset, so it needs no extra RBAC.
+func ResolveWorkspaceOwner(ctx context.Context, client *Client, namespace, name string) (OwnerReference, error) {
+	if name == "" {
+		return OwnerReference{}, fmt.Errorf("k8s: workspace templates need the name of the daemon's Deployment as their owner")
+	}
+	var d struct{ Metadata ObjectMeta }
+	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", namespace, name)
+	if err := client.Get(ctx, path, &d); err != nil {
+		return OwnerReference{}, fmt.Errorf("k8s: get Deployment %s/%s, the owner of the workspace templates (needs get on deployments): %w", namespace, name, err)
+	}
+	if d.Metadata.UID == "" {
+		return OwnerReference{}, fmt.Errorf("k8s: Deployment %s/%s: response has no metadata.uid", namespace, name)
+	}
+	return OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: name, UID: d.Metadata.UID}, nil
 }
 
 // Ensure creates or updates d's loop's SandboxTemplate so it matches the
@@ -209,6 +235,7 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 		return fmt.Errorf("k8s: build workspace template for loop %s: %w", d.LoopName, err)
 	}
 	w.storage.apply(want)
+	want.Metadata.OwnerReferences = []OwnerReference{w.owner}
 	body, err := json.Marshal(want)
 	if err != nil {
 		return fmt.Errorf("k8s: encode workspace template for loop %s: %w", d.LoopName, err)
@@ -235,8 +262,9 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 	// template's, and a pool that cannot be written (RBAC not yet granted)
 	// must not make every tick rewrite the template too.
 	//
-	// The pool is owned by its template, so korphan sees it as managed and
-	// Kubernetes deletes it with the template. The template is always written
+	// The pool is owned by its template, and the template by the daemon's
+	// Deployment, so konmon sees both as managed and Kubernetes deletes them
+	// with agentloop. The template is always written
 	// before the pool after a start, so its UID is known here. When the
 	// template was re-created (new UID), garbage collection took the old
 	// pool, so the pool is written again.
@@ -265,9 +293,10 @@ func (w *WorkspaceTemplates) Ensure(ctx context.Context, d *JobDispatcher) error
 
 // applySandboxTemplate creates want, or updates the existing object to it, and
 // returns the stored object's UID.
-// agentloop owns the spec and its labels; everything else on the stored object
-// — annotations, finalizers, ownerReferences, labels others added, status — is
-// kept, so another controller adding a finalizer or annotation is not undone.
+// agentloop owns the spec, its labels and its owner reference; everything else
+// on the stored object — annotations, finalizers, other owners, labels others
+// added, status — is kept, so another controller adding a finalizer or
+// annotation is not undone.
 // The PUT carries the stored resourceVersion, so a concurrent writer makes it
 // fail (and the next tick retry) rather than be overwritten silently.
 func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemplate) (string, error) {
@@ -302,6 +331,7 @@ func applySandboxTemplate(ctx context.Context, client *Client, want *sandboxTemp
 		labels[k] = v
 	}
 	meta["labels"] = labels
+	meta["ownerReferences"] = mergeOwnerReferences(meta, want.Metadata.OwnerReferences)
 	existing["spec"] = want.Spec
 	var updated struct{ Metadata ObjectMeta }
 	if err := client.do(ctx, http.MethodPut, path, existing, &updated); err != nil {

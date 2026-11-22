@@ -824,6 +824,21 @@ the loop's `-env` / `-files` Secrets. A developer workspace claimed from it
 therefore runs in the same environment as the agents working on that repo's
 issues (#1516).
 
+Each template is owned by the daemon's own Deployment, named by
+`--workspace-owner-deployment` (env `AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT`,
+required with `--workspace-templates`), and each loop's `SandboxWarmPool` by
+its template. Uninstalling agentloop therefore garbage-collects both, and tools
+that look for unmanaged objects (konmon, korphan) see them as managed (#1553).
+The daemon reads the Deployment's UID at start and does not start if it
+cannot; grant `get` on it in the daemon's Role:
+
+```yaml
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  resourceNames: ["agentloop"]
+  verbs: ["get"]
+```
+
 The workspace Pod differs from a worker Pod in exactly these fields, and a test
 (`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
 
@@ -927,7 +942,9 @@ Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC in its
 namespace for `extensions.agents.x-k8s.io` `sandboxtemplates` (get, create,
 update), `sandboxwarmpools` (get, create, update) and `sandboxclaims` (get,
 list, create, delete, patch: `agentloop.io/last-active` for the idle timer),
-and for `agents.x-k8s.io` `sandboxes` (get, patch: pause and resume, #1551).
+and for `agents.x-k8s.io` `sandboxes` (get, patch: pause and resume, #1551),
+and for `apps` `deployments` (get, on the daemon's own Deployment: the
+templates' owner, #1553).
 
 #### Workspaces in the web UI and API
 
