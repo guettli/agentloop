@@ -53,19 +53,32 @@ const (
 	kindForge     = "forge"
 )
 
-// allKinds is every record kind, for MigrateDir.
-var allKinds = []string{kindUsers, kindPending, kindSessions, kindTransient, kindTokens, kindSSHKeys, kindForge}
+// durableKinds are the record kinds MigrateDir carries over. Sessions and
+// WebAuthn challenges are left behind: they expire anyway (a login is all it
+// costs), the old files were keyed by the plaintext bearer value, and a
+// corrupt stale session must not block the daemon from starting.
+var durableKinds = []string{kindUsers, kindPending, kindTokens, kindSSHKeys, kindForge}
 
 // dirBackend is the original file layout: <dir>/<kind>/<key>.json, written
 // atomically (temp file + rename) with mode 0600.
 type dirBackend struct{ dir string }
 
-func (d dirBackend) path(kind, key string) string {
-	return filepath.Join(d.dir, kind, key+".json")
+func (d dirBackend) path(kind, key string) (string, error) {
+	// Keys reach this from request input (session and challenge cookies are
+	// hashed first, but usernames and ids are not everywhere): never let one
+	// name a file outside its kind directory.
+	if key == "" || key == "." || key == ".." || strings.ContainsAny(key, `/\`) || strings.Contains(key, "..") {
+		return "", fmt.Errorf("store: invalid record key %q", key)
+	}
+	return filepath.Join(d.dir, kind, key+".json"), nil
 }
 
 func (d dirBackend) Get(kind, key string) ([]byte, bool, error) {
-	b, err := os.ReadFile(d.path(kind, key))
+	path, err := d.path(kind, key)
+	if err != nil {
+		return nil, false, err
+	}
+	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -76,7 +89,10 @@ func (d dirBackend) Get(kind, key string) ([]byte, bool, error) {
 }
 
 func (d dirBackend) Put(kind, key string, data []byte) error {
-	path := d.path(kind, key)
+	path, err := d.path(kind, key)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -88,7 +104,11 @@ func (d dirBackend) Put(kind, key string, data []byte) error {
 }
 
 func (d dirBackend) Delete(kind, key string) (bool, error) {
-	err := os.Remove(d.path(kind, key))
+	path, err := d.path(kind, key)
+	if err != nil {
+		return false, err
+	}
+	err = os.Remove(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -99,7 +119,7 @@ func (d dirBackend) Delete(kind, key string) (bool, error) {
 }
 
 func (d dirBackend) List(kind string) ([]Object, error) {
-	return listDir(filepath.Join(d.dir, kind))
+	return listDir(filepath.Join(d.dir, kind), false)
 }
 
 func (d dirBackend) Ping() error {
@@ -108,8 +128,9 @@ func (d dirBackend) Ping() error {
 }
 
 // listDir reads every <key>.json in dir, sorted by key. A missing dir is an
-// empty list. Unreadable files are skipped, like the original loops did.
-func listDir(dir string) ([]Object, error) {
+// empty list. Unreadable files are skipped, like the original loops did,
+// unless strict is set (MigrateDir must not silently leave a record behind).
+func listDir(dir string, strict bool) ([]Object, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -124,6 +145,9 @@ func listDir(dir string) ([]Object, error) {
 		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
+			if strict {
+				return nil, err
+			}
 			continue
 		}
 		out = append(out, Object{Key: strings.TrimSuffix(e.Name(), ".json"), Data: b})
@@ -153,8 +177,8 @@ func (s *Store) putJSON(kind, key string, v any) error {
 	return s.b.Put(kind, key, b)
 }
 
-// MigrateDir copies the records of a directory-layout store (the pre-config-DB
-// <data>/webui) into b and then renames the directory to
+// MigrateDir copies the durable records (durableKinds) of a directory-layout
+// store (the pre-config-DB <data>/webui) into b and then renames the directory to
 // <dir>.migrated-<stamp>, which is kept as a backup and never read again. It is
 // idempotent: a record already present in b is left alone, so a migration
 // interrupted before the rename simply completes on the next start. A missing
@@ -166,8 +190,8 @@ func MigrateDir(dir string, b Backend, stamp string) (int, error) {
 		return 0, err
 	}
 	n := 0
-	for _, kind := range allKinds {
-		objs, err := listDir(filepath.Join(dir, kind))
+	for _, kind := range durableKinds {
+		objs, err := listDir(filepath.Join(dir, kind), true)
 		if err != nil {
 			return n, fmt.Errorf("migrate %s: %w", kind, err)
 		}
@@ -187,6 +211,11 @@ func MigrateDir(dir string, b Backend, stamp string) (int, error) {
 		}
 	}
 	if err := os.Rename(dir, dir+".migrated-"+stamp); err != nil {
+		// Another process (the passkey CLI next to the daemon) finished the
+		// same migration first.
+		if errors.Is(err, fs.ErrNotExist) {
+			return n, nil
+		}
 		return n, fmt.Errorf("migrate: keep %s as backup: %w", dir, err)
 	}
 	return n, nil

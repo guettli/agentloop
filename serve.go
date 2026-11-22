@@ -173,6 +173,7 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("serve: %w", err)
 			}
+			go runWebUICleanup(cmd.Context(), webuiStore)
 			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
 				return fmt.Errorf("bootstrap tokens: %w", err)
 			}

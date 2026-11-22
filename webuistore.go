@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -53,4 +54,22 @@ func openWebUIStore(dataDir string, db *configdb.Store, opts ...store.Option) (*
 			"component", "webui", "records", n, "dir", dir+".migrated-*")
 	}
 	return store.NewWithBackend(b, opts...), nil
+}
+
+// runWebUICleanup deletes expired sessions and WebAuthn challenges hourly
+// until ctx ends. Reads already ignore expired records; this keeps them from
+// piling up in the (replicated) config DB.
+func runWebUICleanup(ctx context.Context, s *store.Store) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if err := s.CleanupExpired(time.Now()); err != nil {
+			slog.Warn("clean up expired Web UI sessions", "component", "webui", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

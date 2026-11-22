@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,8 +188,8 @@ func TestMigrateDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 4 {
-		t.Fatalf("migrated %d records, want 4", n)
+	if n != 3 { // user, token, forge identity; the session is left behind
+		t.Fatalf("migrated %d records, want 3", n)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("old dir still in place: %v", err)
@@ -201,8 +202,8 @@ func TestMigrateDir(t *testing.T) {
 	if _, ok, _ := s.GetUser("alice"); !ok {
 		t.Fatal("user lost")
 	}
-	if _, ok, _ := s.GetSession(sess.Token, now); !ok {
-		t.Fatal("session lost")
+	if _, ok, _ := s.GetSession(sess.Token, now); ok {
+		t.Fatal("sessions are not migrated (they expire; the old files were keyed by the plaintext)")
 	}
 	if _, ok, _ := s.LookupToken(plain, now); !ok {
 		t.Fatal("token lost")
@@ -256,3 +257,63 @@ func TestMigrateDirRejectsCorruptRecord(t *testing.T) {
 }
 
 func sess2() webauthn.SessionData { return webauthn.SessionData{Challenge: "c"} }
+
+// Session and challenge records are keyed by a hash and hold no plaintext, so
+// the off-site config DB replica cannot be replayed as a login.
+func TestSessionStoredWithoutPlaintext(t *testing.T) {
+	b := newDBBackend(t)
+	s := NewWithBackend(b)
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	sess, err := s.NewSession("alice", time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := s.NewTransient(sess2(), "alice", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ kind, secret string }{{kindSessions, sess.Token}, {kindTransient, tr.ID}} {
+		objs, err := b.List(c.kind)
+		if err != nil || len(objs) != 1 {
+			t.Fatalf("%s: %v %v", c.kind, objs, err)
+		}
+		if objs[0].Key == c.secret || strings.Contains(string(objs[0].Data), c.secret) {
+			t.Fatalf("%s record exposes the plaintext: key=%s data=%s", c.kind, objs[0].Key, objs[0].Data)
+		}
+	}
+	got, ok, err := s.GetSession(sess.Token, now)
+	if err != nil || !ok || got.Token != sess.Token || got.Username != "alice" {
+		t.Fatalf("GetSession = %+v %v %v", got, ok, err)
+	}
+	if err := s.DeleteSession(sess.Token); err != nil {
+		t.Fatal(err)
+	}
+	if objs, _ := b.List(kindSessions); len(objs) != 0 {
+		t.Fatalf("DeleteSession left %v", objs)
+	}
+	if got, ok, _ := s.PopTransient(tr.ID, now); !ok || got.ID != tr.ID {
+		t.Fatalf("PopTransient = %+v %v", got, ok)
+	}
+}
+
+// A key from request input must not escape its kind directory: a session
+// cookie of "../users/alice" used to read (and then delete) users/alice.json.
+func TestDirBackendRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	if err := s.SaveUser(&User{ID: []byte("h"), Name: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	b := dirBackend{dir: dir}
+	for _, key := range []string{"../users/alice", "..", "a/b", `a\b`, ""} {
+		if _, _, err := b.Get(kindSessions, key); err == nil {
+			t.Errorf("Get(%q) accepted", key)
+		}
+		if _, err := b.Delete(kindSessions, key); err == nil {
+			t.Errorf("Delete(%q) accepted", key)
+		}
+	}
+	if _, ok, _ := s.GetUser("alice"); !ok {
+		t.Fatal("user deleted through a traversal key")
+	}
+}

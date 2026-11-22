@@ -458,7 +458,12 @@ func (s *Store) NewSession(username string, ttl time.Duration, now time.Time) (*
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.putJSON(kindSessions, token, sess); err != nil {
+	// Stored under the token's hash and without the plaintext: the record is
+	// replicated off-site with the config DB, and a stored bearer value would
+	// let anyone who can read the replica replay the session.
+	stored := *sess
+	stored.Token = ""
+	if err := s.putJSON(kindSessions, hashToken(token), &stored); err != nil {
 		return nil, err
 	}
 	return sess, nil
@@ -475,20 +480,21 @@ func (s *Store) GetSession(token string, now time.Time) (*Session, bool, error) 
 	if e, ok := s.sessionCache[token]; ok && now.Sub(e.cachedAt) < authCacheTTL {
 		if now.After(e.sess.ExpiresAt) {
 			delete(s.sessionCache, token)
-			_, _ = s.b.Delete(kindSessions, token)
+			_, _ = s.b.Delete(kindSessions, hashToken(token))
 			return nil, false, nil
 		}
 		sess := e.sess
 		return &sess, true, nil
 	}
 	var sess Session
-	ok, err := s.getJSON(kindSessions, token, &sess)
+	ok, err := s.getJSON(kindSessions, hashToken(token), &sess)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
+	sess.Token = token
 	if now.After(sess.ExpiresAt) {
 		delete(s.sessionCache, token)
-		_, _ = s.b.Delete(kindSessions, token)
+		_, _ = s.b.Delete(kindSessions, hashToken(token))
 		return nil, false, nil
 	}
 	s.sessionCache[token] = sessionCacheEntry{sess: sess, cachedAt: now}
@@ -504,7 +510,7 @@ func (s *Store) DeleteSession(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessionCache, token)
-	_, err := s.b.Delete(kindSessions, token)
+	_, err := s.b.Delete(kindSessions, hashToken(token))
 	return err
 }
 
@@ -525,7 +531,9 @@ func (s *Store) NewTransient(sess webauthn.SessionData, username string, ttl tim
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.putJSON(kindTransient, id, t); err != nil {
+	stored := *t
+	stored.ID = ""
+	if err := s.putJSON(kindTransient, hashToken(id), &stored); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -540,11 +548,12 @@ func (s *Store) PopTransient(id string, now time.Time) (*Transient, bool, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var t Transient
-	ok, err := s.getJSON(kindTransient, id, &t)
+	ok, err := s.getJSON(kindTransient, hashToken(id), &t)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
-	_, _ = s.b.Delete(kindTransient, id)
+	t.ID = id
+	_, _ = s.b.Delete(kindTransient, hashToken(id))
 	if now.After(t.ExpiresAt) {
 		return nil, false, nil
 	}
