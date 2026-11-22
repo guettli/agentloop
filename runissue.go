@@ -256,7 +256,21 @@ func newRunIssueCmd() *cobra.Command {
 			if agentIsGemini(spec.Config) {
 				sessionsDir = ""
 			}
-			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, cloneDir); err != nil {
+			// The acpx record is only half a Claude session: the conversation
+			// itself is claude-agent-acp's <session-id>.jsonl under
+			// $HOME/.claude/projects. Snapshot that tree with the acpx store, or a
+			// resumed worker's session/resume fails with "Resource not found" and
+			// acpx silently opens a fresh session/new (issue C1). Only the
+			// project dir of this clone is captured — Claude keys it by cwd, and
+			// the clone dir is the stable IssuesDir/<n> — so nothing else under
+			// projects/ (e.g. from a pre-C1 leader's credential blob) can ride
+			// along or eat the size cap. Follows sessionsDir, so a gemini run
+			// (fresh session by design, above) skips it too.
+			transcriptsDir := ""
+			if sessionsDir != "" {
+				transcriptsDir = claudeTranscriptsDir(home, cloneDir)
+			}
+			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, transcriptsDir, cloneDir); err != nil {
 				var conflict *envsnap.ConflictError
 				if errors.As(err, &conflict) {
 					// The code delta could not be replayed onto the advanced base
@@ -300,7 +314,7 @@ func newRunIssueCmd() *cobra.Command {
 					if !includeCode {
 						codeClone = ""
 					}
-					if err := saveEnv(context.WithoutCancel(cmd.Context()), store, keyDir, sessionsDir, codeClone); err != nil {
+					if err := saveEnv(context.WithoutCancel(cmd.Context()), store, keyDir, sessionsDir, transcriptsDir, codeClone); err != nil {
 						fmt.Fprintf(os.Stderr, "run-issue: save environment snapshot: %v\n", err)
 					}
 				})
@@ -685,6 +699,21 @@ func acpxSessionsDir() string {
 	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
 }
 
+// claudeTranscriptsDir is Claude's conversation store for cwd under home:
+// $HOME/.claude/projects/<cwd with every non-alphanumeric byte replaced by
+// "-">, the layout Claude Code uses (/data/agentloop/r/issues/7 →
+// -data-agentloop-r-issues-7). Snapshotted with the acpx session tree (see
+// envsnap.PackOptions.TranscriptsDir).
+func claudeTranscriptsDir(home, cwd string) string {
+	key := []byte(cwd)
+	for i, c := range key {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			key[i] = '-'
+		}
+	}
+	return filepath.Join(home, ".claude", "projects", string(key))
+}
+
 // agentIsGemini reports whether the run's PRIMARY acpx agent is gemini. The
 // primary is Agents[0] when the fallback list is set (acpx tries it first),
 // else the single Agent. Gemini is the one agent whose session cannot survive
@@ -726,7 +755,7 @@ func workerRunBudget(spec agent.StartSpec) time.Duration {
 // yet, which is not an error. A code replay conflict is surfaced (as
 // *envsnap.ConflictError) with the clone already rolled back to a clean base, so
 // the caller resumes session-only rather than discarding the whole run.
-func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
+func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, transcriptsDir, cloneDir string) error {
 	rc, err := store.GetSessionSnapshot(keyDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -735,7 +764,7 @@ func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDi
 		return err
 	}
 	defer func() { _ = rc.Close() }()
-	res, err := envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+	res, err := envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, TranscriptsDir: transcriptsDir, CloneDir: cloneDir})
 	// Logged even alongside a ConflictError: the session tree was restored
 	// (minus these) before the code replay failed.
 	if len(res.DroppedLocks) > 0 {
@@ -748,11 +777,16 @@ func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDi
 // stores it keyed by the acpx session name so the next run resumes it. The
 // tar.gz is streamed through an io.Pipe so it never fully buffers in memory. A
 // dropped oversized code delta is logged — no silent truncation.
-func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
+func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, transcriptsDir, cloneDir string) error {
 	pr, pw := io.Pipe()
 	go func() {
-		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, TranscriptsDir: transcriptsDir, CloneDir: cloneDir})
 		if err == nil {
+			if res.TranscriptsSkipped {
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot dropped agent transcripts: %s (the next resume starts a fresh conversation)\n", res.TranscriptsSkipReason)
+			} else if transcriptsDir != "" {
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot captured %d bytes of agent transcripts\n", res.TranscriptBytes)
+			}
 			if len(res.DroppedLocks) > 0 {
 				fmt.Fprintf(os.Stderr, "run-issue: env snapshot left out %d acpx lock file(s) still held at save time (issue #1494): %s\n", len(res.DroppedLocks), strings.Join(res.DroppedLocks, ", "))
 			}

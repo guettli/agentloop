@@ -90,13 +90,13 @@ func TestSessionSnapshotRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "conv", "state.json"), []byte(`{"turns":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveEnv(context.Background(), store, keyDir, src, ""); err != nil {
+	if err := saveEnv(context.Background(), store, keyDir, src, "", ""); err != nil {
 		t.Fatalf("saveEnv: %v", err)
 	}
 
 	// A cold worker restores it into an empty sessions dir.
 	dest := filepath.Join(t.TempDir(), "sessions")
-	if err := restoreEnv(context.Background(), store, keyDir, dest, ""); err != nil {
+	if err := restoreEnv(context.Background(), store, keyDir, dest, "", ""); err != nil {
 		t.Fatalf("restoreEnv: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dest, "conv", "state.json"))
@@ -114,7 +114,7 @@ func TestRestoreEnvNoSnapshot(t *testing.T) {
 	var store runstore.FS
 	meta := filepath.Join(t.TempDir(), "loop", "issues", "1.meta")
 	keyDir := sessionSnapshotKeyDir(filepath.Join(meta, "run-x"), "s")
-	if err := restoreEnv(context.Background(), store, keyDir, filepath.Join(t.TempDir(), "sessions"), ""); err != nil {
+	if err := restoreEnv(context.Background(), store, keyDir, filepath.Join(t.TempDir(), "sessions"), "", ""); err != nil {
 		t.Fatalf("restoreEnv with no snapshot: %v", err)
 	}
 }
@@ -141,16 +141,71 @@ func TestSnapshotKeyedBySessionAcrossRuns(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "conv.json"), []byte(`{"resume":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveEnv(context.Background(), store, sessionSnapshotKeyDir(killedRun, session), src, ""); err != nil {
+	if err := saveEnv(context.Background(), store, sessionSnapshotKeyDir(killedRun, session), src, "", ""); err != nil {
 		t.Fatalf("saveEnv (killed run): %v", err)
 	}
 
 	dest := filepath.Join(t.TempDir(), "sessions")
-	if err := restoreEnv(context.Background(), store, sessionSnapshotKeyDir(resumedRun, session), dest, ""); err != nil {
+	if err := restoreEnv(context.Background(), store, sessionSnapshotKeyDir(resumedRun, session), dest, "", ""); err != nil {
 		t.Fatalf("restoreEnv (resumed run): %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dest, "conv.json")); err != nil {
 		t.Fatalf("resumed run did not find the killed run's snapshot: %v", err)
+	}
+}
+
+// TestClaudeTranscriptResumesAcrossRuns is the C1 regression: the Claude
+// transcript (~/.claude/projects/<cwd>/<id>.jsonl) a killed run wrote must
+// reach the resumed run's fresh $HOME with the acpx record. Without it
+// claude-agent-acp's session/resume answers "Resource not found" and acpx
+// silently starts a new conversation on every resume.
+func TestClaudeTranscriptResumesAcrossRuns(t *testing.T) {
+	var store runstore.FS
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "8.meta")
+	session := "agentloop-r-issue-8-code"
+	killedRun := filepath.Join(meta, "run-20260101T100000Z")
+	resumedRun := filepath.Join(meta, "run-20260101T110000Z")
+	for _, d := range []string{killedRun, resumedRun} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const jsonl = "-data-agentloop-r-issues-8/5422cc5f.jsonl"
+	srcSess, srcTr := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcSess, "rec.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcTr, filepath.Dir(jsonl)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcTr, jsonl), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveEnv(context.Background(), store, sessionSnapshotKeyDir(killedRun, session), srcSess, srcTr, ""); err != nil {
+		t.Fatalf("saveEnv: %v", err)
+	}
+	home := t.TempDir()
+	destSess := filepath.Join(home, ".acpx", "sessions")
+	destTr := filepath.Join(home, ".claude", "projects")
+	if err := restoreEnv(context.Background(), store, sessionSnapshotKeyDir(resumedRun, session), destSess, destTr, ""); err != nil {
+		t.Fatalf("restoreEnv: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(destTr, jsonl)); err != nil {
+		t.Fatalf("resumed run lacks the Claude transcript: %v", err)
+	}
+}
+
+// claudeTranscriptsDir must match Claude Code's projects/<escaped cwd> layout,
+// or the restored transcript lands where session/resume never looks. The
+// expected names are the ones observed in production.
+func TestClaudeTranscriptsDir(t *testing.T) {
+	for cwd, want := range map[string]string{
+		"/data/agentloop/sharedinbox/issues/1297": "-data-agentloop-sharedinbox-issues-1297",
+		"/data/agentloop/my.repo_x/issues/3":      "-data-agentloop-my-repo-x-issues-3",
+	} {
+		if got := claudeTranscriptsDir("/h", cwd); got != filepath.Join("/h", ".claude", "projects", want) {
+			t.Errorf("claudeTranscriptsDir(%q) = %q, want projects/%s", cwd, got, want)
+		}
 	}
 }
 
@@ -251,7 +306,7 @@ func TestRestoreEnvConflictLeavesCleanTree(t *testing.T) {
 	var store runstore.FS
 	meta := filepath.Join(t.TempDir(), "loop", "issues", "1320.meta")
 	keyDir := sessionSnapshotKeyDir(filepath.Join(meta, "run-20260101T000000Z"), "agentloop-r-issue-1320-code")
-	if err := saveEnv(ctx, store, keyDir, src, clone); err != nil {
+	if err := saveEnv(ctx, store, keyDir, src, "", clone); err != nil {
 		t.Fatalf("saveEnv: %v", err)
 	}
 
@@ -272,7 +327,7 @@ func TestRestoreEnvConflictLeavesCleanTree(t *testing.T) {
 	git(t, "", "clone", "--branch", "main", origin, fresh)
 	dest := filepath.Join(t.TempDir(), "sessions")
 
-	err := restoreEnv(ctx, store, keyDir, dest, fresh)
+	err := restoreEnv(ctx, store, keyDir, dest, "", fresh)
 	var conflict *envsnap.ConflictError
 	if !errors.As(err, &conflict) {
 		t.Fatalf("expected *envsnap.ConflictError, got %v", err)

@@ -93,8 +93,24 @@ type agentCredential struct {
 // credential blob and broke the credential restore; removed.) Adding a new
 // file-authenticated provider is a one-line change here; CredentialEntries and
 // HasCredential both derive from this map.
+//
+// The claude entries are an allow-list of files, never the .claude directory:
+// the leader's ~/.claude also holds projects/ (every repo's conversation
+// transcripts — 470 MB left over from the PVC era), history, shell snapshots
+// and caches. Shipping the directory sent all of that, ~124 MB gzipped, to
+// every worker on every run and let any worker read every other repo's
+// conversations (issue C1). A worker's own session transcripts travel in its
+// envsnap session snapshot instead.
 var agentCredentials = map[string]agentCredential{
-	"claude": {entries: []string{".claude", ".claude.json"}, markers: []string{filepath.Join(".claude", ".credentials.json")}},
+	"claude": {
+		entries: []string{
+			filepath.Join(".claude", ".credentials.json"),
+			filepath.Join(".claude", ".agentloop-setup-token.json"),
+			filepath.Join(".claude", "settings.json"),
+			".claude.json",
+		},
+		markers: []string{filepath.Join(".claude", ".credentials.json")},
+	},
 }
 
 // CredentialEntries are the paths, relative to the leader's (and worker's)
@@ -137,7 +153,7 @@ func derivedCredentialEntries() []string {
 // CredentialPushEntries are the only paths, relative to $HOME, a worker may
 // push back with PutCredential: each agent's marker file, which is the file an
 // in-run CLI refresh rewrites. Everything else in CredentialEntries
-// (.claude.json, the setup-token file, the rest of .claude/) is leader-owned and
+// (.claude.json, the setup-token file, settings.json) is leader-owned and
 // only ever flows leader → worker.
 //
 // This is a security boundary, not an optimisation (issue #1542): the leader
