@@ -136,18 +136,34 @@ func TestPodTokenCannotSwitchRunMidStream(t *testing.T) {
 	wantCode(t, "switched run mid-stream", err, codes.PermissionDenied)
 }
 
-// TestPodTokenLeaderOnlyMethods: staging inputs and reading results stay with
-// the leader, even for the worker's own run.
+// TestPodTokenLeaderOnlyMethods: staging the prompt stays with the leader,
+// even for the worker's own run.
 func TestPodTokenLeaderOnlyMethods(t *testing.T) {
 	_, dial, _ := podAuthServer(t)
+	_, err := dial(testPodToken).PutPrompt(context.Background(), &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("x")})
+	wantCode(t, "PutPrompt", err, codes.PermissionDenied)
+}
+
+// TestPodTokenOwnOutputAndConfig: agent.Run on the worker reads the
+// output.json it just wrote back to parse the result, and records the agent
+// that finally ran in its acpx-config. A worker may do both for its own run,
+// and only its own.
+func TestPodTokenOwnOutputAndConfig(t *testing.T) {
+	base, dial, _ := podAuthServer(t)
 	c := dial(testPodToken)
 	ctx := context.Background()
-	_, err := c.PutPrompt(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("x")})
-	wantCode(t, "PutPrompt", err, codes.PermissionDenied)
-	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("x")})
-	wantCode(t, "PutConfig", err, codes.PermissionDenied)
-	_, err = c.GetOutput(ctx, ref("demo", 7))
-	wantCode(t, "GetOutput", err, codes.PermissionDenied)
+	_, err := c.GetOutput(ctx, ref("demo", 7))
+	wantCode(t, "GetOutput own run", err, codes.NotFound)
+	_, err = c.GetOutput(ctx, ref("demo", 8))
+	wantCode(t, "GetOutput other issue", err, codes.PermissionDenied)
+
+	if err := os.MkdirAll(filepath.Join(base, RunRef{Loop: "demo", Issue: 7, RunTS: "20261121T000000Z"}.Path()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 7), Data: []byte("agent: gemini\n")})
+	wantCode(t, "PutConfig own run", err, codes.OK)
+	_, err = c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref("demo", 8), Data: []byte("x")})
+	wantCode(t, "PutConfig other issue", err, codes.PermissionDenied)
 }
 
 // TestPodTokenCredential: the credential RPCs stay open to workers until
@@ -212,8 +228,6 @@ func TestPodVerdictCached(t *testing.T) {
 func TestPodMethodsCoverService(t *testing.T) {
 	leaderOnly := map[string]bool{
 		runstorepb.RunStore_PutPrompt_FullMethodName: true,
-		runstorepb.RunStore_PutConfig_FullMethodName: true,
-		runstorepb.RunStore_GetOutput_FullMethodName: true,
 	}
 	desc := runstorepb.RunStore_ServiceDesc
 	var all []string

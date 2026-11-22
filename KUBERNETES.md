@@ -265,12 +265,12 @@ Every RunStore RPC carries a bearer token. The server accepts two kinds:
   always read-only. The Job spec itself holds no secret. The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
   and reads the run from the Pod's `agentloop.io/loop` and `agentloop.io/issue`
   labels. Such a caller may only:
-  - read its prompt and acpx-config, write its output and stderr, and save and
-    restore its session snapshot, all for its own loop and issue;
+  - read its prompt and acpx-config, write its output and stderr, read its
+    output back, record the agent that finally ran in its acpx-config, and
+    save and restore its session snapshot, all for its own loop and issue;
   - pull and push the agent credential (until #1540 step 3).
 
-  It may not stage prompts or config, read results, or touch another issue's
-  or loop's run. Every message of a stream is checked, not only the first.
+  It may not stage a prompt, or touch another issue's or loop's run. Every message of a stream is checked, not only the first.
   Workers on Liqo virtual nodes get the same token: Liqo requests it from the
   local API server for the local Pod.
 
