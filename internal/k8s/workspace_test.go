@@ -245,22 +245,18 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	containers := spec["containers"].([]any)
 	c0 := containers[0].(map[string]any)
 	var initContainers []any
+	var cloneInit map[string]any
 	for _, raw := range spec["initContainers"].([]any) {
 		ic := raw.(map[string]any)
 		switch ic["name"] {
 		case "envbuilder-docker-config":
 			continue // layer-cache credential: worker only
 		case "clone-repo":
-			delete(ic, "env") // RunStore endpoint + token: worker only
-			if ef, ok := ic["envFrom"].([]any); ok {
-				var kept []any
-				for _, r := range ef {
-					if r.(map[string]any)["secretRef"] == nil {
-						kept = append(kept, r)
-					}
-				}
-				ic["envFrom"] = kept
-			}
+			// Its env and envFrom are the worker container's forge
+			// credentials (shareCloneCredentials), set from c0 below.
+			delete(ic, "env")
+			delete(ic, "envFrom")
+			cloneInit = ic
 		}
 		initContainers = append(initContainers, ic)
 	}
@@ -322,6 +318,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 		envFrom = append(envFrom, raw)
 	}
 	c0["envFrom"] = envFrom
+	if cloneInit != nil {
+		shareCloneCredentials(spec)
+	}
 	for _, raw := range spec["volumes"].([]any) {
 		if sec, ok := raw.(map[string]any)["secret"].(map[string]any); ok {
 			sec["secretName"] = asWorkspaceLevel(sec["secretName"].(string))

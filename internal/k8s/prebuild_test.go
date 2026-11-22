@@ -100,8 +100,8 @@ func TestDevcontainerPrebuiltImageSkipsBuild(t *testing.T) {
 }
 
 // TestPrebuildJobShape: the prebuild Pod builds and pushes in its only
-// container, under the envbuilder-build guard, carries no agent credentials, and only its
-// clone init container gets the RunStore token.
+// container, under the envbuilder-build guard, and carries no agent
+// credentials, not even on its clone init container.
 func TestPrebuildJobShape(t *testing.T) {
 	d := &JobDispatcher{
 		Namespace: "agentloop", LoopName: "acme", Template: workspaceTestTemplate(),
@@ -122,7 +122,11 @@ func TestPrebuildJobShape(t *testing.T) {
 	if spec["automountServiceAccountToken"] != false {
 		t.Errorf("automountServiceAccountToken = %v, want false: repo code runs in this Pod", spec["automountServiceAccountToken"])
 	}
-	cloneCmd, _ := json.Marshal(containerByName(t, spec, "initContainers", "clone-repo")["command"])
+	clone := containerByName(t, spec, "initContainers", "clone-repo")
+	if b, _ := json.Marshal(clone); strings.Contains(string(b), "secretRef") || strings.Contains(string(b), "secretKeyRef") {
+		t.Errorf("prebuild clone-repo gets a Secret: %s", b)
+	}
+	cloneCmd, _ := json.Marshal(clone["command"])
 	if !strings.Contains(string(cloneCmd), "checkout -q --detach '"+ref.Commit+"'") {
 		t.Errorf("clone-repo does not check out the keyed commit: %s", cloneCmd)
 	}
@@ -175,7 +179,7 @@ func TestPrebuildJobShape(t *testing.T) {
 		t.Fatalf("init containers %v: want %s after clone-repo", inits, sshdInitContainer)
 	}
 	sshd := inits[sshdAt].(map[string]any)
-	clone := inits[cloneAt].(map[string]any)
+	clone = inits[cloneAt].(map[string]any)
 	wantSSHD := []string{"/agentloop-bin/agentloop", devcontainersshd.Command, workspaceCloneDir}
 	if got := stringSlice(sshd["command"]); !slices.Equal(got, wantSSHD) {
 		t.Errorf("%s command = %q, want %q", sshdInitContainer, got, wantSSHD)

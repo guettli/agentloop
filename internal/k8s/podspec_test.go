@@ -234,3 +234,123 @@ func TestStartWarnsUndeliveredFileSecretsInDevcontainerModeOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestDevcontainerCloneRepoGetsForgeToken: clone-repo's git credential helper
+// reads the forge token from its environment, so a devcontainer worker must
+// hand it the worker container's token (a template GITHUB_TOKEN secretKeyRef,
+// the production shape) and "-env" Secrets, or a private repo cannot be
+// cloned. Other worker env stays off clone-repo.
+func TestDevcontainerCloneRepoGetsForgeToken(t *testing.T) {
+	tokenRef := map[string]any{"name": "GITHUB_TOKEN", "valueFrom": map[string]any{
+		"secretKeyRef": map[string]any{"name": "agentloop-secrets", "key": "GITHUB_TOKEN"},
+	}}
+	tmpl := PodSpec{
+		"restartPolicy": "Never",
+		"containers": []any{map[string]any{
+			"name":  "worker",
+			"image": "img:1",
+			"env": []any{
+				tokenRef,
+				map[string]any{"name": "OTHER", "value": "x"},
+			},
+		}},
+	}
+	in := workerPodInput{
+		podEnv: podEnv{
+			Template:            tmpl,
+			LoopName:            "acme",
+			AgentloopBinary:     "/usr/local/bin/agentloop",
+			Devcontainer:        true,
+			WorkerImage:         "ghcr.io/acme/dev:1",
+			EnvbuilderImage:     DefaultEnvbuilderImage,
+			EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
+			GRPC:                &GRPCWorkerConfig{RepoURL: "https://forge/acme.git", HeadBranch: "main", Endpoint: "rs:9090", CredentialHelper: "!/usr/local/bin/agentloop git-credential"},
+		},
+		Issue:             agent.Issue{Number: 42},
+		Spec:              agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s", CloneDir: "/data/agentloop/acme/issues/42"},
+		RunStoreTokenSecs: 3600,
+	}
+	spec, err := buildWorkerPodSpec(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := containerByName(t, spec, "initContainers", "clone-repo")
+	env, _ := json.Marshal(clone["env"])
+	if want, _ := json.Marshal([]any{tokenRef}); !bytes.Equal(env, want) {
+		t.Errorf("clone-repo env = %s, want only the forge token %s", env, want)
+	}
+	c0 := spec["containers"].([]any)[0].(map[string]any)
+	gotFrom, _ := json.Marshal(clone["envFrom"])
+	wantFrom, _ := json.Marshal(c0["envFrom"])
+	if len(c0["envFrom"].([]any)) == 0 || !bytes.Equal(gotFrom, wantFrom) {
+		t.Errorf("clone-repo envFrom = %s, want the worker's %s", gotFrom, wantFrom)
+	}
+}
+
+// TestShareCloneCredentialsWithoutCloneRepo: a Pod without clone-repo (plain
+// mode, where the worker clones itself) is left as it is.
+func TestShareCloneCredentialsWithoutCloneRepo(t *testing.T) {
+	spec := PodSpec{
+		"initContainers": []any{map[string]any{"name": "prep"}},
+		"containers": []any{map[string]any{"name": "worker", "env": []any{
+			map[string]any{"name": "GITHUB_TOKEN", "value": "t"},
+		}, "envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "s"}}}}},
+	}
+	shareCloneCredentials(spec)
+	if prep := spec["initContainers"].([]any)[0].(map[string]any); len(prep) != 1 {
+		t.Errorf("prep init container changed: %v", prep)
+	}
+}
+
+// TestWorkspaceCloneRepoGetsNoTemplateForgeToken: a workspace drops the
+// template's Secrets (workspaceEnv) before clone-repo copies the worker
+// container's credentials, so the agents' GITHUB_TOKEN never reaches a
+// developer's workspace through clone-repo.
+func TestWorkspaceCloneRepoGetsNoTemplateForgeToken(t *testing.T) {
+	env := podEnv{
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers": []any{map[string]any{"name": "worker", "image": "img:1", "env": []any{
+				map[string]any{"name": "GITHUB_TOKEN", "valueFrom": map[string]any{
+					"secretKeyRef": map[string]any{"name": "agentloop-secrets", "key": "GITHUB_TOKEN"},
+				}},
+			}}},
+		},
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Devcontainer:    true,
+		WorkerImage:     "ghcr.io/acme/dev:1",
+		EnvbuilderImage: DefaultEnvbuilderImage,
+		GRPC:            &GRPCWorkerConfig{RepoURL: "https://forge/acme.git", HeadBranch: "main", Endpoint: "rs:9090"},
+	}
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(spec); bytes.Contains(b, []byte("agentloop-secrets")) {
+		t.Errorf("workspace references the template's agentloop-secrets: %s", b)
+	}
+	clone := containerByName(t, spec, "initContainers", "clone-repo")
+	if from, _ := json.Marshal(clone["envFrom"]); !bytes.Contains(from, []byte("agentloop-workspace-env")) {
+		t.Errorf("clone-repo envFrom = %s, want the workspace's own -env Secrets", from)
+	}
+}
+
+// TestCloneEnvIndexes: clone-repo gets the forge-token entries and whatever
+// they interpolate via $(NAME), transitively and in the worker's order, and
+// nothing else.
+func TestCloneEnvIndexes(t *testing.T) {
+	env := []any{
+		map[string]any{"name": "PAT_PART", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "s", "key": "k"}}},
+		map[string]any{"name": "GH_PAT", "value": "ghp_$(PAT_PART)"},
+		map[string]any{"name": "OTHER", "value": "x"},
+		map[string]any{"name": "GITHUB_TOKEN", "value": "$(GH_PAT)"},
+		map[string]any{"name": "UNRELATED", "value": "$(OTHER)"},
+	}
+	if got, want := cloneEnvIndexes(env), []int{0, 1, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("cloneEnvIndexes = %v, want %v", got, want)
+	}
+	if got := cloneEnvIndexes([]any{map[string]any{"name": "OTHER", "value": "x"}}); len(got) != 0 {
+		t.Errorf("no token: cloneEnvIndexes = %v, want none", got)
+	}
+}

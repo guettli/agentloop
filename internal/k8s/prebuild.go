@@ -640,8 +640,10 @@ func (p *Prebuilds) registryFor(ctx context.Context, d *JobDispatcher) (*registr
 // image at ref.Commit. Its Pod is the loop's devcontainer worker Pod with the
 // agent's credentials taken out, as for an IDE workspace: no template
 // Secrets, no host access, no convention Secrets, no ServiceAccount token. It
-// keeps the layer cache, since pushing is its purpose, and only its clone init
-// container gets the RunStore token, to clone a private repo.
+// keeps the layer cache, since pushing is its purpose. Its clone init container
+// gets no forge token either (shareCloneCredentials finds none on the
+// credential-free build container), so a private repo's prebuild cannot clone
+// and fails; workers then keep building with envbuilder.
 //
 // Repo code runs in it (Dockerfile RUN steps, lifecycle scripts), as in every
 // devcontainer worker, with the cache credential on /data. A lifecycle script

@@ -94,3 +94,16 @@ func TestTokenSourceForDomain(t *testing.T) {
 		t.Fatalf("fallback source = %q, want FORGE_TOKEN", got)
 	}
 }
+
+func TestIsTokenEnvName(t *testing.T) {
+	for _, n := range []string{"GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", "GITEA_TOKEN", "BITBUCKET_TOKEN", "FORGE_TOKEN"} {
+		if !IsTokenEnvName(n) {
+			t.Errorf("IsTokenEnvName(%q) = false, want true", n)
+		}
+	}
+	for _, n := range []string{"GITHUB_ADMIN_TOKEN", "FORGE_ADMIN_TOKEN", "OPENROUTER_API_KEY", "PATH", ""} {
+		if IsTokenEnvName(n) {
+			t.Errorf("IsTokenEnvName(%q) = true, want false", n)
+		}
+	}
+}
