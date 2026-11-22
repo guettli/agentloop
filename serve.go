@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -170,7 +169,11 @@ func newServeCmd() *cobra.Command {
 			if declFile != "" {
 				bootstrapOpt = store.WithBootstrapTokenFile(time.Now(), declFile)
 			}
-			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName), bootstrapOpt)
+			webuiStore, err := openWebUIStore(resolvedData, repoStore, bootstrapOpt)
+			if err != nil {
+				return fmt.Errorf("serve: %w", err)
+			}
+			go runWebUICleanup(cmd.Context(), webuiStore)
 			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
 				return fmt.Errorf("bootstrap tokens: %w", err)
 			}

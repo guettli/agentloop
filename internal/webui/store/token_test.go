@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +117,7 @@ func TestLookupTokenThrottlesLastUsedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	mtime := func() time.Time {
-		info, err := os.Stat(s.tokenPath(tok.ID))
+		info, err := os.Stat(filepath.Join(s.Dir(), kindTokens, tok.ID+".json"))
 		if err != nil {
 			t.Fatal(err)
 		}

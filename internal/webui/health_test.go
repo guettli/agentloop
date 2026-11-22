@@ -1,9 +1,9 @@
 package webui
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -27,8 +27,7 @@ func TestLivezIsAlwaysOK(t *testing.T) {
 // daemon still takes webhooks, runs ticks and dispatches agents. Failing here
 // would pull the webhook receiver out of the Service over a broken trace page.
 func TestReadyzIgnoresOTelStore(t *testing.T) {
-	dir := t.TempDir()
-	s := &Server{cfg: Config{Store: store.New(dir), OTelStore: nil}}
+	s := &Server{cfg: Config{Store: newTestStore(), OTelStore: nil}}
 
 	rec := httptest.NewRecorder()
 	s.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
@@ -39,18 +38,14 @@ func TestReadyzIgnoresOTelStore(t *testing.T) {
 }
 
 func TestReadyzFailsWhenPasskeyStoreIsGone(t *testing.T) {
-	dir := t.TempDir()
-	st := store.New(dir)
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatalf("remove store dir: %v", err)
-	}
-
-	s := &Server{cfg: Config{Store: st}}
+	b := newMemBackend()
+	b.pingErr = errors.New("config db unavailable")
+	s := &Server{cfg: Config{Store: store.NewWithBackend(b)}}
 
 	rec := httptest.NewRecorder()
 	s.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 
 	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("readyz = %d with the store dir deleted, want 503", rec.Code)
+		t.Fatalf("readyz = %d with the store dir deleted, want 503 when the store backend fails", rec.Code)
 	}
 }

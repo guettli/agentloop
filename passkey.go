@@ -6,10 +6,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -21,7 +21,7 @@ import (
 // The --repo-data flag is declared on the parent as a persistent flag so
 // every child subcommand inherits it with a single declaration.
 func newPasskeyCmd() *cobra.Command {
-	var dataDir string
+	var dataDir, configDB string
 	cmd := &cobra.Command{
 		Use:           "passkey",
 		Short:         "Manage Web UI passkey registrations",
@@ -33,16 +33,32 @@ func newPasskeyCmd() *cobra.Command {
 		},
 	}
 	cmd.PersistentFlags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.PersistentFlags().StringVar(&configDB, "config-db", "", "path to the config SQLite database, which holds the Web UI store; default: "+configDBFlagHelp)
 
 	// passkeyStore resolves the credential store from the inherited flags.
 	// Each child re-reads them via the closure so a child's RunE sees the
-	// values the user actually passed (after cobra parsed them).
-	passkeyStore := func() (*store.Store, error) {
+	// values the user actually passed (after cobra parsed them). The store
+	// lives in the config DB (agentloop#1516 C3), safe to open next to a
+	// running daemon (WAL). The caller must call the returned close func.
+	passkeyStore := func() (*store.Store, func(), error) {
 		resolvedData, err := resolveDataDir(dataDir)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return store.New(filepath.Join(resolvedData, webuiStoreDirName)), nil
+		dbPath, err := resolveConfigDBPath(configDB)
+		if err != nil {
+			return nil, nil, err
+		}
+		db, err := configdb.Open(dbPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("passkey: open --config-db %q: %w", dbPath, err)
+		}
+		s, err := openWebUIStore(resolvedData, db)
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		return s, func() { _ = db.Close() }, nil
 	}
 
 	cmd.AddCommand(
@@ -53,10 +69,11 @@ func newPasskeyCmd() *cobra.Command {
 			SilenceUsage:  true,
 			SilenceErrors: true,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				s, err := passkeyStore()
+				s, done, err := passkeyStore()
 				if err != nil {
 					return err
 				}
+				defer done()
 				return passkeyList(os.Stdout, s)
 			},
 		},
@@ -67,10 +84,11 @@ func newPasskeyCmd() *cobra.Command {
 			SilenceUsage:  true,
 			SilenceErrors: true,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				s, err := passkeyStore()
+				s, done, err := passkeyStore()
 				if err != nil {
 					return err
 				}
+				defer done()
 				return passkeyApprove(os.Stdout, s, args[0])
 			},
 		},
@@ -81,10 +99,11 @@ func newPasskeyCmd() *cobra.Command {
 			SilenceUsage:  true,
 			SilenceErrors: true,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				s, err := passkeyStore()
+				s, done, err := passkeyStore()
 				if err != nil {
 					return err
 				}
+				defer done()
 				return passkeyReject(os.Stdout, s, args[0])
 			},
 		},
@@ -95,10 +114,11 @@ func newPasskeyCmd() *cobra.Command {
 			SilenceUsage:  true,
 			SilenceErrors: true,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				s, err := passkeyStore()
+				s, done, err := passkeyStore()
 				if err != nil {
 					return err
 				}
+				defer done()
 				return passkeyDelete(os.Stdout, s, args[0])
 			},
 		},
@@ -191,7 +211,7 @@ func passkeyDelete(w io.Writer, s *store.Store, name string) error {
 	} else if !ok {
 		return fmt.Errorf("no approved user %q", name)
 	}
-	if err := os.Remove(filepath.Join(s.Dir(), "users", name+".json")); err != nil {
+	if err := s.DeleteUser(name); err != nil {
 		return err
 	}
 	_, err := fmt.Fprintf(w, "deleted user %s\n", name)

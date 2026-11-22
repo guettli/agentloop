@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -21,7 +22,16 @@ func runPasskey(args []string) error {
 func newPasskeyStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
 	dataDir := t.TempDir()
-	return store.New(filepath.Join(dataDir, webuiStoreDirName)), dataDir
+	db, err := configdb.Open(filepath.Join(dataDir, "config.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	s, err := openWebUIStore(dataDir, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, dataDir
 }
 
 func TestPasskeyListEmpty(t *testing.T) {

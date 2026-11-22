@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -80,10 +79,6 @@ type sshKeyFile struct {
 	Keys []SSHKey `json:"keys"`
 }
 
-func (s *Store) sshKeysPath(username string) string {
-	return filepath.Join(s.dir, "ssh-keys", username+".json")
-}
-
 // ListSSHKeys returns username's keys, oldest first.
 func (s *Store) ListSSHKeys(username string) ([]SSHKey, error) {
 	if err := ValidateUsername(username); err != nil {
@@ -92,7 +87,7 @@ func (s *Store) ListSSHKeys(username string) ([]SSHKey, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var f sshKeyFile
-	if _, err := readJSON(s.sshKeysPath(username), &f); err != nil {
+	if _, err := s.getJSON(kindSSHKeys, username, &f); err != nil {
 		return nil, err
 	}
 	return f.Keys, nil
@@ -105,9 +100,8 @@ func (s *Store) AddSSHKey(username string, key SSHKey) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := s.sshKeysPath(username)
 	var f sshKeyFile
-	if _, err := readJSON(path, &f); err != nil {
+	if _, err := s.getJSON(kindSSHKeys, username, &f); err != nil {
 		return err
 	}
 	for _, k := range f.Keys {
@@ -119,7 +113,7 @@ func (s *Store) AddSSHKey(username string, key SSHKey) error {
 		return ErrTooManySSHKeys
 	}
 	f.Keys = append(f.Keys, key)
-	return writeJSON(path, &f)
+	return s.putJSON(kindSSHKeys, username, &f)
 }
 
 // DeleteSSHKey removes username's key with id and reports whether there was
@@ -130,9 +124,8 @@ func (s *Store) DeleteSSHKey(username, id string) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := s.sshKeysPath(username)
 	var f sshKeyFile
-	if _, err := readJSON(path, &f); err != nil {
+	if _, err := s.getJSON(kindSSHKeys, username, &f); err != nil {
 		return false, err
 	}
 	kept := f.Keys[:0]
@@ -145,5 +138,5 @@ func (s *Store) DeleteSSHKey(username, id string) (bool, error) {
 		return false, nil
 	}
 	f.Keys = kept
-	return true, writeJSON(path, &f)
+	return true, s.putJSON(kindSSHKeys, username, &f)
 }
