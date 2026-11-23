@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/guettli/agentloop/internal/runstore"
@@ -27,6 +28,45 @@ func isMirrored(name string) bool { return slices.Contains(mirroredFiles, name) 
 // fresh volume: RestoreMissing restores only then, like Litestream's
 // restore -if-db-not-exists, and PruneDeleted refuses to run without it.
 const RestoredMarker = ".rundb-restored"
+
+// UnmirroredMarker is written into the data directory when the daemon starts
+// without the run database (it was unreachable): what that process writes
+// stays on the volume only. The next Backfill then runs again, even after its
+// one-time pass, and removes the marker when done.
+const UnmirroredMarker = ".rundb-unmirrored"
+
+// MarkUnmirrored writes UnmirroredMarker into base, keeping an existing one
+// (its time is when mirroring stopped first).
+func MarkUnmirrored(base string) error {
+	f, err := os.OpenFile(filepath.Join(base, UnmirroredMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(time.Now().UTC().Format(time.RFC3339) + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// HasRunTrees reports whether base already holds loop run trees
+// (<loop>/issues or <loop>/chat-runs): a volume in use, even if it predates
+// the RestoredMarker. Only a volume without them is fresh.
+func HasRunTrees(base string) (bool, error) {
+	for _, pattern := range []string{"*/issues", "*/" + runstore.ChatRunsDirName} {
+		m, err := filepath.Glob(filepath.Join(base, pattern))
+		if err != nil {
+			return false, err
+		}
+		if len(m) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // RestoreMissing restores the stored run files onto a fresh volume: when base
 // has no RestoredMarker it writes every stored file that is missing under base
@@ -108,7 +148,8 @@ const backfillMarker = "backfill-v1"
 
 // Backfill copies the run files under base that predate the mirror into the
 // database, once: it records a marker when it finished and does nothing on
-// later calls. Files changed at or after before (the process start) are
+// later calls, unless the volume carries UnmirroredMarker (a process ran
+// without the database), which it removes once it caught up. Files changed at or after before (the process start) are
 // skipped: those are this process's own writes, which the mirror copies. A
 // file that already has a copy is never replaced, so a live copy always wins.
 // Files that vanish while it walks (runs pruned meanwhile) are skipped, and an
@@ -118,7 +159,10 @@ func (d *DB) Backfill(ctx context.Context, base string, before time.Time) (copie
 	if err := d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rundb_state WHERE key = $1)`, backfillMarker).Scan(&done); err != nil {
 		return 0, fmt.Errorf("rundb: backfill: %w", err)
 	}
-	if done {
+	unmirrored := filepath.Join(base, UnmirroredMarker)
+	_, statErr := os.Stat(unmirrored)
+	catchUp := statErr == nil
+	if done && !catchUp {
 		return 0, nil
 	}
 	walkErr := filepath.WalkDir(base, func(p string, e fs.DirEntry, err error) error {
@@ -176,6 +220,11 @@ func (d *DB) Backfill(ctx context.Context, base string, before time.Time) (copie
 		backfillMarker, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return copied, fmt.Errorf("rundb: backfill: %w", err)
 	}
+	if catchUp {
+		if err := os.Remove(unmirrored); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return copied, fmt.Errorf("rundb: backfill: %w", err)
+		}
+	}
 	return copied, nil
 }
 
@@ -207,7 +256,7 @@ func (d *DB) PruneDeleted(ctx context.Context, base string) (pruned int, err err
 		return 0, fmt.Errorf("rundb: prune: %w", err)
 	}
 	var all int
-	var gone []string
+	var gone, loopGone []string
 	for rows.Next() {
 		var dir string
 		var quiet bool
@@ -219,9 +268,17 @@ func (d *DB) PruneDeleted(ctx context.Context, base string) (pruned int, err err
 		if !quiet || validKey(dir, runstore.PromptFile) != nil {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(base, filepath.FromSlash(dir))); errors.Is(err, fs.ErrNotExist) {
-			gone = append(gone, dir)
+		if _, err := os.Stat(filepath.Join(base, filepath.FromSlash(dir))); !errors.Is(err, fs.ErrNotExist) {
+			continue
 		}
+		// A whole loop tree removed (a repo taken out of AgentLoop) is
+		// deliberate and does not count toward the lost-volume guard.
+		loop, _, _ := strings.Cut(dir, "/")
+		if _, err := os.Stat(filepath.Join(base, loop)); errors.Is(err, fs.ErrNotExist) {
+			loopGone = append(loopGone, dir)
+			continue
+		}
+		gone = append(gone, dir)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -231,7 +288,13 @@ func (d *DB) PruneDeleted(ctx context.Context, base string) (pruned int, err err
 		return 0, fmt.Errorf("rundb: prune: %d of %d stored run dirs are missing from %s; that looks like a lost volume, not pruning; refusing",
 			len(gone), all, base)
 	}
-	for _, dir := range gone {
+	// Chunks of generations that are no head (a stale writer's last flush
+	// that raced a newer copy) are never read; drop them.
+	if _, err := exec(ctx, d.pool, `DELETE FROM run_file f WHERE NOT EXISTS (
+		SELECT 1 FROM run_file_head h WHERE h.dir = f.dir AND h.name = f.name AND h.gen = f.gen)`); err != nil {
+		return 0, fmt.Errorf("rundb: prune orphaned chunks: %w", err)
+	}
+	for _, dir := range append(gone, loopGone...) {
 		if err := d.dropDir(ctx, dir); err != nil {
 			return pruned, err
 		}

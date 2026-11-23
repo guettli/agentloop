@@ -29,10 +29,11 @@ const runDBPruneInterval = time.Hour
 // drops the copies of pruned run dirs (hourly). The returned func stops that
 // and closes the database.
 //
-// An unreachable database is fatal only on a fresh volume, where the restore
-// is the point. On a volume that holds its run files the daemon starts without
-// the copy and says so at error level: a database outage must not keep the
-// whole fleet from restarting.
+// An unreachable database is fatal only on a fresh volume (freshVolume), where
+// the restore is the point. On a volume in use the daemon starts without the
+// copy, says so at error level and marks the volume, so the next start with
+// the database backfills what this process wrote: a database outage must not
+// keep the whole fleet from restarting.
 func openRunDB(ctx context.Context, dsn, dataDir string) (runstore.RunStore, func(), error) {
 	if dsn == "" {
 		slog.Info("no run database configured; run files live on the data volume only",
@@ -42,10 +43,18 @@ func openRunDB(ctx context.Context, dsn, dataDir string) (runstore.RunStore, fun
 	start := time.Now()
 	db, err := rundb.Open(ctx, dsn)
 	if err != nil {
-		if _, statErr := os.Stat(filepath.Join(dataDir, rundb.RestoredMarker)); errors.Is(statErr, fs.ErrNotExist) {
+		fresh, freshErr := freshVolume(dataDir)
+		if freshErr != nil {
+			return nil, nil, fmt.Errorf("daemon: run database: %w (and checking the data volume: %w)", err, freshErr)
+		}
+		if fresh {
 			return nil, nil, fmt.Errorf("daemon: run database (needed to restore the run files onto this fresh volume): %w", err)
 		}
-		slog.Error("run database unreachable; starting WITHOUT the durable copy of run files, only the volume has them",
+		// The next start with the database copies what this process writes.
+		if markErr := rundb.MarkUnmirrored(dataDir); markErr != nil {
+			return nil, nil, fmt.Errorf("daemon: run database: %w (and marking the volume unmirrored: %w)", err, markErr)
+		}
+		slog.Error("run database unreachable; starting WITHOUT the durable copy of run files, only the volume has them until the next start with the database",
 			"component", "rundb", "err", err)
 		return runstore.FS{}, func() {}, nil
 	}
@@ -68,6 +77,19 @@ func openRunDB(ctx context.Context, dsn, dataDir string) (runstore.RunStore, fun
 		<-done
 		db.Close()
 	}, nil
+}
+
+// freshVolume reports whether dataDir is a fresh volume: no RestoredMarker and
+// no loop run trees. A volume in use from before the run database (no marker
+// yet, but run trees) is not fresh.
+func freshVolume(dataDir string) (bool, error) {
+	if _, err := os.Stat(filepath.Join(dataDir, rundb.RestoredMarker)); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	trees, err := rundb.HasRunTrees(dataDir)
+	return !trees, err
 }
 
 // runDBMaintenance backfills once, then prunes every runDBPruneInterval until

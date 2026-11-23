@@ -98,13 +98,39 @@ func TestStreamRoundTripAndReplay(t *testing.T) {
 	}
 }
 
-// The old stream of a reconnect may still flush after the new one started; it
-// must not touch the new copy (agentloop#1579 review).
+// headGen returns the committed head generation of dir/name (0 if none).
+func headGen(t *testing.T, d *DB, dir, name string) int64 {
+	t.Helper()
+	var gen int64
+	err := d.pool.QueryRow(context.Background(), `SELECT coalesce(max(gen), 0) FROM run_file_head WHERE dir = $1 AND name = $2`, dir, name).Scan(&gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gen
+}
+
+func waitHead(t *testing.T, d *DB, dir, name string, after int64) int64 {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if g := headGen(t, d, dir, name); g > after {
+			return g
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no head for %s/%s", dir, name)
+	return 0
+}
+
+// The old stream of a reconnect may still flush after the new one started
+// (its head already committed); it must not touch the new copy.
 func TestStaleStreamCannotCorruptNewerCopy(t *testing.T) {
 	d, _ := newTestDB(t)
 	old := newStream(t, d, "stderr")
 	_, _ = old.Write([]byte("old start\n"))
+	oldGen := waitHead(t, d, runDir, "stderr", 0)
 	fresh := newStream(t, d, "stderr")
+	waitHead(t, d, runDir, "stderr", oldGen)
 	_, _ = fresh.Write([]byte("new copy\n"))
 	_, _ = old.Write(bytes.Repeat([]byte("x"), 2*flushBytes)) // would flush now
 	_ = old.Close()
@@ -112,8 +138,80 @@ func TestStaleStreamCannotCorruptNewerCopy(t *testing.T) {
 	old.wait()
 	fresh.wait()
 	if got, _ := d.readFile(t, runDir, "stderr"); string(got) != "new copy\n" {
+		t.Fatalf("got %d bytes, want the new copy", len(got))
+	}
+}
+
+// With the pool exhausted, the older of two streams may reach the database
+// after the newer one: the newer copy must still win (agentloop#1579 review 2).
+func TestNewerStreamWinsWhenOlderStartsLate(t *testing.T) {
+	d, _ := newTestDB(t)
+	ctx := context.Background()
+	for i := range 10 {
+		var held []interface{ Release() }
+		for range maxConns {
+			c, err := d.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, c)
+		}
+		old := newStream(t, d, "output.json")
+		time.Sleep(5 * time.Millisecond)
+		fresh := newStream(t, d, "output.json")
+		want := fmt.Sprintf("fresh %d", i)
+		_, _ = fresh.Write([]byte(want))
+		_ = old.Close()
+		_ = fresh.Close()
+		for _, c := range held {
+			c.Release()
+		}
+		old.wait()
+		fresh.wait()
+		if got, _ := d.readFile(t, runDir, "output.json"); string(got) != want {
+			t.Fatalf("iteration %d: got %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestAbortedStreamStaysIncomplete(t *testing.T) {
+	d, _ := newTestDB(t)
+	w := newStream(t, d, "output.json")
+	_, _ = w.Write([]byte("partial"))
+	w.Abort()
+	w.wait()
+	if got, _ := d.readFile(t, runDir, "output.json"); string(got) != "partial" {
 		t.Fatalf("got %q", got)
 	}
+	if d.complete(t, runDir, "output.json") {
+		t.Fatal("an aborted stream must stay incomplete")
+	}
+}
+
+// Close lets open streams store what they hold, marks them incomplete, and
+// starts nothing new afterwards.
+func TestCloseFlushesOpenStreams(t *testing.T) {
+	d, dsn := newTestDB(t)
+	w := newStream(t, d, "stderr")
+	_, _ = w.Write([]byte("before shutdown"))
+	d.Close()
+	w.wait()
+	d2, err := Open(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	if got, _ := d2.readFile(t, runDir, "stderr"); string(got) != "before shutdown" {
+		t.Fatalf("got %q", got)
+	}
+	if d2.complete(t, runDir, "stderr") {
+		t.Fatal("a stream cut by shutdown must stay incomplete")
+	}
+	// After Close nothing new is started, and nothing blocks or panics.
+	d.PutFile(runDir, "prompt.md", []byte("late"))
+	late := d.NewWriter(runDir, "acpx-config")
+	_, _ = late.Write([]byte("late"))
+	_ = late.Close()
 }
 
 func TestEmptyStreamIsAnEmptyFile(t *testing.T) {
@@ -340,3 +438,79 @@ func TestPruneDeleted(t *testing.T) {
 }
 
 var _ io.WriteCloser = (*streamWriter)(nil)
+
+// After a start without the database, the next Backfill runs again although
+// its one-time pass is done, and clears the marker.
+func TestBackfillCatchesUpAfterUnmirroredStart(t *testing.T) {
+	d, _ := newTestDB(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	if _, err := d.Backfill(ctx, base, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(base, runDir, "output.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("written while unmirrored"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkUnmirrored(base); err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.Backfill(ctx, base, time.Now().Add(time.Second))
+	if err != nil || n != 1 {
+		t.Fatalf("catch-up backfill: %d, %v; want 1", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, UnmirroredMarker)); err == nil {
+		t.Fatal("the unmirrored marker must be removed after the catch-up")
+	}
+}
+
+func TestPruneDropsRemovedLoopsAndOrphans(t *testing.T) {
+	d, _ := newTestDB(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, RestoredMarker), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A whole loop removed: more than the guard allows, but deliberate.
+	for i := range pruneMinRefuse + 5 {
+		put(t, d, fmt.Sprintf("gone-loop/issues/%d.meta/run-x", i), "prompt.md", "p")
+	}
+	put(t, d, runDir, "prompt.md", "kept")
+	if err := os.MkdirAll(filepath.Join(base, runDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An orphaned chunk of a generation that is no head.
+	if _, err := d.pool.Exec(ctx, `INSERT INTO run_file (dir, name, gen, seq, data) VALUES ($1, 'prompt.md', 999999, 5, 'stale')`, runDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE run_file_head SET updated_at = now() - interval '2 hours'`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.PruneDeleted(ctx, base)
+	if err != nil || n != pruneMinRefuse+5 {
+		t.Fatalf("pruned %d, %v; want %d", n, err, pruneMinRefuse+5)
+	}
+	var orphans int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM run_file WHERE gen = 999999`).Scan(&orphans); err != nil || orphans != 0 {
+		t.Fatalf("orphaned chunks left: %d, %v", orphans, err)
+	}
+	if got, _ := d.readFile(t, runDir, "prompt.md"); string(got) != "kept" {
+		t.Fatalf("kept dir: %q", got)
+	}
+}
+
+func TestHasRunTrees(t *testing.T) {
+	base := t.TempDir()
+	if has, err := HasRunTrees(base); err != nil || has {
+		t.Fatalf("empty dir: %v, %v", has, err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "loop", "issues"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasRunTrees(base); err != nil || !has {
+		t.Fatalf("with a run tree: %v, %v", has, err)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // The mirror side: DB implements runstore.Mirror. Neither PutFile nor a
@@ -16,9 +18,9 @@ import (
 // or the agent behind it. A copy the mirror cannot keep up with is given up
 // (its head stays incomplete) and the failure is logged.
 
-// Stream flushing: a buffered stream becomes a chunk row at flushBytes, or
-// flushInterval after its oldest unflushed byte (a ticker, so a quiet stream's
-// tail does not sit in memory). Bigger chunks compress better.
+// Stream flushing: a buffered stream becomes a chunk row at flushBytes, or at
+// the next flushInterval tick (so a quiet stream's tail does not sit in
+// memory). Bigger chunks compress better.
 const (
 	flushBytes    = 256 << 10
 	flushInterval = 2 * time.Second
@@ -28,22 +30,26 @@ const (
 // before the mirror gives the copy up.
 const streamQueueBytes = 16 << 20
 
-// maxPutBytes bounds one PutFile held in memory (a session snapshot).
-const maxPutBytes = 256 << 20
+// closeWait bounds how long Close waits for the background copies to finish
+// their last flush, and then for the pool to close.
+const closeWait = 5 * time.Second
 
-// closeWait bounds how long Close of the DB waits for pending copies.
-const closeWait = 15 * time.Second
-
-// claim records that a new copy of key was started. Only the newest claim may
-// write: an older writer that is still running stops at its next step, so two
-// copies of the same file never interleave and an older one can never replace
-// a newer one. It is per process, which is enough: one leader writes.
-func (d *DB) claim(key string) uint64 {
+// claim records that a new copy of key was started and returns its token, or
+// ok=false once the DB is closing (then nothing more is started). Only the
+// newest claim may make its copy the head: the check runs inside the
+// transaction after the head row is locked (see setHeadIfLatest), so an older
+// writer can never replace a newer one. It is per process, which is enough:
+// one leader writes.
+func (d *DB) claim(key string) (tok uint64, ok bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.isClosing {
+		return 0, false
+	}
 	d.counter++
 	d.latest[key] = d.counter
-	return d.counter
+	d.wg.Add(1)
+	return d.counter, true
 }
 
 func (d *DB) isLatest(key string, tok uint64) bool {
@@ -52,15 +58,31 @@ func (d *DB) isLatest(key string, tok uint64) bool {
 	return d.latest[key] == tok
 }
 
+// release ends a claim's background work.
 func (d *DB) release(key string, tok uint64) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.latest[key] == tok {
 		delete(d.latest, key)
 	}
+	d.mu.Unlock()
+	d.wg.Done()
 }
 
 var errSuperseded = errors.New("a newer copy was started")
+
+// setHeadIfLatest makes gen the head of dir/name inside tx, then confirms the
+// claim is still the newest. The upsert holds the head row lock until commit,
+// so a newer writer's setHead waits for this transaction and then overwrites
+// it; an older writer that finds itself superseded here rolls back.
+func (d *DB) setHeadIfLatest(ctx context.Context, tx execer, dir, name string, gen int64, complete bool, latest func() bool) error {
+	if err := setHead(ctx, tx, dir, name, gen, complete); err != nil {
+		return err
+	}
+	if latest != nil && !latest() {
+		return errSuperseded
+	}
+	return nil
+}
 
 // PutFile stores data as the new copy of dir/name in the background.
 func (d *DB) PutFile(dir, name string, data []byte) {
@@ -68,17 +90,18 @@ func (d *DB) PutFile(dir, name string, data []byte) {
 		logger().Error("run file not copied to the run database", "dir", dir, "file", name, "err", err)
 		return
 	}
-	if len(data) > maxPutBytes {
+	if len(data) > runstore.MirrorMaxPutBytes {
 		logger().Error("run file too large to copy to the run database", "dir", dir, "file", name, "bytes", len(data))
 		return
 	}
 	key := dir + "/" + name
-	tok := d.claim(key)
-	d.wg.Add(1)
+	tok, ok := d.claim(key)
+	if !ok {
+		return
+	}
 	go func() {
-		defer d.wg.Done()
 		defer d.release(key, tok)
-		_, err := d.putFile(context.Background(), dir, name, bytes.NewReader(data), false,
+		_, err := d.putFile(d.ctx, dir, name, bytes.NewReader(data), false,
 			func() bool { return d.isLatest(key, tok) })
 		if errors.Is(err, errSuperseded) {
 			return
@@ -91,7 +114,7 @@ func (d *DB) PutFile(dir, name string, data []byte) {
 
 // NewWriter starts a new copy of dir/name, replacing the previous one (like
 // os.Create truncating a file), and returns a writer that appends to it. Its
-// Write and Close never block on the database and never fail.
+// Write, Close and Abort never block on the database and never fail.
 func (d *DB) NewWriter(dir, name string) io.WriteCloser {
 	w := &streamWriter{d: d, dir: dir, name: name, key: dir + "/" + name,
 		notify: make(chan struct{}, 1), done: make(chan struct{})}
@@ -100,8 +123,13 @@ func (d *DB) NewWriter(dir, name string) io.WriteCloser {
 		close(w.done)
 		return w
 	}
-	w.tok = d.claim(w.key)
-	d.wg.Add(1)
+	tok, ok := d.claim(w.key)
+	if !ok {
+		w.failed = true
+		close(w.done)
+		return w
+	}
+	w.tok = tok
 	go w.run()
 	return w
 }
@@ -117,6 +145,7 @@ type streamWriter struct {
 	mu      sync.Mutex
 	pending []byte
 	closed  bool
+	aborted bool
 	failed  bool
 
 	notify chan struct{}
@@ -160,29 +189,37 @@ func (w *streamWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Close ends the stream. The rest is stored in the background; Close does not
-// wait for it.
-func (w *streamWriter) Close() error {
+// Close ends the stream normally; the copy is then marked complete. The rest
+// is stored in the background; Close does not wait for it.
+func (w *streamWriter) Close() error { return w.end(false) }
+
+// Abort ends a stream that broke off (the worker's RPC failed): what arrived
+// is stored, but the copy stays marked incomplete.
+func (w *streamWriter) Abort() { _ = w.end(true) }
+
+func (w *streamWriter) end(aborted bool) error {
 	w.mu.Lock()
-	w.closed = true
+	if !w.closed {
+		w.closed = true
+		w.aborted = aborted
+	}
 	w.mu.Unlock()
 	w.poke()
 	return nil
 }
 
-// take returns what is pending and whether the stream is closed or failed.
-func (w *streamWriter) take() (p []byte, closed, failed bool) {
+// take returns what is pending and the stream's state.
+func (w *streamWriter) take() (p []byte, closed, aborted, failed bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	p, w.pending = w.pending, nil
-	return p, w.closed, w.failed
+	return p, w.closed, w.aborted, w.failed
 }
 
 func (w *streamWriter) run() {
-	defer w.d.wg.Done()
 	defer close(w.done)
 	defer w.d.release(w.key, w.tok)
-	ctx := context.Background()
+	ctx := w.d.ctx
 	gen, err := w.start(ctx)
 	if err != nil {
 		w.giveUp(err)
@@ -199,8 +236,7 @@ func (w *streamWriter) run() {
 		if !w.d.isLatest(w.key, w.tok) {
 			return errSuperseded
 		}
-		// Only into this generation, and only while it is still the head: a
-		// copy started meanwhile (by another process, say) wins.
+		// Only into this generation, and only while it is still the head.
 		tag, err := exec(ctx, w.d.pool, `INSERT INTO run_file (dir, name, gen, seq, data)
 			SELECT $1, $2, $3, $4, $5 WHERE EXISTS (
 				SELECT 1 FROM run_file_head WHERE dir = $1 AND name = $2 AND gen = $3)`,
@@ -216,22 +252,29 @@ func (w *streamWriter) run() {
 		return nil
 	}
 	for {
-		tick := false
+		tick, shutdown := false, false
 		select {
 		case <-w.notify:
 		case <-ticker.C:
 			tick = true
+		case <-w.d.closing:
+			shutdown = true
 		}
-		p, closed, failed := w.take()
+		p, closed, aborted, failed := w.take()
 		if failed {
 			return // the copy stays incomplete
 		}
 		buf = append(buf, p...)
-		if len(buf) >= flushBytes || (tick && len(buf) > 0) || closed {
+		// On shutdown this last flush runs on the DB's context, which Close
+		// cancels once it stops waiting (closeWait).
+		if len(buf) >= flushBytes || (tick && len(buf) > 0) || closed || shutdown {
 			if err := flush(); err != nil {
 				w.giveUp(err)
 				return
 			}
+		}
+		if shutdown || (closed && aborted) {
+			return // stored what arrived; the copy stays incomplete
 		}
 		if !closed {
 			continue
@@ -247,9 +290,6 @@ func (w *streamWriter) run() {
 // start makes a fresh generation the head of dir/name (incomplete), with an
 // empty chunk 0 so an empty stream reads back as an empty file.
 func (w *streamWriter) start(ctx context.Context) (int64, error) {
-	if !w.d.isLatest(w.key, w.tok) {
-		return 0, errSuperseded
-	}
 	tx, err := w.d.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -263,22 +303,47 @@ func (w *streamWriter) start(ctx context.Context) (int64, error) {
 		w.dir, w.name, gen); err != nil {
 		return 0, err
 	}
-	if err := setHead(ctx, tx, w.dir, w.name, gen, false); err != nil {
+	if err := w.d.setHeadIfLatest(ctx, tx, w.dir, w.name, gen, false,
+		func() bool { return w.d.isLatest(w.key, w.tok) }); err != nil {
 		return 0, err
 	}
 	return gen, tx.Commit(ctx)
 }
 
-// waitPending waits up to closeWait for background copies to finish.
-func (d *DB) waitPending() {
+// Close stops starting new copies, lets the running ones store what they hold
+// (bounded by closeWait), then closes the pool (bounded too). The RunStore keeps
+// serving while this runs; anything it writes from now on stays on the volume
+// only, which the next start's backfill picks up.
+func (d *DB) Close() {
+	d.mu.Lock()
+	if d.isClosing {
+		d.mu.Unlock()
+		return
+	}
+	d.isClosing = true
+	close(d.closing)
+	d.mu.Unlock()
+
+	if !waitTimeout(func() { d.wg.Wait() }, closeWait) {
+		logger().Warn("closing the run database with copies still pending", "wait", closeWait)
+	}
+	d.cancel()
+	if !waitTimeout(d.pool.Close, closeWait) {
+		logger().Warn("run database pool did not close in time", "wait", closeWait)
+	}
+}
+
+// waitTimeout runs fn and reports whether it returned within d.
+func waitTimeout(fn func(), d time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
-		d.wg.Wait()
+		fn()
 		close(done)
 	}()
 	select {
 	case <-done:
-	case <-time.After(closeWait):
-		logger().Warn("closing the run database with copies still pending", "wait", closeWait)
+		return true
+	case <-time.After(d):
+		return false
 	}
 }

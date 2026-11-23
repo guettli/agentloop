@@ -47,3 +47,23 @@ func TestOpenRunDBUnreachableOnRestoredVolumeStartsWithoutCopy(t *testing.T) {
 		t.Fatalf("got %T, want runstore.FS", rs)
 	}
 }
+
+// A volume in use from before the run database (run trees, no marker yet) is
+// not fresh: the first rollout must not depend on Postgres being up.
+func TestOpenRunDBUnreachableOnVolumeInUseStartsWithoutCopy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "loop", "issues", "7.meta"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rs, closeFn, err := openRunDB(context.Background(), unreachableDSN, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if _, ok := rs.(runstore.FS); !ok {
+		t.Fatalf("got %T, want runstore.FS", rs)
+	}
+	if _, err := os.Stat(filepath.Join(dir, rundb.UnmirroredMarker)); err != nil {
+		t.Fatalf("the volume must be marked unmirrored: %v", err)
+	}
+}

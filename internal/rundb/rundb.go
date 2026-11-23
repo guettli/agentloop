@@ -57,12 +57,17 @@ var schemaVersions = []int{1}
 type DB struct {
 	pool *pgxpool.Pool
 
-	// Background copies (mirror.go): the newest claim per file, and the
-	// goroutines Close waits for.
-	mu      sync.Mutex
-	counter uint64
-	latest  map[string]uint64
-	wg      sync.WaitGroup
+	// Background copies (mirror.go): the newest claim per file, the
+	// goroutines Close waits for, and the shutdown signal. ctx is what the
+	// background copies run on; Close cancels it.
+	mu        sync.Mutex
+	counter   uint64
+	latest    map[string]uint64
+	wg        sync.WaitGroup
+	isClosing bool
+	closing   chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 }
 
 // Open connects to dsn and brings the schema up to date, within openTimeout.
@@ -78,19 +83,14 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rundb: connect: %w", err)
 	}
-	d := &DB{pool: pool, latest: map[string]uint64{}}
+	bg, cancelBG := context.WithCancel(context.Background())
+	d := &DB{pool: pool, latest: map[string]uint64{}, closing: make(chan struct{}), ctx: bg, cancel: cancelBG}
 	if err := d.migrate(ctx); err != nil {
+		cancelBG()
 		pool.Close()
 		return nil, err
 	}
 	return d, nil
-}
-
-// Close waits (bounded) for pending background copies, then releases the
-// connection pool.
-func (d *DB) Close() {
-	d.waitPending()
-	d.pool.Close()
 }
 
 func (d *DB) migrate(ctx context.Context) error {
@@ -188,7 +188,7 @@ func setHead(ctx context.Context, q execer, dir, name string, gen int64, complet
 // visible only when complete. With ifAbsent it stores nothing and reports
 // false when dir/name already has a copy (or another writer is claiming it),
 // so the backfill can never overwrite a live copy. stillLatest, when set, is
-// asked before the copy becomes the head; false aborts with errSuperseded.
+// asked once the head row is locked; false rolls back with errSuperseded.
 func (d *DB) putFile(ctx context.Context, dir, name string, r io.Reader, ifAbsent bool, stillLatest func() bool) (bool, error) {
 	if err := validKey(dir, name); err != nil {
 		return false, err
@@ -230,10 +230,10 @@ func (d *DB) putFile(ctx context.Context, dir, name string, r io.Reader, ifAbsen
 			return false, fmt.Errorf("rundb: put %s/%s: read: %w", dir, name, rerr)
 		}
 	}
-	if stillLatest != nil && !stillLatest() {
-		return false, errSuperseded
-	}
-	if err := setHead(ctx, tx, dir, name, gen, true); err != nil {
+	if err := d.setHeadIfLatest(ctx, tx, dir, name, gen, true, stillLatest); err != nil {
+		if errors.Is(err, errSuperseded) {
+			return false, err
+		}
 		return false, fmt.Errorf("rundb: put %s/%s: %w", dir, name, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

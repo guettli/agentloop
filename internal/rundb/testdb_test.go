@@ -82,3 +82,6 @@ func (d *DB) complete(t *testing.T, dir, name string) bool {
 
 // wait blocks until the stream is stored or given up.
 func (w *streamWriter) wait() { <-w.done }
+
+// waitPending waits for every background copy to finish.
+func (d *DB) waitPending() { d.wg.Wait() }

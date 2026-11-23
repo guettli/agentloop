@@ -225,7 +225,7 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 		return nil, err
 	}
 	if _, err := w.Write(first.GetData()); err != nil {
-		_ = w.Close()
+		abortWriter(w)
 		return nil, err
 	}
 	for {
@@ -237,14 +237,25 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 			return ref, stream.SendAndClose(&runstorepb.Ack{})
 		}
 		if err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 		if _, err := w.Write(msg.GetData()); err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 	}
+}
+
+// abortWriter ends w after its stream broke off. A writer that tells a broken
+// stream from a finished one (the Mirrored tee, so the durable copy stays
+// marked incomplete) is aborted; any other is closed.
+func abortWriter(w io.WriteCloser) {
+	if a, ok := w.(interface{ Abort() }); ok {
+		a.Abort()
+		return
+	}
+	_ = w.Close()
 }
 
 func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb.SnapshotChunk, runstorepb.Ack]) error {

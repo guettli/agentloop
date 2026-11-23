@@ -3,6 +3,7 @@ package runstore
 import (
 	"bytes"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"strings"
 )
@@ -74,6 +75,10 @@ func (s Mirrored) PutConfig(runDir string, data []byte) (string, error) {
 	return p, nil
 }
 
+// MirrorMaxPutBytes bounds a file Mirrored holds in memory for the mirror (a
+// session snapshot); a larger one stays on the volume only.
+const MirrorMaxPutBytes = 256 << 20
+
 // PutSessionSnapshot writes the snapshot file and copies exactly the bytes it
 // wrote to the mirror, only once the whole snapshot arrived: the mirror never
 // gets half a snapshot, nor one a concurrent push rewrote on disk meanwhile.
@@ -82,12 +87,37 @@ func (s Mirrored) PutSessionSnapshot(runDir string, r io.Reader) error {
 	if !ok {
 		return s.FS.PutSessionSnapshot(runDir, r)
 	}
-	var buf bytes.Buffer
-	if err := s.FS.PutSessionSnapshot(runDir, io.TeeReader(r, &buf)); err != nil {
+	buf := &cappedBuffer{limit: MirrorMaxPutBytes}
+	if err := s.FS.PutSessionSnapshot(runDir, io.TeeReader(r, buf)); err != nil {
 		return err
 	}
-	s.m.PutFile(dir, SessionSnapshotFile, buf.Bytes())
+	if buf.over {
+		slog.Error("session snapshot too large for the run database; only the volume has it",
+			"component", "runstore", "run_dir", runDir, "limit_bytes", MirrorMaxPutBytes)
+		return nil
+	}
+	s.m.PutFile(dir, SessionSnapshotFile, buf.b)
 	return nil
+}
+
+// cappedBuffer collects writes up to limit bytes; past it, it drops what it
+// holds and remembers that it was over.
+type cappedBuffer struct {
+	b     []byte
+	limit int
+	over  bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.over {
+		return len(p), nil
+	}
+	if len(c.b)+len(p) > c.limit {
+		c.over, c.b = true, nil
+		return len(p), nil
+	}
+	c.b = append(c.b, p...)
+	return len(p), nil
 }
 
 // OutputWriter opens output.json and tees every write to the mirror.
@@ -134,4 +164,15 @@ func (t *teeWriter) Write(p []byte) (int, error) {
 func (t *teeWriter) Close() error {
 	_ = t.mirror.Close()
 	return t.file.Close()
+}
+
+// Abort ends a stream that broke off: the mirror keeps its copy marked
+// incomplete (when it can tell), the file is closed as usual.
+func (t *teeWriter) Abort() {
+	if a, ok := t.mirror.(interface{ Abort() }); ok {
+		a.Abort()
+	} else {
+		_ = t.mirror.Close()
+	}
+	_ = t.file.Close()
 }

@@ -136,7 +136,10 @@ the `agentloop-runstore` Service. Two things it needs:
   stay the working copy every reader uses; at startup the daemon restores the
   ones missing from the volume, so a new Pod on an empty volume continues with
   them, and once copies the files that predate the database into it. A
-  configured but unreachable database is a startup failure. The reference
+  configured but unreachable database is a startup failure only on a fresh
+  volume (no run trees yet), where the restore is the point; on a volume in use
+  the daemon starts without the copy, logs that at error level, and the next
+  start with the database copies what it wrote meanwhile. The reference
   deployment points it at a CloudNativePG cluster that archives its WAL to S3
   (the `uri` key of the operator's `<cluster>-app` Secret).
 - The HTTP port is wired to liveness/readiness probes:
