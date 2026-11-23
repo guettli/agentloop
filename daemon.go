@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgetoken"
@@ -89,6 +90,17 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 			recordInstallHistory(resolvedData)
+
+			// Run database (agentloop#1516 C2): with AGENTLOOP_PG_DSN set,
+			// every RunStore write is also copied to Postgres, and run files
+			// missing from the volume are restored from there before anything
+			// reads them. Without it the run files live on the volume only.
+			runStore, closeRunDB, err := openRunDB(cmd.Context(), os.Getenv(runDBDSNEnv), resolvedData)
+			if err != nil {
+				return err
+			}
+			defer closeRunDB()
+			agent.SetStore(runStore)
 
 			// RunStore gRPC server: PV-free workers dial the leader, which hosts
 			// the RunStore and writes their bytes to its own PVC (issue #1089).
@@ -216,6 +228,7 @@ func newDaemonCmd() *cobra.Command {
 				}
 				go func() {
 					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
+						runstore.WithStore(runStore),
 						runstore.WithOutputClosed(onOutputClosed),
 						runstore.WithPodAuthenticator(podAuth)); serveErr != nil {
 						slog.Error("runstore gRPC server stopped", "err", serveErr)

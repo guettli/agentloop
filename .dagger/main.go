@@ -133,6 +133,26 @@ pnpm run build:spa
 	return m.base(source).WithExec([]string{"sh", "-c", script})
 }
 
+// postgresImage runs the throwaway Postgres server the rundb tests use. Same
+// major version as agentloop-pg in production (CloudNativePG, gitops).
+const postgresImage = "docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+
+// withPostgres binds a fresh Postgres service as host "postgres" and points
+// the rundb tests at it. AGENTLOOP_REQUIRE_PG makes those tests fail instead
+// of skipping if the server is missing, so CI cannot pass by skipping them.
+func withPostgres(c *dagger.Container) *dagger.Container {
+	pg := dag.Container().From(postgresImage).
+		// A throwaway server reachable only from this pipeline: trust auth, so
+		// no credential appears in the DSN (and none trips the secret scan).
+		WithEnvVariable("POSTGRES_HOST_AUTH_METHOD", "trust").
+		WithExposedPort(5432).
+		AsService()
+	return c.
+		WithServiceBinding("postgres", pg).
+		WithEnvVariable("AGENTLOOP_TEST_PG_DSN", "postgres://postgres@postgres:5432/postgres?sslmode=disable").
+		WithEnvVariable("AGENTLOOP_REQUIRE_PG", "1")
+}
+
 // Fmt fails if any Go source is not gofmt-clean.
 func (m *Agentloop) Fmt(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
@@ -255,7 +275,7 @@ func (m *Agentloop) Build(ctx context.Context, source *dagger.Directory) (string
 // other checks via the base container's CacheVolumes. The SPA is built first so
 // internal/webui/spa's embed test sees a real bundle rather than skipping.
 func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.withSPA(source).
+	return withPostgres(m.withSPA(source)).
 		WithExec([]string{"go", "test", "./..."}).
 		Stdout(ctx)
 }
@@ -270,7 +290,7 @@ func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string,
 // The golang:*-bookworm base ships gcc with CGO on by default, so -race links
 // cleanly without a Dockerfile change.
 func (m *Agentloop) TestRace(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.withSPA(source).
+	return withPostgres(m.withSPA(source)).
 		WithExec([]string{"go", "test", "-race", "./..."}).
 		Stdout(ctx)
 }
