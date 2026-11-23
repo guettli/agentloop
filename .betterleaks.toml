@@ -21,6 +21,14 @@ regexTarget = "line"
 regexes = ['''user:pass@host''']
 
 [[allowlists]]
+description = "DSN of the throwaway Postgres service the CI pipeline starts"
+condition = "AND"
+targetRules = ["generic-credential-uri"]
+paths = ['''^\.dagger/main\.go$''']
+regexTarget = "line"
+regexes = ['''postgres://postgres:test@postgres:''']
+
+[[allowlists]]
 description = "Commented-out Secret template with a paste-the-key-here placeholder"
 targetRules = ["private-key"]
 paths = ['''^contrib/k8s/agentloop\.yaml$''']
