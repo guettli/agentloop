@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/guettli/agentloop/internal/rundb"
 	"github.com/guettli/agentloop/internal/runstore"
 )
+
+const unreachableDSN = "postgres://u:p@127.0.0.1:1/db?sslmode=disable&connect_timeout=2"
 
 func TestOpenRunDBWithoutDSNUsesPlainFS(t *testing.T) {
 	rs, closeFn, err := openRunDB(context.Background(), "", t.TempDir())
@@ -18,11 +23,27 @@ func TestOpenRunDBWithoutDSNUsesPlainFS(t *testing.T) {
 	}
 }
 
-// A configured but unreachable database stops the daemon instead of running on
-// without the durable copy.
-func TestOpenRunDBUnreachableFails(t *testing.T) {
-	_, _, err := openRunDB(context.Background(), "postgres://u:p@127.0.0.1:1/db?sslmode=disable&connect_timeout=2", t.TempDir())
-	if err == nil {
-		t.Fatal("want an error for an unreachable run database")
+// On a fresh volume the restore is the point: an unreachable database stops
+// the daemon.
+func TestOpenRunDBUnreachableOnFreshVolumeFails(t *testing.T) {
+	if _, _, err := openRunDB(context.Background(), unreachableDSN, t.TempDir()); err == nil {
+		t.Fatal("want an error for an unreachable run database on a fresh volume")
+	}
+}
+
+// On a volume that holds its run files, a database outage must not keep the
+// daemon from starting.
+func TestOpenRunDBUnreachableOnRestoredVolumeStartsWithoutCopy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, rundb.RestoredMarker), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rs, closeFn, err := openRunDB(context.Background(), unreachableDSN, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if _, ok := rs.(runstore.FS); !ok {
+		t.Fatalf("got %T, want runstore.FS", rs)
 	}
 }

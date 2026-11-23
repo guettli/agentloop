@@ -69,3 +69,16 @@ func (d *DB) readFile(t *testing.T, dir, name string) ([]byte, bool) {
 	}
 	return out.Bytes(), ok
 }
+
+// complete reports the head's complete flag of dir/name.
+func (d *DB) complete(t *testing.T, dir, name string) bool {
+	t.Helper()
+	var c bool
+	if err := d.pool.QueryRow(context.Background(), `SELECT complete FROM run_file_head WHERE dir = $1 AND name = $2`, dir, name).Scan(&c); err != nil {
+		t.Fatalf("head %s/%s: %v", dir, name, err)
+	}
+	return c
+}
+
+// wait blocks until the stream is stored or given up.
+func (w *streamWriter) wait() { <-w.done }

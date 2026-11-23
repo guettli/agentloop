@@ -1,7 +1,6 @@
 package runstore_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -20,34 +19,23 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// memMirror is an in-memory Mirror. failWrites makes every stream write fail
-// after the first one, failPut every PutFile.
+// memMirror is an in-memory Mirror that records what it was given.
 type memMirror struct {
-	mu         sync.Mutex
-	files      map[string][]byte
-	failPut    bool
-	failWrites bool
+	mu    sync.Mutex
+	files map[string][]byte
 }
 
-func (m *memMirror) PutFile(dir, name string, r io.Reader) error {
-	if m.failPut {
-		return errors.New("mirror down")
-	}
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
+func (m *memMirror) PutFile(dir, name string, data []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.files[dir+"/"+name] = b
-	return nil
+	m.files[dir+"/"+name] = data
 }
 
-func (m *memMirror) NewWriter(dir, name string) (io.WriteCloser, error) {
+func (m *memMirror) NewWriter(dir, name string) io.WriteCloser {
 	m.mu.Lock()
 	m.files[dir+"/"+name] = nil
 	m.mu.Unlock()
-	return &memWriter{m: m, key: dir + "/" + name}, nil
+	return &memWriter{m: m, key: dir + "/" + name}
 }
 
 func (m *memMirror) get(key string) ([]byte, bool) {
@@ -58,16 +46,11 @@ func (m *memMirror) get(key string) ([]byte, bool) {
 }
 
 type memWriter struct {
-	m      *memMirror
-	key    string
-	writes int
+	m   *memMirror
+	key string
 }
 
 func (w *memWriter) Write(p []byte) (int, error) {
-	w.writes++
-	if w.m.failWrites && w.writes > 1 {
-		return 0, errors.New("mirror down")
-	}
 	w.m.mu.Lock()
 	defer w.m.mu.Unlock()
 	w.m.files[w.key] = append(w.m.files[w.key], p...)
@@ -133,37 +116,6 @@ func TestMirroredCopiesEveryWrite(t *testing.T) {
 		if err != nil || string(disk) != data {
 			t.Errorf("file %s = %q, %v; want %q", key, disk, err, data)
 		}
-	}
-}
-
-func TestMirroredFailureNeverFailsTheWrite(t *testing.T) {
-	_, runDir, m, s := setup(t)
-	m.failPut = true
-	m.failWrites = true
-	if _, err := s.PutPrompt(runDir, "p"); err != nil {
-		t.Fatalf("PutPrompt failed because the mirror did: %v", err)
-	}
-	w, err := s.OutputWriter(runDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var want bytes.Buffer
-	for i := range 5 {
-		if _, err := w.Write([]byte("line\n")); err != nil {
-			t.Fatalf("write %d failed because the mirror did: %v", i, err)
-		}
-		want.WriteString("line\n")
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	disk, _ := os.ReadFile(filepath.Join(runDir, runstore.OutputFile))
-	if !bytes.Equal(disk, want.Bytes()) {
-		t.Fatalf("file %q, want %q", disk, want.Bytes())
-	}
-	// The mirror got the first write only, then was dropped for the stream.
-	if got, _ := m.get(rel + "/" + runstore.OutputFile); string(got) != "line\n" {
-		t.Fatalf("mirror after failure: %q", got)
 	}
 }
 

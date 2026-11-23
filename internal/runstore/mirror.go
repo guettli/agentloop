@@ -1,9 +1,8 @@
 package runstore
 
 import (
+	"bytes"
 	"io"
-	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -11,22 +10,22 @@ import (
 // Mirror keeps a second, durable copy of the run files the leader writes
 // (agentloop#1516 C2: rundb, in Postgres). dir is the run directory relative to
 // the data directory, with forward slashes.
+//
+// Both methods must return at once and never fail the caller: the copy is
+// made in the background, and a mirror that cannot keep up gives the copy up
+// and logs it. That is what keeps a slow database out of a worker's RPC.
 type Mirror interface {
-	// PutFile replaces the copy of dir/name with everything r yields.
-	PutFile(dir, name string, r io.Reader) error
-	// NewWriter starts a fresh copy of dir/name and returns a writer that
-	// appends to it.
-	NewWriter(dir, name string) (io.WriteCloser, error)
+	// PutFile stores data as the new copy of dir/name.
+	PutFile(dir, name string, data []byte)
+	// NewWriter starts a new copy of dir/name and returns a writer appending
+	// to it. Its Write and Close do not block and do not fail.
+	NewWriter(dir, name string) io.WriteCloser
 }
 
 // Mirrored is the leader's RunStore when a Mirror is configured: every write
-// goes to the files under base exactly as FS does, and is then copied to the
+// goes to the files under base exactly as FS does, and is also handed to the
 // mirror. Reads come from the files only; they are the working copy, and the
 // mirror is what a leader on an empty volume restores them from.
-//
-// A mirror failure never fails the write: the file on the volume is intact and
-// the run goes on. It is logged at error level, so a broken mirror shows up
-// while the volume still holds everything.
 type Mirrored struct {
 	FS
 	base string
@@ -51,53 +50,43 @@ func (s Mirrored) key(runDir string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
-func (s Mirrored) logFailure(runDir, name string, err error) {
-	slog.Error("run file not copied to the run database; only the volume has it",
-		"component", "runstore", "run_dir", runDir, "file", name, "err", err)
-}
-
-// mirrorFile copies the file just written at runDir/name to the mirror.
-func (s Mirrored) mirrorFile(runDir, name string) {
-	dir, ok := s.key(runDir)
-	if !ok {
-		return
-	}
-	f, err := os.Open(filepath.Join(runDir, name))
-	if err != nil {
-		s.logFailure(runDir, name, err)
-		return
-	}
-	defer func() { _ = f.Close() }()
-	if err := s.m.PutFile(dir, name, f); err != nil {
-		s.logFailure(runDir, name, err)
-	}
-}
-
 // PutPrompt writes the prompt file and copies it to the mirror.
 func (s Mirrored) PutPrompt(runDir, content string) (string, error) {
 	p, err := s.FS.PutPrompt(runDir, content)
-	if err == nil {
-		s.mirrorFile(runDir, PromptFile)
+	if err != nil {
+		return p, err
 	}
-	return p, err
+	if dir, ok := s.key(runDir); ok {
+		s.m.PutFile(dir, PromptFile, []byte(content))
+	}
+	return p, nil
 }
 
 // PutConfig writes the acpx-config and copies it to the mirror.
 func (s Mirrored) PutConfig(runDir string, data []byte) (string, error) {
 	p, err := s.FS.PutConfig(runDir, data)
-	if err == nil {
-		s.mirrorFile(runDir, ConfigFile)
+	if err != nil {
+		return p, err
 	}
-	return p, err
+	if dir, ok := s.key(runDir); ok {
+		s.m.PutFile(dir, ConfigFile, bytes.Clone(data))
+	}
+	return p, nil
 }
 
-// PutSessionSnapshot writes the snapshot file and then copies the complete
-// file to the mirror, so the mirror never holds a half-received snapshot.
+// PutSessionSnapshot writes the snapshot file and copies exactly the bytes it
+// wrote to the mirror, only once the whole snapshot arrived: the mirror never
+// gets half a snapshot, nor one a concurrent push rewrote on disk meanwhile.
 func (s Mirrored) PutSessionSnapshot(runDir string, r io.Reader) error {
-	if err := s.FS.PutSessionSnapshot(runDir, r); err != nil {
+	dir, ok := s.key(runDir)
+	if !ok {
+		return s.FS.PutSessionSnapshot(runDir, r)
+	}
+	var buf bytes.Buffer
+	if err := s.FS.PutSessionSnapshot(runDir, io.TeeReader(r, &buf)); err != nil {
 		return err
 	}
-	s.mirrorFile(runDir, SessionSnapshotFile)
+	s.m.PutFile(dir, SessionSnapshotFile, buf.Bytes())
 	return nil
 }
 
@@ -120,50 +109,29 @@ func (s Mirrored) StderrWriter(runDir string) (io.WriteCloser, error) {
 }
 
 func (s Mirrored) tee(runDir, name string, file io.WriteCloser) io.WriteCloser {
-	t := &teeWriter{file: file, s: s, runDir: runDir, name: name}
-	if dir, ok := s.key(runDir); ok {
-		mw, err := s.m.NewWriter(dir, name)
-		if err != nil {
-			s.logFailure(runDir, name, err)
-		} else {
-			t.mirror = mw
-		}
+	dir, ok := s.key(runDir)
+	if !ok {
+		return file
 	}
-	return t
+	return &teeWriter{file: file, mirror: s.m.NewWriter(dir, name)}
 }
 
-// teeWriter writes to the file and, while it works, to the mirror. The first
-// mirror error drops the mirror for the rest of the stream: its copy is then
-// incomplete, which the error log says.
+// teeWriter writes to the file, then hands the same bytes to the mirror, whose
+// Write neither blocks nor fails.
 type teeWriter struct {
-	file         io.WriteCloser
-	mirror       io.WriteCloser
-	s            Mirrored
-	runDir, name string
+	file   io.WriteCloser
+	mirror io.WriteCloser
 }
 
 func (t *teeWriter) Write(p []byte) (int, error) {
 	n, err := t.file.Write(p)
-	if err != nil {
-		return n, err
+	if n > 0 {
+		_, _ = t.mirror.Write(p[:n])
 	}
-	if t.mirror != nil {
-		if _, merr := t.mirror.Write(p); merr != nil {
-			t.s.logFailure(t.runDir, t.name, merr)
-			_ = t.mirror.Close()
-			t.mirror = nil
-		}
-	}
-	return n, nil
+	return n, err
 }
 
 func (t *teeWriter) Close() error {
-	err := t.file.Close()
-	if t.mirror != nil {
-		if merr := t.mirror.Close(); merr != nil {
-			t.s.logFailure(t.runDir, t.name, merr)
-		}
-		t.mirror = nil
-	}
-	return err
+	_ = t.mirror.Close()
+	return t.file.Close()
 }
