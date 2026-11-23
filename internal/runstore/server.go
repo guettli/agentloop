@@ -31,7 +31,9 @@ import (
 type Server struct {
 	runstorepb.UnimplementedRunStoreServer
 	base string
-	fs   FS
+	// fs holds the per-run files: FS, or Mirrored when the leader keeps a
+	// durable copy in the run database (WithStore).
+	fs RunStore
 	// credentialHome is the leader's $HOME, under which the fleet-global Claude
 	// credential (CredentialEntries) lives. Empty disables the credential RPCs.
 	credentialHome string
@@ -60,7 +62,7 @@ type Server struct {
 // credentialHome (empty disables the credential RPCs). Options tune optional
 // behaviour such as the output-close callback.
 func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
-	s := &Server{base: base, credentialHome: credentialHome}
+	s := &Server{base: base, fs: FS{}, credentialHome: credentialHome}
 	for _, o := range opts {
 		o(s)
 	}
@@ -69,6 +71,16 @@ func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
 
 // ServerOption configures an optional Server behaviour.
 type ServerOption func(*Server)
+
+// WithStore replaces the plain FS the server delegates the per-run files to,
+// e.g. with a Mirrored store. It must address the same files under base.
+func WithStore(rs RunStore) ServerOption {
+	return func(s *Server) {
+		if rs != nil {
+			s.fs = rs
+		}
+	}
+}
 
 // WithOutputClosed sets the callback invoked when a worker's output stream is
 // fully received (see Server.onOutputClosed). A nil fn is a no-op.
@@ -213,7 +225,7 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 		return nil, err
 	}
 	if _, err := w.Write(first.GetData()); err != nil {
-		_ = w.Close()
+		abortWriter(w)
 		return nil, err
 	}
 	for {
@@ -225,14 +237,25 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 			return ref, stream.SendAndClose(&runstorepb.Ack{})
 		}
 		if err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 		if _, err := w.Write(msg.GetData()); err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 	}
+}
+
+// abortWriter ends w after its stream broke off. A writer that tells a broken
+// stream from a finished one (the Mirrored tee, so the durable copy stays
+// marked incomplete) is aborted; any other is closed.
+func abortWriter(w io.WriteCloser) {
+	if a, ok := w.(interface{ Abort() }); ok {
+		a.Abort()
+		return
+	}
+	_ = w.Close()
 }
 
 func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb.SnapshotChunk, runstorepb.Ack]) error {
