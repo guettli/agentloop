@@ -130,6 +130,15 @@ the `agentloop-runstore` Service. Two things it needs:
 - `CLICKHOUSE_DSN` in the `Secret` must be real: `daemon` **requires** it and
   exits non-zero at startup when it is empty or cannot be opened (issue #646
   removed the fallback).
+- `AGENTLOOP_PG_DSN` (optional) turns on the run database (agentloop#1516 C2):
+  a Postgres that keeps a durable copy of every run's RunStore files (prompt,
+  acpx-config, output.json, stderr, session snapshot). The files on the volume
+  stay the working copy every reader uses; at startup the daemon restores the
+  ones missing from the volume, so a new Pod on an empty volume continues with
+  them, and once copies the files that predate the database into it. A
+  configured but unreachable database is a startup failure. The reference
+  deployment points it at a CloudNativePG cluster that archives its WAL to S3
+  (the `uri` key of the operator's `<cluster>-app` Secret).
 - The HTTP port is wired to liveness/readiness probes:
 
   ```yaml
