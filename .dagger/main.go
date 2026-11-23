@@ -142,12 +142,14 @@ const postgresImage = "docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a
 // of skipping if the server is missing, so CI cannot pass by skipping them.
 func withPostgres(c *dagger.Container) *dagger.Container {
 	pg := dag.Container().From(postgresImage).
-		WithEnvVariable("POSTGRES_PASSWORD", "test").
+		// A throwaway server reachable only from this pipeline: trust auth, so
+		// no credential appears in the DSN (and none trips the secret scan).
+		WithEnvVariable("POSTGRES_HOST_AUTH_METHOD", "trust").
 		WithExposedPort(5432).
 		AsService()
 	return c.
 		WithServiceBinding("postgres", pg).
-		WithEnvVariable("AGENTLOOP_TEST_PG_DSN", "postgres://postgres:test@postgres:5432/postgres?sslmode=disable").
+		WithEnvVariable("AGENTLOOP_TEST_PG_DSN", "postgres://postgres@postgres:5432/postgres?sslmode=disable").
 		WithEnvVariable("AGENTLOOP_REQUIRE_PG", "1")
 }
 
