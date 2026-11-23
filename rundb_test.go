@@ -67,3 +67,19 @@ func TestOpenRunDBUnreachableOnVolumeInUseStartsWithoutCopy(t *testing.T) {
 		t.Fatalf("the volume must be marked unmirrored: %v", err)
 	}
 }
+
+// A restore that did not finish leaves run trees, but the volume is still
+// fresh: an unreachable database must stop the daemon, not start it on a
+// partial volume.
+func TestOpenRunDBUnreachableDuringInterruptedRestoreFails(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "loop", "issues", "7.meta"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, rundb.RestoringMarker), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openRunDB(context.Background(), unreachableDSN, dir); err == nil {
+		t.Fatal("want an error while a restore is unfinished")
+	}
+}

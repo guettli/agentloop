@@ -44,6 +44,7 @@ func (d *DB) claim(key string) (tok uint64, ok bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.isClosing {
+		d.missed = true
 		return 0, false
 	}
 	d.counter++
@@ -266,18 +267,22 @@ func (w *streamWriter) run() {
 		}
 		buf = append(buf, p...)
 		// On shutdown this last flush runs on the DB's context, which Close
-		// cancels once it stops waiting (closeWait).
+		// cancels once it stops waiting (closeWait). A stream that was closed
+		// normally is still marked complete, whichever signal arrived first.
 		if len(buf) >= flushBytes || (tick && len(buf) > 0) || closed || shutdown {
 			if err := flush(); err != nil {
 				w.giveUp(err)
 				return
 			}
 		}
-		if shutdown || (closed && aborted) {
+		if !closed && shutdown {
 			return // stored what arrived; the copy stays incomplete
 		}
 		if !closed {
 			continue
+		}
+		if aborted {
+			return // stored what arrived; the copy stays incomplete
 		}
 		if _, err := exec(ctx, w.d.pool, `UPDATE run_file_head SET complete = true, updated_at = now()
 			WHERE dir = $1 AND name = $2 AND gen = $3`, w.dir, w.name, gen); err != nil {
@@ -313,7 +318,8 @@ func (w *streamWriter) start(ctx context.Context) (int64, error) {
 // Close stops starting new copies, lets the running ones store what they hold
 // (bounded by closeWait), then closes the pool (bounded too). The RunStore keeps
 // serving while this runs; anything it writes from now on stays on the volume
-// only, which the next start's backfill picks up.
+// only, which MissedWrites reports so the caller can mark the volume for the
+// next start's catch-up backfill.
 func (d *DB) Close() {
 	d.mu.Lock()
 	if d.isClosing {
@@ -346,4 +352,12 @@ func waitTimeout(fn func(), d time.Duration) bool {
 	case <-time.After(d):
 		return false
 	}
+}
+
+// MissedWrites reports whether a write arrived after Close began and was not
+// copied.
+func (d *DB) MissedWrites() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.missed
 }

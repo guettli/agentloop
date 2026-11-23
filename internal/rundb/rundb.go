@@ -65,6 +65,7 @@ type DB struct {
 	latest    map[string]uint64
 	wg        sync.WaitGroup
 	isClosing bool
+	missed    bool
 	closing   chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc

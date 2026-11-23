@@ -514,3 +514,108 @@ func TestHasRunTrees(t *testing.T) {
 		t.Fatalf("with a run tree: %v, %v", has, err)
 	}
 }
+
+// A wiped volume whose marker survived (rm -rf /data/* skips dotfiles) must
+// not prune every copy away (agentloop#1579 review 3).
+func TestPruneRefusesWhenAllLoopsAreGone(t *testing.T) {
+	d, _ := newTestDB(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, RestoredMarker), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, loop := range []string{"a", "b", "c"} {
+		for i := range 3 {
+			put(t, d, fmt.Sprintf("%s/issues/%d.meta/run-x", loop, i), "prompt.md", "p")
+		}
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE run_file_head SET updated_at = now() - interval '2 hours'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PruneDeleted(ctx, base); err == nil {
+		t.Fatal("prune must refuse when every loop tree is missing")
+	}
+	// One of three loops removed is fine.
+	for _, loop := range []string{"b", "c"} {
+		if err := os.MkdirAll(filepath.Join(base, loop), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := d.PruneDeleted(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Loop a's 3 dirs go; b's and c's dirs are missing too (only the loop
+	// roots exist), 6 of 9, which stays under pruneMinRefuse.
+	if n != 9 {
+		t.Fatalf("pruned %d, want 9", n)
+	}
+}
+
+// A stream closed normally just before shutdown is still marked complete.
+func TestStreamClosedAtShutdownIsComplete(t *testing.T) {
+	for i := range 10 {
+		d, dsn := newTestDB(t)
+		w := newStream(t, d, "output.json")
+		_, _ = w.Write([]byte("done"))
+		_ = w.Close()
+		d.Close()
+		w.wait()
+		d2, err := Open(context.Background(), dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d2.complete(t, runDir, "output.json") {
+			t.Fatalf("iteration %d: a closed stream must be complete", i)
+		}
+		d2.Close()
+	}
+}
+
+func TestMissedWritesAfterClose(t *testing.T) {
+	d, _ := newTestDB(t)
+	d.Close()
+	if d.MissedWrites() {
+		t.Fatal("nothing was missed yet")
+	}
+	d.PutFile(runDir, "prompt.md", []byte("late"))
+	if !d.MissedWrites() {
+		t.Fatal("a write after Close must be reported")
+	}
+}
+
+// Catching up, a snapshot rewritten while the database was unreachable
+// replaces the older stored copy.
+func TestCatchUpReplacesOlderCopy(t *testing.T) {
+	d, _ := newTestDB(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	snapDir := "loop/issues/7.meta/run-sess-abc"
+	put(t, d, snapDir, "session.tar.gz", "old snapshot")
+	if _, err := d.pool.Exec(ctx, `UPDATE run_file_head SET updated_at = now() - interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(base, snapDir, "session.tar.gz")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("new snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Backfill(ctx, base, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Not catching up: the stored copy is kept.
+	if got, _ := d.readFile(t, snapDir, "session.tar.gz"); string(got) != "old snapshot" {
+		t.Fatalf("plain backfill replaced a copy: %q", got)
+	}
+	if err := MarkUnmirrored(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Backfill(ctx, base, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.readFile(t, snapDir, "session.tar.gz"); string(got) != "new snapshot" {
+		t.Fatalf("catch-up kept the stale copy: %q", got)
+	}
+}

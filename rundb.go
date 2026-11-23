@@ -76,6 +76,12 @@ func openRunDB(ctx context.Context, dsn, dataDir string) (runstore.RunStore, fun
 		cancel()
 		<-done
 		db.Close()
+		if db.MissedWrites() {
+			if err := rundb.MarkUnmirrored(dataDir); err != nil {
+				slog.Error("run files written during shutdown were not copied and the volume could not be marked for catch-up",
+					"component", "rundb", "err", err)
+			}
+		}
 	}, nil
 }
 
@@ -83,6 +89,12 @@ func openRunDB(ctx context.Context, dsn, dataDir string) (runstore.RunStore, fun
 // no loop run trees. A volume in use from before the run database (no marker
 // yet, but run trees) is not fresh.
 func freshVolume(dataDir string) (bool, error) {
+	// A restore that did not finish leaves run trees: still fresh.
+	if _, err := os.Stat(filepath.Join(dataDir, rundb.RestoringMarker)); err == nil {
+		return true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
 	if _, err := os.Stat(filepath.Join(dataDir, rundb.RestoredMarker)); err == nil {
 		return false, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
