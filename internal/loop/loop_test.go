@@ -114,6 +114,10 @@ type fakeTracker struct {
 	// return. A missing entry is treated as pending.
 	ciStatus map[string]string
 
+	// ciRunning maps a head SHA to whether IsCIRunning reports a workflow
+	// run executing (issue #1574). A missing entry means not running.
+	ciRunning map[string]bool
+
 	// prComments maps a PR number to the list of comments on that PR.
 	// Tests populate this to simulate new review feedback.
 	prComments map[int][]forges.Comment
@@ -607,6 +611,10 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 		return tracker.CIStatusPending, nil
 	}
 	return s, nil
+}
+
+func (f *fakeTracker) IsCIRunning(_ context.Context, _ string, sha string) (bool, error) {
+	return f.ciRunning[sha], nil
 }
 
 func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
@@ -3710,6 +3718,61 @@ func TestCIGatePendingWatchdogEscalates(t *testing.T) {
 	}
 	if !strings.Contains(f.comments[1][0], "stayed pending") || !strings.Contains(f.comments[1][0], "PR #7") {
 		t.Fatalf("comment should explain the timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningCIWaits (issue #1574): CI pending past
+// CIPendingTimeout but with a workflow run actively executing is healthy and
+// must not escalate until ciRunningTimeout.
+func TestCIGatePendingWatchdogRunningCIWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// 72 min, as observed in guettli/sharedinbox#1365: past the 30m default,
+	// well within the running-CI limit.
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-72*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("running CI must keep the issue in the gate: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no escalation comment expected while CI runs, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningCIEscalatesAfterLimit (issue #1574): a
+// workflow that keeps running past ciRunningTimeout is treated as hung.
+func TestCIGatePendingWatchdogRunningCIEscalatesAfterLimit(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-ciRunningTimeout-time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("CI running past ciRunningTimeout must escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "has been running for") {
+		t.Fatalf("comment should say CI has been running too long, got %v", f.comments[1])
 	}
 }
 

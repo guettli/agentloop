@@ -1233,6 +1233,58 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 	return combineCIVerdicts(verdicts), nil
 }
 
+// CIRunningReporter is an optional Tracker capability (issue #1574): it tells
+// a CI that is pending because a workflow run is actively executing apart from
+// one that is pending because nothing has started (no check queued, runner
+// stuck, workflow misconfigured). The CI-pending watchdog only applies its
+// short deadline to the latter. Trackers that do not implement it keep the
+// old behaviour, where every pending verdict counts toward the short deadline.
+type CIRunningReporter interface {
+	// IsCIRunning reports whether at least one of the latest workflow runs
+	// for head commit sha on branch is actively executing.
+	IsCIRunning(ctx context.Context, branch, sha string) (bool, error)
+}
+
+// IsCIRunning implements CIRunningReporter. It looks only at the latest run per
+// workflow for sha, the same selection GetCIStatus uses. Legacy commit
+// statuses cannot tell queued from running, so they never count as running.
+func (c *Client) IsCIRunning(ctx context.Context, branch, sha string) (bool, error) {
+	if branch == "" || sha == "" {
+		return false, nil
+	}
+	runs, err := c.forge.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
+	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list workflow runs: %w", err)
+	}
+	seen := map[string]bool{}
+	for _, run := range runs {
+		if run.SHA != sha || seen[run.Title] {
+			continue
+		}
+		seen[run.Title] = true
+		if workflowRunIsRunning(run.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// workflowRunIsRunning reports whether a run status means "executing now".
+// GitHub reports in_progress; GitLab, Gitea and Forgejo report running.
+// Queued, waiting, pending and requested runs have not started, so they are
+// what the short CI-pending deadline exists to catch.
+func workflowRunIsRunning(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "in_progress", "running":
+		return true
+	default:
+		return false
+	}
+}
+
 // workflowRunVerdict maps one workflow/pipeline run to a CI status. A run that
 // has not completed is pending; a completed run is success only when it
 // concluded success/skipped/neutral, otherwise (failure, cancelled, timed_out,

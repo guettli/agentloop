@@ -447,6 +447,17 @@ func (c *CachedClient) invalidateOpenPRs() {
 // never cached.
 const ciCacheTTL = 30 * time.Second
 
+// IsCIRunning forwards to the wrapped tracker when it implements
+// CIRunningReporter (issue #1574). It is never cached: the CI-pending watchdog
+// asks only once its short deadline has passed, and it needs the live answer.
+func (c *CachedClient) IsCIRunning(ctx context.Context, branch, sha string) (bool, error) {
+	rr, ok := c.under.(CIRunningReporter)
+	if !ok {
+		return false, nil
+	}
+	return rr.IsCIRunning(ctx, branch, sha)
+}
+
 // GetCIStatus serves a fresh terminal verdict from the mirror; a pending,
 // stale, or missing verdict is fetched live and the result cached. Because CI
 // is volatile and gates merges, the cache window is short and pending always

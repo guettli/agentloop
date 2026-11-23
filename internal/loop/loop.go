@@ -5295,11 +5295,48 @@ func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issu
 	if elapsed < p.CIPendingTimeout {
 		return nil
 	}
+	// Issue #1574: the short deadline is for CI that never got going (no check
+	// queued, runner stuck, workflow misconfigured). A workflow run that is
+	// actively executing is healthy and bounded by its own timeout-minutes, so
+	// it only escalates once ciRunningTimeout has passed as well.
+	if running := r.ciRunning(ctx, pr); running {
+		if elapsed < ciRunningTimeout {
+			return nil
+		}
+		r.stats.ciPendingTimedOut++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: CI on PR #%d has been running for %s (limit for running CI: %s). "+
+				"A workflow may be hung. Escalating.",
+			pr.Number, elapsed.Truncate(time.Second), ciRunningTimeout))
+	}
 	r.stats.ciPendingTimedOut++
 	return r.fail(ctx, issue, fmt.Sprintf(
 		"agentloop: CI on PR #%d has stayed pending for %s (ciPendingTimeout %s). "+
 			"The workflow may be misconfigured, the runner stuck, or no required check has been queued. Escalating.",
 		pr.Number, elapsed.Truncate(time.Second), p.CIPendingTimeout))
+}
+
+// ciRunningTimeout bounds a CI-pending streak while at least one workflow run
+// is actively executing (issue #1574). It matches GitHub Actions' maximum job
+// runtime of 6h, so a hung workflow still escalates in the end. Pending
+// without a running workflow keeps the prompt's shorter CIPendingTimeout.
+const ciRunningTimeout = 6 * time.Hour
+
+// ciRunning reports whether the PR's CI has a workflow run executing right
+// now. It returns false when the tracker cannot tell (no CIRunningReporter)
+// or the lookup fails, which keeps the old escalation behaviour.
+func (r *Runner) ciRunning(ctx context.Context, pr *tracker.PR) bool {
+	rr, ok := r.Tracker.(tracker.CIRunningReporter)
+	if !ok || pr == nil {
+		return false
+	}
+	running, err := rr.IsCIRunning(ctx, pr.Head, pr.HeadSHA)
+	if err != nil {
+		slog.WarnContext(ctx, "CI running check failed; treating CI as not running",
+			"component", "loop", "pr", pr.Number, "err", err)
+		return false
+	}
+	return running
 }
 
 // readCIPendingSince parses the persisted CI-pending streak start timestamp.
