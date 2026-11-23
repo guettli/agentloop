@@ -276,7 +276,13 @@ func (w *streamWriter) run() {
 			}
 		}
 		if !closed && shutdown {
-			return // stored what arrived; the copy stays incomplete
+			// Stored what arrived; the copy stays incomplete, and what the
+			// worker still sends reaches the volume only: have the next start
+			// catch up.
+			w.d.mu.Lock()
+			w.d.missed = true
+			w.d.mu.Unlock()
+			return
 		}
 		if !closed {
 			continue
@@ -354,8 +360,8 @@ func waitTimeout(fn func(), d time.Duration) bool {
 	}
 }
 
-// MissedWrites reports whether a write arrived after Close began and was not
-// copied.
+// MissedWrites reports whether writes arrived after Close began that were not
+// copied: a refused new copy, or a stream still open at shutdown.
 func (d *DB) MissedWrites() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

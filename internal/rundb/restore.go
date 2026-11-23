@@ -230,7 +230,20 @@ func (d *DB) Backfill(ctx context.Context, base string, before time.Time) (copie
 			}
 			ifAbsent = !newer
 		}
-		stored, err := d.putFile(ctx, dir, e.Name(), f, ifAbsent, nil)
+		// Replacing: once the head row is locked, the file must still be the
+		// one read, untouched since before the process start; a live writer
+		// that got there first changed it, and then it wins.
+		var unchanged func() bool
+		if !ifAbsent {
+			unchanged = func() bool {
+				st, err := os.Stat(p)
+				return err == nil && st.ModTime().Equal(info.ModTime()) && st.Size() == info.Size() && st.ModTime().Before(before)
+			}
+		}
+		stored, err := d.putFile(ctx, dir, e.Name(), f, ifAbsent, unchanged)
+		if errors.Is(err, errSuperseded) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -335,9 +348,12 @@ func (d *DB) PruneDeleted(ctx context.Context, base string) (pruned int, err err
 	// One loop removed is a repo taken out of AgentLoop; all of them, or
 	// several making up half, is a wiped volume (whose marker survived,
 	// e.g. rm -rf /data/* skips dotfiles).
+	// Then only the per-loop drops are held back (logged each pass until
+	// someone looks); pruning inside the loops that remain goes on.
 	if lg, la := len(loopsGone), len(loops); lg > 0 && (lg == la || (lg > 1 && 2*lg >= la)) {
-		return 0, fmt.Errorf("rundb: prune: %d of %d loop trees are missing from %s; that looks like a wiped volume, not pruning; refusing",
-			lg, la, base)
+		logger().Error("not dropping the copies of missing loop trees: that many missing looks like a wiped volume",
+			"loops_missing", lg, "loops_stored", la, "base", base)
+		loopGone = nil
 	}
 	for _, dir := range append(gone, loopGone...) {
 		if err := d.dropDir(ctx, dir); err != nil {

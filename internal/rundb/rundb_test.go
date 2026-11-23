@@ -532,8 +532,8 @@ func TestPruneRefusesWhenAllLoopsAreGone(t *testing.T) {
 	if _, err := d.pool.Exec(ctx, `UPDATE run_file_head SET updated_at = now() - interval '2 hours'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.PruneDeleted(ctx, base); err == nil {
-		t.Fatal("prune must refuse when every loop tree is missing")
+	if n, err := d.PruneDeleted(ctx, base); err != nil || n != 0 {
+		t.Fatalf("with every loop tree missing nothing may be dropped: %d, %v", n, err)
 	}
 	// One of three loops removed is fine.
 	for _, loop := range []string{"b", "c"} {
@@ -581,6 +581,18 @@ func TestMissedWritesAfterClose(t *testing.T) {
 	d.PutFile(runDir, "prompt.md", []byte("late"))
 	if !d.MissedWrites() {
 		t.Fatal("a write after Close must be reported")
+	}
+}
+
+func TestOpenStreamAtShutdownIsMissed(t *testing.T) {
+	d, _ := newTestDB(t)
+	w := newStream(t, d, "stderr")
+	_, _ = w.Write([]byte("still running"))
+	waitHead(t, d, runDir, "stderr", 0)
+	d.Close()
+	w.wait()
+	if !d.MissedWrites() {
+		t.Fatal("a stream still open at shutdown must be reported")
 	}
 }
 
