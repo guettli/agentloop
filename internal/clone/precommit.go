@@ -100,7 +100,7 @@ func trustMiseConfig(ctx context.Context, dir string) error {
 // lookupHookRunner resolves the first hook installer from hookRunners that is on
 // PATH, returning its resolved path. When none resolve it returns an error
 // naming every candidate — both being absent is a genuinely broken worker image
-// (mise provisions prek for every clone via ensure-env.sh).
+// (the shipped image installs both prek and pre-commit; see docker/Dockerfile).
 func lookupHookRunner() (string, error) {
 	for _, name := range hookRunners {
 		if path, err := exec.LookPath(name); err == nil {

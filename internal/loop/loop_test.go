@@ -1345,6 +1345,35 @@ func TestRunRespectsConcurrency(t *testing.T) {
 	}
 }
 
+// TestRunPreDispatchFailureHoldsNoSlot verifies that an issue whose start fails
+// before it leaves the input label does not use the Concurrency=1 slot, so the
+// next queued issue still starts. Before the fix one broken issue (a prek.toml
+// repo on an image without prek) stalled the whole konmon loop (issue #1576).
+func TestRunPreDispatchFailureHoldsNoSlot(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	f.add(2, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	// A non-git, non-empty clone dir makes SeedFromCache fail for #1 only.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.cloneDir(1), "junk"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := r.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "issue 1:") {
+		t.Fatalf("Run should report issue 1's start failure, got %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") {
+		t.Fatalf("issue 1 should stay queued at the input label: %v", got)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue 2 should start despite issue 1 failing before dispatch: %v", got)
+	}
+}
+
 // TestRunUrgentBypassesConcurrency verifies that an Urgent-labelled input issue
 // starts even when the prompt's Concurrency cap is already full (issue #330).
 func TestRunUrgentBypassesConcurrency(t *testing.T) {
