@@ -6632,9 +6632,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	r.stats.inputs[p.InputLabel] += len(inputs)
 	sortByPriority(inputs, r.PriorityIssues)
 	// Process every eligible issue; collect per-issue errors so one issue that
-	// fails to start does not block the rest. A failed start still consumed a
-	// concurrency slot (the issue was moved to InProcessLabel, or its state is
-	// now uncertain), so count it as active.
+	// fails to start does not block the rest. A start that failed after the
+	// issue was moved to InProcessLabel (or whose label state is uncertain)
+	// still holds a concurrency slot; one that failed before dispatch
+	// (errNotDispatched) holds none (issue #1576).
 	//
 	// Urgent-labelled issues — and per-tick wake-hinted issues (issue #448) —
 	// bypass the per-prompt Concurrency cap (issue #330): they start immediately
@@ -6760,10 +6761,27 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 				return nil
 			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			// A start that failed before the issue left the input label did
+			// not dispatch anything, so it holds no slot. Counting it used to
+			// let one broken issue fill Concurrency=1 on every tick and starve
+			// all issues queued behind it (issue #1576).
+			if errors.Is(err, errNotDispatched) {
+				continue
+			}
 		}
 		active++
 	}
 	return errors.Join(errs...)
+}
+
+// errNotDispatched marks a startOne failure that happened before the issue was
+// moved to its in-process label: no agent runs and no concurrency slot is held.
+var errNotDispatched = errors.New("not dispatched")
+
+// notDispatched wraps err so start() can tell it apart from a failure after
+// dispatch began.
+func notDispatched(err error) error {
+	return fmt.Errorf("%w (%w)", err, errNotDispatched)
 }
 
 // eligible reports whether an input issue may be started this tick. When it
@@ -6947,20 +6965,20 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			// run (a later tick or webhook redelivery retries).
 			return nil
 		}
-		return err
+		return notDispatched(err)
 	}
 	// Make the clone push-capable: install a credential helper that resolves the
 	// forge token at push time (see internal/gitcred). Skipped when HelperCmd is
 	// empty (tests use file:// origins).
 	if r.HelperCmd != "" {
 		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
-			return err
+			return notDispatched(err)
 		}
 	}
 	// Activate pre-commit hooks if the clone ships a prek.toml or .pre-commit-config.yaml,
 	// so commits the agent makes run the same checks a developer would locally.
 	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
-		return err
+		return notDispatched(err)
 	}
 	// Move input -> in-process before starting the agent (README order). Via
 	// moveLoopLabel so a label a human added since this tick listed the issue

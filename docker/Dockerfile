@@ -139,6 +139,23 @@ RUN set -eux; \
     grpcurl --version; \
     clickhouse-client --version
 
+# prek is the preferred git-hook runner (internal/clone/precommit.go). A repo
+# whose only hook config is prek.toml cannot be served by pre-commit, so
+# without prek every start on such a repo failed and the whole loop stalled
+# (issue #1576, guettli/konmon). Prebuilt glibc binary at a pinned version,
+# tracked by the Renovate customManager in renovate.json5.
+ARG PREK_VERSION=0.5.11
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) prek_arch=x86_64 ;; \
+        arm64) prek_arch=aarch64 ;; \
+        *) echo "unsupported arch: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/j178/prek/releases/download/v${PREK_VERSION}/prek-${prek_arch}-unknown-linux-gnu.tar.gz" \
+        | tar -xz -C /usr/local/bin --strip-components=1 "prek-${prek_arch}-unknown-linux-gnu/prek"; \
+    chmod +x /usr/local/bin/prek; \
+    prek --version
+
 RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
 
 # Enable corepack as root first
