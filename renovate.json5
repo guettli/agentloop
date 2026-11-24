@@ -61,6 +61,16 @@
       datasourceTemplate: "github-releases",
       extractVersionTemplate: "^v(?<version>.+)$",
     },
+    // prek is the git-hook runner baked into the worker image (docker/Dockerfile,
+    // issue #1576), pinned via ARG PREK_VERSION.
+    {
+      customType: "regex",
+      fileMatch: ["^docker/Dockerfile$"],
+      matchStrings: ["PREK_VERSION=(?<currentValue>\\S+)"],
+      depNameTemplate: "j178/prek",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.+)$",
+    },
     // grpcurl and clickhouse-client are the prod-observability query CLIs
     // baked into the worker image at pinned versions (docker/Dockerfile,
     // issue #1132). No built-in manager sees these ARG pins, so track them
