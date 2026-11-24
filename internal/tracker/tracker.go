@@ -1200,14 +1200,7 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 		if err != nil && !errors.Is(err, forges.ErrNotFound) {
 			return "", fmt.Errorf("list workflow runs: %w", err)
 		}
-		// Runs come back newest-first, so the first run seen per workflow is the
-		// latest attempt for this commit.
-		seen := map[string]bool{}
-		for _, run := range runs {
-			if run.SHA != sha || seen[run.Title] {
-				continue
-			}
-			seen[run.Title] = true
+		for _, run := range latestRunsForSHA(runs, sha) {
 			verdicts = append(verdicts, workflowRunVerdict(run.Status, run.Conclusion))
 		}
 	}
@@ -1231,6 +1224,71 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 	}
 
 	return combineCIVerdicts(verdicts), nil
+}
+
+// CIRunningReporter is an optional Tracker capability (issue #1574): it tells
+// a CI that is pending because a workflow run is actively executing apart from
+// one that is pending because nothing has started (no check queued, runner
+// stuck, workflow misconfigured). The CI-pending watchdog only applies its
+// short deadline to the latter. Trackers that do not implement it keep the
+// old behaviour, where every pending verdict counts toward the short deadline.
+type CIRunningReporter interface {
+	// IsCIRunning reports whether at least one of the latest workflow runs
+	// for head commit sha on branch is actively executing.
+	IsCIRunning(ctx context.Context, branch, sha string) (bool, error)
+}
+
+// IsCIRunning implements CIRunningReporter. It looks only at the latest run per
+// workflow for sha, the same selection GetCIStatus uses. Legacy commit
+// statuses cannot tell queued from running, so they never count as running.
+func (c *Client) IsCIRunning(ctx context.Context, branch, sha string) (bool, error) {
+	if branch == "" || sha == "" {
+		return false, nil
+	}
+	runs, err := c.forge.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
+	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list workflow runs: %w", err)
+	}
+	for _, run := range latestRunsForSHA(runs, sha) {
+		if workflowRunIsRunning(run.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// latestRunsForSHA selects, from runs listed newest-first, the latest attempt
+// per workflow (keyed by Title) for head commit sha. A re-run supersedes the
+// earlier attempts, and runs of other commits on the branch are ignored.
+// GetCIStatus and IsCIRunning share it so their run selection cannot drift.
+func latestRunsForSHA(runs []forges.CIRun, sha string) []forges.CIRun {
+	seen := map[string]bool{}
+	var out []forges.CIRun
+	for _, run := range runs {
+		if run.SHA != sha || seen[run.Title] {
+			continue
+		}
+		seen[run.Title] = true
+		out = append(out, run)
+	}
+	return out
+}
+
+// workflowRunIsRunning reports whether a run status means "executing now":
+// in_progress (GitHub, Gitea) or running (GitLab); both spellings are accepted
+// for every forge.
+// Queued, waiting, pending and requested runs have not started, so they are
+// what the short CI-pending deadline exists to catch.
+func workflowRunIsRunning(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "in_progress", "running":
+		return true
+	default:
+		return false
+	}
 }
 
 // workflowRunVerdict maps one workflow/pipeline run to a CI status. A run that

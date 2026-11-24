@@ -133,8 +133,10 @@ const DefaultMaxCIFixes = 3
 // CIGateLabel while CI on the PR keeps reporting pending (workflow
 // misconfigured, runner stuck, required check never queued). When exceeded,
 // pollCIGateOne escalates the issue to NeedSupervisor instead of waiting
-// indefinitely. Only consulted when CIGateLabel is set. Zero disables the
-// watchdog (today's "wait forever" behaviour).
+// indefinitely. Since #1574 it only covers CI that has not got going: while a
+// workflow run is actively executing, the gate waits up to 6h (see
+// ciRunningTimeout in internal/loop). Only consulted when CIGateLabel is set.
+// Zero disables the watchdog (today's "wait forever" behaviour).
 const DefaultCIPendingTimeout = 30 * time.Minute
 
 // DefaultPendingInfraTimeout bounds how long the watchdog waits before a worker
