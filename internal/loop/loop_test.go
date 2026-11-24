@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -117,6 +118,8 @@ type fakeTracker struct {
 	// ciRunning maps a head SHA to whether IsCIRunning reports a workflow
 	// run executing (issue #1574). A missing entry means not running.
 	ciRunning map[string]bool
+	// ciRunningErr, when set, is returned by IsCIRunning.
+	ciRunningErr error
 
 	// prComments maps a PR number to the list of comments on that PR.
 	// Tests populate this to simulate new review feedback.
@@ -614,6 +617,9 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 }
 
 func (f *fakeTracker) IsCIRunning(_ context.Context, _ string, sha string) (bool, error) {
+	if f.ciRunningErr != nil {
+		return false, f.ciRunningErr
+	}
 	return f.ciRunning[sha], nil
 }
 
@@ -3773,6 +3779,77 @@ func TestCIGatePendingWatchdogRunningCIEscalatesAfterLimit(t *testing.T) {
 	}
 	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "has been running for") {
 		t.Fatalf("comment should say CI has been running too long, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogNotRunningEscalates (issue #1574): the tracker can
+// tell, and no workflow is running, so the short deadline applies as before.
+func TestCIGatePendingWatchdogNotRunningEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": false}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-45*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("pending CI with nothing running must escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "stayed pending") {
+		t.Fatalf("expected the not-started message, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningLookupErrorEscalates (issue #1574): when the
+// running check fails, the gate falls back to the old behaviour.
+func TestCIGatePendingWatchdogRunningLookupErrorEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunningErr = errors.New("boom")
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-45*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("lookup error must fall back to escalation: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "stayed pending") {
+		t.Fatalf("expected the not-started message, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningUsesLongerPromptTimeout (issue #1574): a
+// prompt timeout above ciRunningTimeout also bounds running CI.
+func TestCIGatePendingWatchdogRunningUsesLongerPromptTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 8 * time.Hour
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-7*time.Hour).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("running CI within the longer prompt timeout must wait: %v", got)
 	}
 }
 

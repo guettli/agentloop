@@ -89,8 +89,9 @@ type tickStats struct {
 	ciRelaunched int
 
 	// ciPendingTimedOut counts issues escalated to NeedSupervisor by the
-	// CI-pending watchdog this tick (CI on the PR kept reporting pending
-	// for longer than the prompt's CIPendingTimeout).
+	// CI-pending watchdog this tick: CI on the PR kept reporting pending past
+	// the prompt's CIPendingTimeout with no workflow running, or a workflow
+	// kept running past ciRunningTimeout (#1574; the comment says which).
 	ciPendingTimedOut int
 
 	// codePRClosed counts issues escalated to NeedSupervisor this tick

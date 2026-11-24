@@ -5300,14 +5300,15 @@ func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issu
 	// actively executing is healthy and bounded by its own timeout-minutes, so
 	// it only escalates once ciRunningTimeout has passed as well.
 	if running := r.ciRunning(ctx, pr); running {
-		if elapsed < ciRunningTimeout {
+		limit := max(p.CIPendingTimeout, ciRunningTimeout)
+		if elapsed < limit {
 			return nil
 		}
 		r.stats.ciPendingTimedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI on PR #%d has been running for %s (limit for running CI: %s). "+
 				"A workflow may be hung. Escalating.",
-			pr.Number, elapsed.Truncate(time.Second), ciRunningTimeout))
+			pr.Number, elapsed.Truncate(time.Second), limit))
 	}
 	r.stats.ciPendingTimedOut++
 	return r.fail(ctx, issue, fmt.Sprintf(
@@ -5317,9 +5318,12 @@ func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issu
 }
 
 // ciRunningTimeout bounds a CI-pending streak while at least one workflow run
-// is actively executing (issue #1574). It matches GitHub Actions' maximum job
-// runtime of 6h, so a hung workflow still escalates in the end. Pending
-// without a running workflow keeps the prompt's shorter CIPendingTimeout.
+// is actively executing (issue #1574). 6h mirrors GitHub-hosted runners' job
+// limit; self-hosted runners and GitLab have no such limit, so this is a
+// policy choice that makes a hung workflow escalate in the end. The streak is
+// measured from when CI first reported pending (queued time included). When a
+// prompt's CIPendingTimeout is longer, that longer value applies instead.
+// Pending without a running workflow keeps the prompt's CIPendingTimeout.
 const ciRunningTimeout = 6 * time.Hour
 
 // ciRunning reports whether the PR's CI has a workflow run executing right

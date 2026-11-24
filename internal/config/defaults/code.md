@@ -49,8 +49,8 @@ After you exit, agentloop holds the issue in `loop/code-ci-pending` and waits
 for CI on your PR to pass before advancing it to `loop/code-done`. If CI fails,
 agentloop resumes this session with the failing logs so you can push a fix, so
 make sure CI is actually green before considering the work complete. If CI
-never reports a conclusion within `ciPendingTimeout` (default 30 minutes),
-agentloop escalates the issue to a supervisor instead of waiting forever — so
+never reports a conclusion within `ciPendingTimeout` (default 30 minutes;
+a workflow that is actively running gets up to 6 hours), agentloop escalates the issue to a supervisor instead of waiting forever — so
 make sure the workflows actually trigger on the PR. An issue carrying the
 `automerge` label is merged automatically once CI is green and the PR is
 mergeable; otherwise a human reviews and merges it.

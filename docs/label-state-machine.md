@@ -177,11 +177,13 @@ behaviour).
 The short deadline only applies to CI that has not got going (no check
 queued, runner stuck, workflow misconfigured). Since #1574, if a workflow
 run for the PR's head commit is actively executing (`in_progress` on
-GitHub, `running` on GitLab/Gitea/Forgejo) when the deadline passes, the
+GitHub and Gitea, `running` on GitLab) when the deadline passes, the
 gate keeps waiting, because a slow but healthy CI (for example on a
 loaded runner) is not stuck. Running CI escalates only after 6h, which is
 GitHub Actions' maximum job runtime, so a hung workflow still reaches
-`NeedSupervisor` eventually.
+`NeedSupervisor` eventually. Both limits are measured from when CI first
+reported pending, so time spent queued counts too. If `ciPendingTimeout` is
+set above 6h, that longer value also applies to running CI.
 
 `pendingInfraTimeout` (default 3m) bounds how long the watchdog waits
 before failing a worker Pod that is wedged **before the agent ever

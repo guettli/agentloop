@@ -1200,14 +1200,7 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 		if err != nil && !errors.Is(err, forges.ErrNotFound) {
 			return "", fmt.Errorf("list workflow runs: %w", err)
 		}
-		// Runs come back newest-first, so the first run seen per workflow is the
-		// latest attempt for this commit.
-		seen := map[string]bool{}
-		for _, run := range runs {
-			if run.SHA != sha || seen[run.Title] {
-				continue
-			}
-			seen[run.Title] = true
+		for _, run := range latestRunsForSHA(runs, sha) {
 			verdicts = append(verdicts, workflowRunVerdict(run.Status, run.Conclusion))
 		}
 	}
@@ -1259,12 +1252,7 @@ func (c *Client) IsCIRunning(ctx context.Context, branch, sha string) (bool, err
 		}
 		return false, fmt.Errorf("list workflow runs: %w", err)
 	}
-	seen := map[string]bool{}
-	for _, run := range runs {
-		if run.SHA != sha || seen[run.Title] {
-			continue
-		}
-		seen[run.Title] = true
+	for _, run := range latestRunsForSHA(runs, sha) {
 		if workflowRunIsRunning(run.Status) {
 			return true, nil
 		}
@@ -1272,8 +1260,26 @@ func (c *Client) IsCIRunning(ctx context.Context, branch, sha string) (bool, err
 	return false, nil
 }
 
-// workflowRunIsRunning reports whether a run status means "executing now".
-// GitHub reports in_progress; GitLab, Gitea and Forgejo report running.
+// latestRunsForSHA selects, from runs listed newest-first, the latest attempt
+// per workflow (keyed by Title) for head commit sha. A re-run supersedes the
+// earlier attempts, and runs of other commits on the branch are ignored.
+// GetCIStatus and IsCIRunning share it so their run selection cannot drift.
+func latestRunsForSHA(runs []forges.CIRun, sha string) []forges.CIRun {
+	seen := map[string]bool{}
+	var out []forges.CIRun
+	for _, run := range runs {
+		if run.SHA != sha || seen[run.Title] {
+			continue
+		}
+		seen[run.Title] = true
+		out = append(out, run)
+	}
+	return out
+}
+
+// workflowRunIsRunning reports whether a run status means "executing now":
+// in_progress (GitHub, Gitea) or running (GitLab); both spellings are accepted
+// for every forge.
 // Queued, waiting, pending and requested runs have not started, so they are
 // what the short CI-pending deadline exists to catch.
 func workflowRunIsRunning(status string) bool {
