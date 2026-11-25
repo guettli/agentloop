@@ -143,7 +143,7 @@ func TestWorkerJobGolden(t *testing.T) {
 			d.liveCache = newLiveCache()
 
 			root := t.TempDir()
-			runDir := filepath.Join(root, "acme", "issues", "42", "run-20260101T000000Z")
+			runDir := filepath.Join(root, "acme", "issues", "42.meta", "run-20260101T000000Z")
 			if err := os.MkdirAll(runDir, 0o755); err != nil {
 				t.Fatal(err)
 			}

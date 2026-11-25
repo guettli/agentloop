@@ -778,7 +778,10 @@ func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
 			Endpoint:         "runstore:9090",
 		},
 	}
-	runDir := t.TempDir()
+	runDir := filepath.Join(t.TempDir(), "acme", "issues", "42.meta", "run-20260101T000000Z")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	spec := agent.StartSpec{
 		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
 		Session:    "agentloop-acme-issue-42-code",
@@ -2282,7 +2285,10 @@ func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
 				t.Errorf("WatchdogGrace (%s) is under the unschedulable grace (%s)", grace, d.grace())
 			}
 
-			runDir := t.TempDir()
+			runDir := filepath.Join(t.TempDir(), "acme", "issues", "42.meta", "run-20260101T000000Z")
+			if err := os.MkdirAll(runDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, agent.StartSpec{
 				Config:     &agent.Config{Agent: "claude", Timeout: budgetSecs},
 				Session:    "agentloop-acme-issue-42-code",

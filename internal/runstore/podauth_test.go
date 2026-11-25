@@ -363,3 +363,64 @@ func TestPodVerdictExpires(t *testing.T) {
 		t.Errorf("authenticator called %d times, want 2 (cached once, then expired)", calls)
 	}
 }
+
+// TestPodTokenBoundToRun: a Pod whose run and session the leader recorded
+// (#1540) reaches only that run and that session's snapshot, not another run
+// or session of the same issue.
+func TestPodTokenBoundToRun(t *testing.T) {
+	const ownTS, otherTS = "20261121T000000Z", "20261120T000000Z"
+	podAuth := func(_ context.Context, token string) (PodCaller, error) {
+		if token != testPodToken {
+			return PodCaller{}, errors.New("unknown token")
+		}
+		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7, RunTS: ownTS, Session: "agentloop-demo-issue-7-code"}, nil
+	}
+	_, dial := serveTest(t, WithPodAuthenticator(podAuth))
+	c := dial(testPodToken)
+	ctx := context.Background()
+	at := func(ts string) *runstorepb.RunRef { return &runstorepb.RunRef{Loop: "demo", Issue: 7, RunTs: ts} }
+	ownSess := SessionSnapshotRunTS("agentloop-demo-issue-7-code")
+
+	_, err := c.GetPrompt(ctx, at(ownTS))
+	wantCode(t, "GetPrompt own run", err, codes.NotFound)
+	_, err = c.GetPrompt(ctx, at(otherTS))
+	wantCode(t, "GetPrompt other run of the issue", err, codes.PermissionDenied)
+	_, err = c.GetPrompt(ctx, at(ownSess))
+	wantCode(t, "GetPrompt at the session key", err, codes.PermissionDenied)
+
+	snapshot := func(ts string) error {
+		s, err := c.GetSessionSnapshot(ctx, at(ts))
+		if err != nil {
+			return err
+		}
+		_, err = s.Recv()
+		return err
+	}
+	wantCode(t, "GetSessionSnapshot own session", snapshot(ownSess), codes.NotFound)
+	wantCode(t, "GetSessionSnapshot other session", snapshot(SessionSnapshotRunTS("agentloop-demo-issue-7-review")), codes.PermissionDenied)
+	wantCode(t, "GetSessionSnapshot at the run", snapshot(ownTS), codes.PermissionDenied)
+
+	stream, err := c.PutOutput(ctx)
+	if err != nil {
+		t.Fatalf("PutOutput: %v", err)
+	}
+	_ = stream.Send(&runstorepb.WriteChunk{Ref: at(otherTS), Data: []byte("forged")})
+	_, err = stream.CloseAndRecv()
+	wantCode(t, "PutOutput other run of the issue", err, codes.PermissionDenied)
+	stderr, err := c.PutStderr(ctx)
+	if err != nil {
+		t.Fatalf("PutStderr: %v", err)
+	}
+	_ = stderr.Send(&runstorepb.WriteChunk{Ref: at(ownTS), Data: []byte("own")})
+	_ = stderr.Send(&runstorepb.WriteChunk{Ref: at(otherTS), Data: []byte("forged")})
+	_, err = stderr.CloseAndRecv()
+	wantCode(t, "PutStderr switching to another run of the issue", err, codes.PermissionDenied)
+
+	snap, err := c.PutSessionSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("PutSessionSnapshot: %v", err)
+	}
+	_ = snap.Send(&runstorepb.SnapshotChunk{Ref: at(ownSess), Data: []byte("tree")})
+	_, err = snap.CloseAndRecv()
+	wantCode(t, "PutSessionSnapshot own session", err, codes.OK)
+}

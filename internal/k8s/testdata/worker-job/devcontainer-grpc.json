@@ -17,6 +17,10 @@
     "backoffLimit": 0,
     "template": {
       "metadata": {
+        "annotations": {
+          "agentloop.io/run-ts": "20260101T000000Z",
+          "agentloop.io/session": "agentloop-acme-issue-42-code"
+        },
         "labels": {
           "agentloop.io/issue": "42",
           "agentloop.io/kind": "issue",
@@ -65,7 +69,7 @@
               },
               {
                 "name": "ENVBUILDER_INIT_SCRIPT",
-                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42/run-20260101T000000Z/stderr' '--repo-url' 'https://forge.example/acme/acme.git' '--head-branch' 'main' '--git-credential-helper' '!/usr/local/bin/agentloop git-credential'"
+                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr' '--repo-url' 'https://forge.example/acme/acme.git' '--head-branch' 'main' '--git-credential-helper' '!/usr/local/bin/agentloop git-credential'"
               },
               {
                 "name": "ENVBUILDER_FALLBACK_IMAGE",

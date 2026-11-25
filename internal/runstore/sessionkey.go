@@ -13,7 +13,13 @@ import (
 // finds the snapshot at SessionSnapshotKeyDir(<metaDir>/run-x, session)/
 // SessionSnapshotFile.
 func SessionSnapshotKeyDir(runDir, session string) string {
-	return filepath.Join(filepath.Dir(runDir), "run-sess-"+sanitizePathSegment(session))
+	return filepath.Join(filepath.Dir(runDir), "run-"+SessionSnapshotRunTS(session))
+}
+
+// SessionSnapshotRunTS is the RunRef.RunTS under which session's environment
+// snapshot is stored (the RunTS of SessionSnapshotKeyDir).
+func SessionSnapshotRunTS(session string) string {
+	return "sess-" + sanitizePathSegment(session)
 }
 
 // sanitizePathSegment maps a session name to a safe single path segment. Session
