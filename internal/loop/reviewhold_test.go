@@ -411,9 +411,9 @@ func TestAutoMergeProceedsWithARecordedReview(t *testing.T) {
 	}
 }
 
-// A repo with no review step must be completely unaffected: the gate is wired
-// off the review prompt's own approve route, so a fleet that has not adopted one
-// keeps merging on the CI gate alone.
+// A repo with no review prompt at all must be completely unaffected and keep
+// merging on the CI gate alone. (Production always loads the built-in review;
+// see TestAutoMergeGateIsInertWhenNothingFeedsTheReviewPrompt for that shape.)
 func TestAutoMergeGateIsInertWithoutAReviewPrompt(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done", "automerge")
@@ -426,6 +426,26 @@ func TestAutoMergeGateIsInertWithoutAReviewPrompt(t *testing.T) {
 	}
 	if len(f.merged) != 1 {
 		t.Fatalf("a repo without a review step must still auto-merge: %+v", f.merged)
+	}
+}
+
+// The built-in review prompt is merged into every repo, so "no review step"
+// in production means a review prompt that nothing feeds, not an absent one.
+// Its approve route alone must not wire the gate, or every repo that never
+// opted in parks its automerge PRs forever (guettli/konmon issues #80-#82,
+// PRs #84-#86).
+func TestAutoMergeGateIsInertWhenNothingFeedsTheReviewPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	seedReadyPR(f, "7", "abc123", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt(), prReviewPrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 1 {
+		t.Fatalf("a repo whose review prompt is not wired in must still auto-merge: %+v", f.merged)
 	}
 }
 
