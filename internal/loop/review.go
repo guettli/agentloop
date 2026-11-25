@@ -382,15 +382,24 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 const reviewApprovedKey = "review-approved"
 
 // reviewGateWired reports whether some ReviewsPR prompt in this repo routes into
-// label — i.e. whether label is supposed to be reachable only through a review.
-// False for a repo with no review step, which is what keeps the gate inert for
-// every fleet that has not adopted one.
+// label AND is fed by another prompt — i.e. whether label is supposed to be
+// reachable only through a review. False for a repo with no review step, which
+// is what keeps the gate inert for every fleet that has not adopted one.
+//
+// The feeder check matters because the built-in review prompt is merged into
+// every repo and always routes approve to loop/code-done. Without it the gate
+// was wired fleet-wide, so a repo that never opted in (its code prompt has no
+// ciPassLabel: loop/review) parked every automerge PR forever waiting for an
+// approval nothing could produce (guettli/konmon issues #80-#82, PRs #84-#86).
 func (r *Runner) reviewGateWired(label string) bool {
 	if label == "" {
 		return false
 	}
 	for _, p := range r.Repo.Prompts {
 		if !p.ReviewsPR {
+			continue
+		}
+		if len(config.FeedersOf(r.Repo.Prompts, p)) == 0 {
 			continue
 		}
 		for _, target := range p.Routes {
