@@ -303,7 +303,10 @@ issue, and auto-merge declines an open PR that has none, or one marked
 a human. Two paths deliberately bypass the review: the `code` prompt's
 `no-change` route (there is no PR to review) and a PR that merged while the CI
 gate was still waiting (there is nothing left to block). Repos with no review
-step are unaffected — the gate is wired off the review prompt's own route.
+step are unaffected — the gate is wired only when the review prompt's
+`approve` route targets that label **and** some other prompt feeds the review
+(its `ciPassLabel` or a route points at `loop/review`). The built-in `review`
+prompt is loaded into every repo, so its route alone does not count.
 
 One migration note: an issue already sitting at the coding prompt's
 `outputLabel` when this ships carries no recorded approval, so auto-merge
