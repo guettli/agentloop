@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // fakeReviewAPI answers TokenReviews with status and serves one Pod.
@@ -106,8 +108,8 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 		"zero issue label":    {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "0" }, want: workerIssueLabel},
 		"pod succeeded":       {pod: func(p *Pod) { p.Status.Phase = "Succeeded" }, want: "finished"},
 		"pod failed":          {pod: func(p *Pod) { p.Status.Phase = "Failed" }, want: "finished"},
-		"run without session": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerSessionAnnotation) }, want: workerSessionAnnotation},
-		"session without run": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerRunAnnotation) }, want: workerRunAnnotation},
+		"run without session": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerSessionAnnotation) }, want: `has run "20261121T000000Z" session ""`},
+		"session without run": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerRunAnnotation) }, want: `has run "" session "agentloop-demo-issue-7-code"`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -174,5 +176,42 @@ func TestWorkerRunAnnotations(t *testing.T) {
 	}
 	if _, err := workerRunAnnotations(agent.StartSpec{Session: spec.Session, PromptPath: "/tmp/x/prompt.md"}); err == nil {
 		t.Error("no error for a prompt outside a run dir")
+	}
+	if _, err := workerRunAnnotations(agent.StartSpec{Session: spec.Session, PromptPath: "/data/agentloop/acme/issues/42.meta/run-/prompt.md"}); err == nil {
+		t.Error("no error for an empty run timestamp")
+	}
+}
+
+// TestWorkerRunAnnotationsMatchWorkerKeys locks in the invariant the run
+// binding rests on: the annotations the dispatcher writes equal the RunRefs
+// run-issue sends, for its run (the output dir) and its session snapshot.
+func TestWorkerRunAnnotationsMatchWorkerKeys(t *testing.T) {
+	for _, keyspace := range []string{"issues", runstore.ChatRunsDirName} {
+		t.Run(keyspace, func(t *testing.T) {
+			runDir := filepath.Join("/data/agentloop", "acme", keyspace, "42.meta", "run-20260101T000000Z")
+			spec := agent.StartSpec{
+				Session:    "agentloop-acme-issue-42-code-g2",
+				PromptPath: filepath.Join(runDir, "prompt.md"),
+				OutputPath: filepath.Join(runDir, "output.json"),
+			}
+			ann, err := workerRunAnnotations(spec)
+			if err != nil {
+				t.Fatalf("workerRunAnnotations: %v", err)
+			}
+			run, err := runstore.ParseRunDir(filepath.Dir(spec.OutputPath))
+			if err != nil {
+				t.Fatalf("ParseRunDir(run): %v", err)
+			}
+			snap, err := runstore.ParseRunDir(runstore.SessionSnapshotKeyDir(filepath.Dir(spec.OutputPath), spec.Session))
+			if err != nil {
+				t.Fatalf("ParseRunDir(snapshot): %v", err)
+			}
+			if run.RunTS != ann[workerRunAnnotation] {
+				t.Errorf("worker run RunTS %q, annotation %q", run.RunTS, ann[workerRunAnnotation])
+			}
+			if snap.RunTS != runstore.SessionSnapshotRunTS(ann[workerSessionAnnotation]) {
+				t.Errorf("worker snapshot RunTS %q, want %q", snap.RunTS, runstore.SessionSnapshotRunTS(ann[workerSessionAnnotation]))
+			}
+		})
 	}
 }

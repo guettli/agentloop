@@ -174,6 +174,13 @@ func workerRunAnnotations(spec agent.StartSpec) (map[string]string, error) {
 	if spec.Session == "" {
 		return nil, errors.New("k8s: run binding: the run has no session")
 	}
+	// Fail at dispatch, not on the worker's first RPC, if either key is one
+	// the RunStore would refuse (an empty or non-plain RunTS).
+	for _, ts := range []string{ref.RunTS, runstore.SessionSnapshotRunTS(spec.Session)} {
+		if err := (runstore.RunRef{Loop: ref.Loop, Issue: ref.Issue, RunTS: ts}).Validate(); err != nil {
+			return nil, fmt.Errorf("k8s: run binding: %w", err)
+		}
+	}
 	return map[string]string{workerRunAnnotation: ref.RunTS, workerSessionAnnotation: spec.Session}, nil
 }
 

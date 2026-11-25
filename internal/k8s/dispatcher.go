@@ -300,6 +300,16 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	jobName := SafeJobName("agentloop", d.LoopName,
 		fmt.Sprintf("issue-%d", issue.Number),
 		filepath.Base(filepath.Dir(spec.PromptPath)))
+	// A gRPC worker's RunStore token is bound to this run and session, not
+	// only to the issue (#1540). Checked before anything is staged.
+	var annotations map[string]string
+	if d.GRPC != nil {
+		var err error
+		annotations, err = workerRunAnnotations(spec)
+		if err != nil {
+			return lock.Info{}, err
+		}
+	}
 
 	// Stage the loop's acpx-config next to the rendered prompt on the shared
 	// volume so the worker can load it with --acpx-config. The worker Pod
@@ -356,15 +366,6 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		"agentloop.io/loop":            d.LoopName,
 		"agentloop.io/issue":           strconv.Itoa(issue.Number),
 		kindLabel:                      kind,
-	}
-	// A gRPC worker's RunStore token is bound to this run and session, not
-	// only to the issue (#1540).
-	var annotations map[string]string
-	if d.GRPC != nil {
-		annotations, err = workerRunAnnotations(spec)
-		if err != nil {
-			return lock.Info{}, err
-		}
 	}
 	job := &Job{
 		Metadata: ObjectMeta{Name: jobName, Namespace: d.Namespace, Labels: labels},

@@ -407,4 +407,20 @@ func TestPodTokenBoundToRun(t *testing.T) {
 	_ = stream.Send(&runstorepb.WriteChunk{Ref: at(otherTS), Data: []byte("forged")})
 	_, err = stream.CloseAndRecv()
 	wantCode(t, "PutOutput other run of the issue", err, codes.PermissionDenied)
+	stderr, err := c.PutStderr(ctx)
+	if err != nil {
+		t.Fatalf("PutStderr: %v", err)
+	}
+	_ = stderr.Send(&runstorepb.WriteChunk{Ref: at(ownTS), Data: []byte("own")})
+	_ = stderr.Send(&runstorepb.WriteChunk{Ref: at(otherTS), Data: []byte("forged")})
+	_, err = stderr.CloseAndRecv()
+	wantCode(t, "PutStderr switching to another run of the issue", err, codes.PermissionDenied)
+
+	snap, err := c.PutSessionSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("PutSessionSnapshot: %v", err)
+	}
+	_ = snap.Send(&runstorepb.SnapshotChunk{Ref: at(ownSess), Data: []byte("tree")})
+	_, err = snap.CloseAndRecv()
+	wantCode(t, "PutSessionSnapshot own session", err, codes.OK)
 }
