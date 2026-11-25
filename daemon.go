@@ -224,7 +224,8 @@ func newDaemonCmd() *cobra.Command {
 					if err != nil {
 						return runstore.PodCaller{}, err
 					}
-					return runstore.PodCaller{Pod: run.Pod, Loop: run.Loop, Issue: run.Issue}, nil
+					return runstore.PodCaller{Pod: run.Pod, Loop: run.Loop, Issue: run.Issue,
+						RunTS: run.RunTS, Session: run.Session}, nil
 				}
 				go func() {
 					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,

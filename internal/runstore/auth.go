@@ -49,8 +49,8 @@ func readTokenFile(path string) (string, error) {
 	return token, nil
 }
 
-// PodCaller is the run a pod-bound token belongs to: the worker Pod's own loop
-// and issue, read from labels the worker cannot change.
+// PodCaller is the run a pod-bound token belongs to, read from Pod metadata
+// the worker cannot change.
 type PodCaller struct {
 	// Pod is the worker Pod's name, for logs.
 	Pod string
@@ -58,6 +58,13 @@ type PodCaller struct {
 	// synthetic key for a repo-chat run (see ChatRunKey).
 	Loop  string
 	Issue int
+	// RunTS is the Pod's own run (RunRef.RunTS) and Session its acpx session,
+	// whose snapshot it may read and write (SessionSnapshotRunTS). Both empty
+	// means a Pod dispatched before the leader recorded them; it is limited to
+	// its loop and issue only. Remove that case once no such Pod can be
+	// running.
+	RunTS   string
+	Session string
 	// Expires is when the token stops being valid. The verdict is never
 	// cached past it.
 	Expires time.Time
@@ -183,6 +190,13 @@ func (a *authenticator) podCaller(ctx context.Context, token string) (PodCaller,
 	return pc, nil
 }
 
+// snapshotMethods are the podMethods keyed by the session snapshot
+// (SessionSnapshotRunTS) instead of the run.
+var snapshotMethods = map[string]bool{
+	runstorepb.RunStore_PutSessionSnapshot_FullMethodName: true,
+	runstorepb.RunStore_GetSessionSnapshot_FullMethodName: true,
+}
+
 // refHolder is a request that names a run: PutBytesRequest, WriteChunk and
 // SnapshotChunk.
 type refHolder interface {
@@ -190,7 +204,8 @@ type refHolder interface {
 }
 
 // authorize checks that c may send msg on method: a pod only the podMethods,
-// and only for its own run. Without auth (pod nil) everything is allowed.
+// and only for its own run, or its own session's snapshot. Without auth (pod
+// nil) everything is allowed.
 func authorize(c caller, method string, msg any) error {
 	if c.pod == nil {
 		return nil
@@ -222,6 +237,18 @@ func authorize(c caller, method string, msg any) error {
 		return status.Error(codes.PermissionDenied, fmt.Sprintf(
 			"runstore: Pod %s may only access loop %q issue %d, not loop %q issue %d",
 			c.pod.Pod, c.pod.Loop, c.pod.Issue, ref.GetLoop(), ref.GetIssue()))
+	}
+	if c.pod.RunTS == "" && c.pod.Session == "" {
+		return nil // a Pod from before run binding, see PodCaller
+	}
+	want := c.pod.RunTS
+	if snapshotMethods[method] {
+		want = SessionSnapshotRunTS(c.pod.Session)
+	}
+	if ref.GetRunTs() != want {
+		return status.Error(codes.PermissionDenied, fmt.Sprintf(
+			"runstore: Pod %s may only access run %q on %s, not %q",
+			c.pod.Pod, want, method, ref.GetRunTs()))
 	}
 	return nil
 }

@@ -17,6 +17,10 @@
     "backoffLimit": 0,
     "template": {
       "metadata": {
+        "annotations": {
+          "agentloop.io/run-ts": "20260101T000000Z",
+          "agentloop.io/session": "agentloop-acme-issue-42-code"
+        },
         "labels": {
           "agentloop.io/issue": "42",
           "agentloop.io/kind": "issue",
@@ -39,11 +43,11 @@
               "--clone-dir",
               "/data/agentloop/acme/issues/42",
               "--prompt",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md",
               "--output",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/output.json",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json",
               "--stderr",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/stderr",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr",
               "--repo-url",
               "https://forge.example/acme/acme.git",
               "--head-branch",

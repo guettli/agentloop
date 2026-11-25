@@ -357,6 +357,15 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		"agentloop.io/issue":           strconv.Itoa(issue.Number),
 		kindLabel:                      kind,
 	}
+	// A gRPC worker's RunStore token is bound to this run and session, not
+	// only to the issue (#1540).
+	var annotations map[string]string
+	if d.GRPC != nil {
+		annotations, err = workerRunAnnotations(spec)
+		if err != nil {
+			return lock.Info{}, err
+		}
+	}
 	job := &Job{
 		Metadata: ObjectMeta{Name: jobName, Namespace: d.Namespace, Labels: labels},
 		Spec: JobSpec{
@@ -364,7 +373,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 			ActiveDeadlineSeconds:   &timeoutSecs,
 			TTLSecondsAfterFinished: &ttl,
 			Template: PodTemplateSpec{
-				Metadata: ObjectMeta{Name: jobName, Labels: labels},
+				Metadata: ObjectMeta{Name: jobName, Labels: labels, Annotations: annotations},
 				Spec:     podSpec,
 			},
 		},

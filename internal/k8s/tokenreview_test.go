@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 // fakeReviewAPI answers TokenReviews with status and serves one Pod.
@@ -62,6 +64,10 @@ func workerPod() Pod {
 			workerLoopLabel:  "demo",
 			workerIssueLabel: "7",
 		},
+		Annotations: map[string]string{
+			workerRunAnnotation:     "20261121T000000Z",
+			workerSessionAnnotation: "agentloop-demo-issue-7-code",
+		},
 	}}
 }
 
@@ -71,7 +77,7 @@ func TestReviewWorkerToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReviewWorkerToken: %v", err)
 	}
-	if run != (WorkerRun{Pod: "agentloop-demo-issue-7-run-x", Loop: "demo", Issue: 7}) {
+	if run != (WorkerRun{Pod: "agentloop-demo-issue-7-run-x", Loop: "demo", Issue: 7, RunTS: "20261121T000000Z", Session: "agentloop-demo-issue-7-code"}) {
 		t.Errorf("run = %+v", run)
 	}
 	if sent.Spec.Token != "tok" || len(sent.Spec.Audiences) != 1 || sent.Spec.Audiences[0] != RunStoreAudience {
@@ -87,19 +93,21 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 		pod    func(*Pod)
 		want   string
 	}{
-		"not authenticated": {status: func(s *tokenReviewStatus) { s.Authenticated = false; s.Error = "expired" }, want: "not authenticated"},
-		"wrong audience":    {status: func(s *tokenReviewStatus) { s.Audiences = []string{"https://kubernetes.default.svc"} }, want: "audiences"},
-		"other namespace":   {status: func(s *tokenReviewStatus) { s.User.Username = "system:serviceaccount:other:agentloop-worker" }, want: "namespace"},
-		"not an SA":         {status: func(s *tokenReviewStatus) { s.User.Username = "alice" }, want: "namespace"},
-		"not pod bound":     {status: func(s *tokenReviewStatus) { s.User.Extra = nil }, want: "not bound to a Pod"},
-		"pod gone":          {status: func(s *tokenReviewStatus) { s.User.Extra[podNameExtra] = []string{"gone"} }, want: "get Pod"},
-		"pod replaced":      {pod: func(p *Pod) { p.Metadata.UID = "uid-2" }, want: "UID"},
-		"not a worker":      {pod: func(p *Pod) { p.Metadata.Labels[workerNameLabel] = "agentloop-prebuild" }, want: "not an agentloop worker"},
-		"no loop label":     {pod: func(p *Pod) { delete(p.Metadata.Labels, workerLoopLabel) }, want: workerLoopLabel},
-		"bad issue label":   {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "x" }, want: workerIssueLabel},
-		"zero issue label":  {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "0" }, want: workerIssueLabel},
-		"pod succeeded":     {pod: func(p *Pod) { p.Status.Phase = "Succeeded" }, want: "finished"},
-		"pod failed":        {pod: func(p *Pod) { p.Status.Phase = "Failed" }, want: "finished"},
+		"not authenticated":   {status: func(s *tokenReviewStatus) { s.Authenticated = false; s.Error = "expired" }, want: "not authenticated"},
+		"wrong audience":      {status: func(s *tokenReviewStatus) { s.Audiences = []string{"https://kubernetes.default.svc"} }, want: "audiences"},
+		"other namespace":     {status: func(s *tokenReviewStatus) { s.User.Username = "system:serviceaccount:other:agentloop-worker" }, want: "namespace"},
+		"not an SA":           {status: func(s *tokenReviewStatus) { s.User.Username = "alice" }, want: "namespace"},
+		"not pod bound":       {status: func(s *tokenReviewStatus) { s.User.Extra = nil }, want: "not bound to a Pod"},
+		"pod gone":            {status: func(s *tokenReviewStatus) { s.User.Extra[podNameExtra] = []string{"gone"} }, want: "get Pod"},
+		"pod replaced":        {pod: func(p *Pod) { p.Metadata.UID = "uid-2" }, want: "UID"},
+		"not a worker":        {pod: func(p *Pod) { p.Metadata.Labels[workerNameLabel] = "agentloop-prebuild" }, want: "not an agentloop worker"},
+		"no loop label":       {pod: func(p *Pod) { delete(p.Metadata.Labels, workerLoopLabel) }, want: workerLoopLabel},
+		"bad issue label":     {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "x" }, want: workerIssueLabel},
+		"zero issue label":    {pod: func(p *Pod) { p.Metadata.Labels[workerIssueLabel] = "0" }, want: workerIssueLabel},
+		"pod succeeded":       {pod: func(p *Pod) { p.Status.Phase = "Succeeded" }, want: "finished"},
+		"pod failed":          {pod: func(p *Pod) { p.Status.Phase = "Failed" }, want: "finished"},
+		"run without session": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerSessionAnnotation) }, want: workerSessionAnnotation},
+		"session without run": {pod: func(p *Pod) { delete(p.Metadata.Annotations, workerRunAnnotation) }, want: workerRunAnnotation},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -130,5 +138,41 @@ func TestReviewWorkerTokenAcceptsTerminatingPod(t *testing.T) {
 	c, _ := fakeReviewAPI(t, validReview(), pod)
 	if _, err := c.ReviewWorkerToken(context.Background(), "tok"); err != nil {
 		t.Fatalf("terminating Pod rejected: %v", err)
+	}
+}
+
+// TestReviewWorkerTokenUnboundPod: a Pod dispatched before the leader recorded
+// its run is still accepted, limited to its loop and issue (empty RunTS and
+// Session), so an upgrade does not cut off workers already running.
+func TestReviewWorkerTokenUnboundPod(t *testing.T) {
+	pod := workerPod()
+	pod.Metadata.Annotations = nil
+	c, _ := fakeReviewAPI(t, validReview(), pod)
+	run, err := c.ReviewWorkerToken(context.Background(), "tok")
+	if err != nil {
+		t.Fatalf("ReviewWorkerToken: %v", err)
+	}
+	if run != (WorkerRun{Pod: "agentloop-demo-issue-7-run-x", Loop: "demo", Issue: 7}) {
+		t.Errorf("run = %+v", run)
+	}
+}
+
+func TestWorkerRunAnnotations(t *testing.T) {
+	spec := agent.StartSpec{
+		Session:    "agentloop-acme-issue-42-code",
+		PromptPath: "/data/agentloop/acme/issues/42.meta/run-20260101T000000Z/prompt.md",
+	}
+	got, err := workerRunAnnotations(spec)
+	if err != nil {
+		t.Fatalf("workerRunAnnotations: %v", err)
+	}
+	if got[workerRunAnnotation] != "20260101T000000Z" || got[workerSessionAnnotation] != "agentloop-acme-issue-42-code" || len(got) != 2 {
+		t.Errorf("annotations = %v", got)
+	}
+	if _, err := workerRunAnnotations(agent.StartSpec{PromptPath: spec.PromptPath}); err == nil {
+		t.Error("no error for a run without a session")
+	}
+	if _, err := workerRunAnnotations(agent.StartSpec{Session: spec.Session, PromptPath: "/tmp/x/prompt.md"}); err == nil {
+		t.Error("no error for a prompt outside a run dir")
 	}
 }

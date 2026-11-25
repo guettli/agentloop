@@ -273,14 +273,19 @@ daemon that still has it set logs a warning at startup and ignores it.
   because envbuilder fails on read-only mounts, and projected volumes are
   always read-only. The Job spec itself holds no secret. The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
   and reads the run from the Pod's `agentloop.io/loop` and `agentloop.io/issue`
-  labels. Such a caller may only:
+  labels and its `agentloop.io/run-ts` and `agentloop.io/session`
+  annotations, which the dispatcher sets. Such a caller may only:
   - read its prompt and acpx-config, write its output and stderr, read its
-    output back, record the agent that finally ran in its acpx-config, and
-    save and restore its session snapshot, all for its own loop and issue;
+    output back, and record the agent that finally ran in its acpx-config, all
+    for its own run;
+  - save and restore the session snapshot of its own acpx session;
   - pull and push the agent credential (until #1540 step 3).
 
-  It may not stage a prompt, or touch another issue's or loop's run. Every
-  message of a stream is checked, not only the first.
+  It may not stage a prompt, or touch another run, even of the same issue,
+  another session's snapshot, or another issue's or loop's run. Every message
+  of a stream is checked, not only the first. A Pod without the two
+  annotations was dispatched by an older leader; it is limited to its loop and
+  issue, and the leader logs a warning for it.
   Workers on Liqo virtual nodes get the same token: Liqo requests it from the
   local API server for the local Pod.
 
