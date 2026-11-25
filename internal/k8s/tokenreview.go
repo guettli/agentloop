@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // RunStoreAudience is the audience of the projected ServiceAccount token a
@@ -25,8 +30,12 @@ const (
 	managedByValue   = "agentloop"
 	workerLoopLabel  = "agentloop.io/loop"
 	workerIssueLabel = "agentloop.io/issue"
-	podNameExtra     = "authentication.kubernetes.io/pod-name"
-	podUIDExtra      = "authentication.kubernetes.io/pod-uid"
+	// The run and acpx session the Pod was dispatched for. Annotations, not
+	// labels: a session name can exceed a label value's 63 characters.
+	workerRunAnnotation     = "agentloop.io/run-ts"
+	workerSessionAnnotation = "agentloop.io/session"
+	podNameExtra            = "authentication.kubernetes.io/pod-name"
+	podUIDExtra             = "authentication.kubernetes.io/pod-uid"
 )
 
 // tokenReview is the minimal authentication.k8s.io/v1 TokenReview shape.
@@ -57,6 +66,10 @@ type WorkerRun struct {
 	Pod   string
 	Loop  string
 	Issue int
+	// RunTS and Session are empty for a Pod dispatched before the leader
+	// recorded them (see runstore.PodCaller).
+	RunTS   string
+	Session string
 }
 
 // ReviewWorkerToken verifies a worker's RunStore token with a TokenReview and
@@ -66,7 +79,8 @@ type WorkerRun struct {
 //   - of a ServiceAccount in the client's namespace,
 //   - bound to a Pod that still exists with the same UID and has not finished
 //     (a terminating Pod may still save its state),
-//   - and that Pod being an agentloop worker with loop and issue labels.
+//   - and that Pod being an agentloop worker with loop and issue labels and
+//     run and session annotations.
 //
 // Workers on Liqo virtual nodes get the same Pod-bound token: Liqo requests it
 // from this cluster's API server for the local Pod (verified on p16, #1540).
@@ -118,11 +132,12 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 	if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
 		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has finished (phase %q)", podName, pod.Status.Phase)
 	}
-	return workerRunFromLabels(podName, pod.Metadata.Labels)
+	return workerRunFromMeta(podName, pod.Metadata)
 }
 
-// workerRunFromLabels reads a worker Pod's run from its labels.
-func workerRunFromLabels(podName string, labels map[string]string) (WorkerRun, error) {
+// workerRunFromMeta reads a worker Pod's run from its labels and annotations.
+func workerRunFromMeta(podName string, meta ObjectMeta) (WorkerRun, error) {
+	labels := meta.Labels
 	if labels[workerNameLabel] != workerNameValue || labels[managedByLabel] != managedByValue {
 		return WorkerRun{}, fmt.Errorf("k8s: Pod %s is not an agentloop worker", podName)
 	}
@@ -134,7 +149,39 @@ func workerRunFromLabels(podName string, labels map[string]string) (WorkerRun, e
 	if err != nil || issue <= 0 {
 		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has no valid %s label: %q", podName, workerIssueLabel, labels[workerIssueLabel])
 	}
-	return WorkerRun{Pod: podName, Loop: loop, Issue: issue}, nil
+	run := WorkerRun{Pod: podName, Loop: loop, Issue: issue,
+		RunTS: meta.Annotations[workerRunAnnotation], Session: meta.Annotations[workerSessionAnnotation]}
+	if run.RunTS == "" && run.Session == "" {
+		slog.Warn("worker Pod has no run binding; limiting it to its loop and issue only (dispatched by an older leader)",
+			"component", "k8s", "pod", podName)
+		return run, nil
+	}
+	if run.RunTS == "" || run.Session == "" {
+		return WorkerRun{}, fmt.Errorf("k8s: Pod %s needs both %s and %s annotations, has run %q session %q",
+			podName, workerRunAnnotation, workerSessionAnnotation, run.RunTS, run.Session)
+	}
+	return run, nil
+}
+
+// workerRunAnnotations binds a gRPC worker Pod to its run and session, which
+// ReviewWorkerToken reads back so the RunStore can refuse other runs of the
+// same issue.
+func workerRunAnnotations(spec agent.StartSpec) (map[string]string, error) {
+	ref, err := runstore.ParseRunDir(filepath.Dir(spec.PromptPath))
+	if err != nil {
+		return nil, fmt.Errorf("k8s: run binding: %w", err)
+	}
+	if spec.Session == "" {
+		return nil, errors.New("k8s: run binding: the run has no session")
+	}
+	// Fail at dispatch, not on the worker's first RPC, if either key is one
+	// the RunStore would refuse (an empty or non-plain RunTS).
+	for _, ts := range []string{ref.RunTS, runstore.SessionSnapshotRunTS(spec.Session)} {
+		if err := (runstore.RunRef{Loop: ref.Loop, Issue: ref.Issue, RunTS: ts}).Validate(); err != nil {
+			return nil, fmt.Errorf("k8s: run binding: %w", err)
+		}
+	}
+	return map[string]string{workerRunAnnotation: ref.RunTS, workerSessionAnnotation: spec.Session}, nil
 }
 
 // serviceAccountNamespace parses "system:serviceaccount:<ns>:<name>".
