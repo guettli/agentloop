@@ -93,9 +93,9 @@ func WithPodAuthenticator(fn PodAuthenticator) ServerOption {
 // RUNSTORE_TOKEN gone (#1540), no gRPC caller may stage a prompt; only a test
 // server started WithoutAuth serves PutPrompt.
 //
-// The credential RPCs stay until #1540 step 3 moves the Anthropic credential
-// out of the worker; PutCredential is already filtered to the token file
-// (#1542).
+// The credential RPCs are refused (WithCredentialRPCs(false)) when every
+// worker uses the model proxy (#1585); PutCredential is filtered to the token
+// file (#1542).
 var podMethods = map[string]bool{
 	runstorepb.RunStore_GetPrompt_FullMethodName:          true,
 	runstorepb.RunStore_GetConfig_FullMethodName:          true,
