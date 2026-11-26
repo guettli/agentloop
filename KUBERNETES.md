@@ -1665,10 +1665,27 @@ actually using?".
 | Subject              | Credential                            | Where it lives                              |
 |---|---|---|
 | agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
-| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
+| agent CLI → provider | OAuth token (Claude subscription) | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
+| agent CLI → provider | API key | A `Secret` (today `agentloop-worker-env`) |
 
 The rest of this section focuses on the **agent** half. For the forge half,
 see README "Running" (agentloop reuses the forge CLI's own resolution).
+
+### Which mode to use
+
+- **Hosted / SaaS: API keys only.** A hosted AgentLoop must not store or
+  forward its customers' Claude subscription logins. It runs every customer on
+  an API key: the customer's own, or one per customer with a spend limit
+  (decided 2026-11-26, #1516, #1585).
+- **Self-hosted: either.** An operator running AgentLoop for their own repos
+  can use their own Claude subscription login (the rest of this section) or an
+  API key.
+
+An API key works today: put `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) in
+`agentloop-worker-env` (see "Injecting secrets into workers"). It outranks the
+subscription login, and the subscription preflight is skipped. The catch: the
+key is then in the worker's environment, so the agent can read it. #1585 moves
+it into a proxy in the daemon, so it never enters a worker Pod.
 
 ### Where the Claude credential lives, and why
 
@@ -1928,7 +1945,7 @@ Reference it on the **worker** Pod template (the per-issue Job that runs
 
 ```yaml
 env:
-  - { name: ANTHROPIC_BASE_URL, value: "https://openrouter.ai/api/v1" }
+  - { name: ANTHROPIC_BASE_URL, value: "https://openrouter.ai/api" }   # the CLI appends /v1/messages
 envFrom:
   - secretRef: { name: openrouter }
 ```
