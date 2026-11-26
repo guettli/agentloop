@@ -52,8 +52,11 @@ func useModelProxy(cfg *agent.Config, tokenFile string) (bool, error) {
 		return false, fmt.Errorf("%s is set, so the agent must use the model proxy, but the acpx-config routes to OpenRouter: point the proxy at OpenRouter (--model-proxy-upstream) instead", k8s.ModelProxyURLEnv)
 	}
 	if cfg != nil {
-		for _, a := range cfg.AllAgents() {
-			if a != "claude" {
+		// The agents this run uses: Agents and Agent. Not AllAgents: a tool
+		// override (e.g. a gemini review tool) is only used when the leader
+		// applied it, and then it is already in Agents.
+		for _, a := range append([]string{cfg.Agent}, cfg.Agents...) {
+			if a != "" && a != "claude" {
 				return false, fmt.Errorf("%s is set, so the agent must use the model proxy, but the acpx-config uses agent %q: only claude can use the proxy", k8s.ModelProxyURLEnv, a)
 			}
 		}

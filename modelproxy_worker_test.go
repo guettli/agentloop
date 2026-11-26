@@ -97,6 +97,28 @@ func TestUseModelProxyRefusesConflicts(t *testing.T) {
 			t.Fatalf("err = %v, want one naming codex", err)
 		}
 	})
+	t.Run("tool agent is not this run's agent", func(t *testing.T) {
+		clearModelEnv(t)
+		t.Setenv(k8s.ModelProxyURLEnv, "http://proxy:8091")
+		// The shape of a real loop config: claude, plus a gemini tool the
+		// review prompt selects. A plan or code run uses claude only.
+		cfg, err := agent.ParseConfig([]byte("agent: claude\ntools:\n  - name: gemini\n    label: ai/gemini\n    agent: gemini\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if on, err := useModelProxy(cfg, tokenFile(t, "tok")); !on || err != nil {
+			t.Fatalf("got %v, %v; want the proxy on", on, err)
+		}
+		gem, err := cfg.ResolveTool("gemini")
+		if err != nil {
+			t.Fatal(err)
+		}
+		clearModelEnv(t)
+		t.Setenv(k8s.ModelProxyURLEnv, "http://proxy:8091")
+		if _, err := useModelProxy(gem, tokenFile(t, "tok")); err == nil || !strings.Contains(err.Error(), "gemini") {
+			t.Fatalf("gemini tool run: err = %v, want one naming gemini", err)
+		}
+	})
 	t.Run("relative url", func(t *testing.T) {
 		clearModelEnv(t)
 		t.Setenv(k8s.ModelProxyURLEnv, "agentloop-runstore:8091")
