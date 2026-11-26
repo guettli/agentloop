@@ -1984,18 +1984,22 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
   `--model-proxy-upstream`, both or neither. The upstream is the base URL
   without `/v1`: `https://api.anthropic.com`, or `https://openrouter.ai/api`
   (OpenRouter takes the key as `x-api-key` too, verified 2026-11-26). It must
-  be `https`.
+  be `https`, with no user info, query or fragment, and must not end in `/v1`.
+  The daemon checks this before anything else at startup.
 - **The key:** `MODEL_PROXY_API_KEY` in `agentloop-secrets`, which only the
   leader loads. With the flags set and the key missing, the daemon refuses to
   start.
 - **Endpoints:** only `POST /v1/messages`, `POST /v1/messages/count_tokens` and
-  `GET /v1/models` are forwarded. Everything else gets a 404 and a WARN line
+  `GET /v1/models` are forwarded, in their plain spelling, without `Upgrade`.
+  An authenticated caller asking for anything else gets a 404 and a WARN line
   `model proxy: refused endpoint` naming the path, so the key cannot reach the
-  rest of the provider's API.
+  rest of the provider's API. An unauthenticated caller gets a 401 first.
 - **Auth:** the caller's token is the worker's Pod-bound RunStore token (see
   "RunStore authentication"), sent as `Authorization: Bearer` (or
-  `x-api-key`). A verdict is cached for a minute, so a token copied out of a
-  Pod stops working at most a minute after the Pod is deleted.
+  `x-api-key`). The leader refuses a token whose Pod is deleted or has
+  finished (Succeeded/Failed). A verdict is cached for a minute, so a token
+  copied out of a Pod stops working at most a minute after its Pod finished or
+  was deleted.
 - **Errors:** upstream 4xx/5xx pass through to the agent unchanged and are
   logged at WARN (`model proxy: upstream returned an error`) with the loop,
   issue and status: 401/403 means the key was refused, 402 no credit, 429 a

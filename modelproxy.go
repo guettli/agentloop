@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"time"
 
@@ -24,14 +23,18 @@ type modelProxyFlags struct {
 // enabled reports whether the proxy is configured. validate must have passed.
 func (f modelProxyFlags) enabled() bool { return f.addr != "" }
 
-// validate fails on a half-set configuration and on a missing API key, so a
-// typo cannot leave workers without a model provider.
+// validate fails on a half-set configuration, a bad upstream URL and a
+// missing API key, before the daemon sets anything else up, so a typo cannot
+// leave workers without a model provider.
 func (f modelProxyFlags) validate() error {
 	if f.addr == "" && f.upstream == "" {
 		return nil
 	}
 	if f.addr == "" || f.upstream == "" {
 		return errors.New("--model-proxy-addr and --model-proxy-upstream must be set together")
+	}
+	if _, err := modelproxy.ParseUpstream(f.upstream); err != nil {
+		return fmt.Errorf("--model-proxy-upstream: %w", err)
 	}
 	if os.Getenv(modelproxy.APIKeyEnv) == "" {
 		return fmt.Errorf("--model-proxy-upstream is set but %s is empty: put the provider API key in agentloop-secrets", modelproxy.APIKeyEnv)
@@ -44,12 +47,8 @@ func (f modelProxyFlags) validate() error {
 // workers still need it while the daemon drains them, and it ends with the
 // process.
 func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator) error {
-	upstream, err := url.Parse(f.upstream)
-	if err != nil {
-		return fmt.Errorf("--model-proxy-upstream: %w", err)
-	}
 	h, err := modelproxy.New(modelproxy.Config{
-		Upstream: upstream,
+		Upstream: f.upstream,
 		APIKey:   os.Getenv(modelproxy.APIKeyEnv),
 		Auth:     runstore.CachePodAuthenticator(auth),
 	})
@@ -67,6 +66,6 @@ func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator) error {
 			slog.Error("model proxy stopped", "component", "modelproxy", "err", err)
 		}
 	}()
-	slog.Info("model proxy listening", "component", "modelproxy", "addr", f.addr, "upstream", upstream.String())
+	slog.Info("model proxy listening", "component", "modelproxy", "addr", f.addr, "upstream", f.upstream)
 	return nil
 }

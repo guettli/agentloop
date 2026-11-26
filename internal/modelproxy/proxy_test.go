@@ -7,10 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/modelproxy"
 	"github.com/guettli/agentloop/internal/runstore"
@@ -29,7 +29,13 @@ func auth(_ context.Context, token string) (runstore.PodCaller, error) {
 }
 
 type seen struct {
-	path, query, apiKey, authz, body string
+	path, rawPath, query, apiKey, authz, cookie, upgrade, body string
+}
+
+func record(r *http.Request) seen {
+	b, _ := io.ReadAll(r.Body)
+	return seen{r.URL.Path, r.URL.RawPath, r.URL.RawQuery, r.Header.Get("X-Api-Key"), r.Header.Get("Authorization"),
+		r.Header.Get("Cookie"), r.Header.Get("Upgrade"), string(b)}
 }
 
 // newProxy starts a TLS upstream under /api and a proxy in front of it.
@@ -41,11 +47,7 @@ func newProxy(t *testing.T, upstream http.HandlerFunc) (*httptest.Server, *atomi
 		upstream(w, r)
 	}))
 	t.Cleanup(up.Close)
-	u, err := url.Parse(up.URL + "/api")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := modelproxy.New(modelproxy.Config{Upstream: u, APIKey: realKey, Auth: auth})
+	h, err := modelproxy.New(modelproxy.Config{Upstream: up.URL + "/api", APIKey: realKey, Auth: auth})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,43 +76,76 @@ func post(t *testing.T, url string, hdr map[string]string, body string) *http.Re
 func TestForwardsWithRealKey(t *testing.T) {
 	got := make(chan seen, 1)
 	px, _ := newProxy(t, func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		got <- seen{r.URL.Path, r.URL.RawQuery, r.Header.Get("X-Api-Key"), r.Header.Get("Authorization"), string(b)}
+		got <- record(r)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	})
-	for _, hdr := range []map[string]string{
-		{"Authorization": "Bearer " + podToken},
-		{"X-Api-Key": podToken},
+	for _, c := range []struct {
+		path string
+		hdr  map[string]string
+	}{
+		{"/v1/messages?beta=true", map[string]string{"Authorization": "Bearer " + podToken}},
+		{"/v1/messages?beta=true", map[string]string{"X-Api-Key": podToken, "Cookie": "a=b", "Connection": "Upgrade", "Upgrade": "websocket"}},
+		// An encoded spelling of an allowed path goes upstream in plain form.
+		{"/v1/%6Dessages?beta=true", map[string]string{"Authorization": "Bearer " + podToken}},
 	} {
-		resp := post(t, px.URL+"/v1/messages?beta=true", hdr, `{"model":"m"}`)
+		resp := post(t, px.URL+c.path, c.hdr, `{"model":"m"}`)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status %d", resp.StatusCode)
+			t.Fatalf("%s: status %d", c.path, resp.StatusCode)
 		}
 		s := <-got
-		want := seen{"/api/v1/messages", "beta=true", realKey, "", `{"model":"m"}`}
+		want := seen{path: "/api/v1/messages", query: "beta=true", apiKey: realKey, body: `{"model":"m"}`}
 		if s != want {
 			t.Fatalf("upstream saw %+v, want %+v", s, want)
 		}
 	}
 }
 
-func TestStreamsEachEvent(t *testing.T) {
-	release := make(chan struct{})
-	px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: one\n\n")
-		w.(http.Flusher).Flush()
-		<-release
-		_, _ = io.WriteString(w, "event: two\n\n")
-	})
-	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, "{}")
-	defer func() { _ = resp.Body.Close() }()
-	line, err := bufio.NewReader(resp.Body).ReadString('\n')
-	close(release) // only after the first event arrived: it was not buffered
-	if err != nil || line != "event: one\n" {
-		t.Fatalf("first line %q, err %v", line, err)
+// TestStreamsEachChunk proves the proxy does not hold a chunk back: the
+// upstream sends the second chunk only after the client read the first. The
+// content type is not text/event-stream on purpose, which ReverseProxy would
+// flush anyway; this tests FlushInterval and the recorder's Unwrap.
+func TestStreamsEachChunk(t *testing.T) {
+	for _, ct := range []string{"text/event-stream", "application/octet-stream"} {
+		t.Run(ct, func(t *testing.T) {
+			release := make(chan struct{})
+			px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", ct)
+				_, _ = io.WriteString(w, "event: one\n\n")
+				w.(http.Flusher).Flush()
+				<-release
+				_, _ = io.WriteString(w, "event: two\n\n")
+			})
+			defer close(release)
+			type result struct {
+				line string
+				err  error
+			}
+			// The request runs in a goroutine: a buffering proxy holds back
+			// even the response headers, so Do itself would block.
+			first := make(chan result, 1)
+			go func() {
+				req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/messages", strings.NewReader("{}"))
+				req.Header.Set("Authorization", "Bearer "+podToken)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					first <- result{err: err}
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				line, err := bufio.NewReader(resp.Body).ReadString('\n')
+				first <- result{line, err}
+			}()
+			select {
+			case r := <-first:
+				if r.err != nil || r.line != "event: one\n" {
+					t.Fatalf("first line %q, err %v", r.line, r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("first chunk did not arrive: the proxy buffers the response")
+			}
+		})
 	}
 }
 
@@ -125,6 +160,7 @@ func TestRefusesWithoutUpstreamCall(t *testing.T) {
 		{"wrong token", http.MethodPost, "/v1/messages", map[string]string{"Authorization": "Bearer nope"}, http.StatusUnauthorized},
 		{"other endpoint", http.MethodPost, "/v1/files", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
 		{"wrong method", http.MethodGet, "/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
+		{"double slash", http.MethodPost, "//v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
 		{"path escape", http.MethodPost, "/v1/messages/../organizations", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
 	}
 	for _, c := range cases {
@@ -160,18 +196,37 @@ func TestPassesUpstreamError(t *testing.T) {
 }
 
 func TestNewRejectsIncompleteConfig(t *testing.T) {
-	good, _ := url.Parse("https://api.anthropic.com")
-	plain, _ := url.Parse("http://api.anthropic.com")
-	rel, _ := url.Parse("/api")
+	const good = "https://api.anthropic.com"
 	for name, cfg := range map[string]modelproxy.Config{
 		"no upstream": {APIKey: realKey, Auth: auth},
-		"relative":    {Upstream: rel, APIKey: realKey, Auth: auth},
-		"plain http":  {Upstream: plain, APIKey: realKey, Auth: auth},
 		"no key":      {Upstream: good, Auth: auth},
 		"no auth":     {Upstream: good, APIKey: realKey},
 	} {
 		if _, err := modelproxy.New(cfg); err == nil {
 			t.Errorf("%s: New succeeded", name)
+		}
+	}
+}
+
+func TestParseUpstream(t *testing.T) {
+	for raw, wantPath := range map[string]string{
+		"https://api.anthropic.com":  "",
+		"https://openrouter.ai/api":  "/api",
+		"https://openrouter.ai/api/": "/api",
+		"https://api.anthropic.com/": "",
+	} {
+		u, err := modelproxy.ParseUpstream(raw)
+		if err != nil || u.Path != wantPath {
+			t.Errorf("%s: got %v, %v; want path %q", raw, u, err, wantPath)
+		}
+	}
+	for _, raw := range []string{
+		"", "/api", "http://api.anthropic.com", "https://u:p@api.anthropic.com",
+		"https://api.anthropic.com?x=1", "https://api.anthropic.com#f",
+		"https://openrouter.ai/api/v1", "https://api.anthropic.com/v1/",
+	} {
+		if _, err := modelproxy.ParseUpstream(raw); err == nil {
+			t.Errorf("%q: accepted", raw)
 		}
 	}
 }

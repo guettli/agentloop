@@ -7,6 +7,7 @@
 package modelproxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,8 +29,8 @@ const APIKeyEnv = "MODEL_PROXY_API_KEY"
 type Config struct {
 	// Upstream is the provider's base URL without /v1, e.g.
 	// https://api.anthropic.com or https://openrouter.ai/api. The request path
-	// is appended to it.
-	Upstream *url.URL
+	// is appended to it. See ParseUpstream.
+	Upstream string
 	// APIKey is sent upstream as x-api-key. Anthropic and OpenRouter both take
 	// it there (OpenRouter verified 2026-11-26, #1585).
 	APIKey string
@@ -47,13 +48,32 @@ var allowed = map[string]string{
 	"/v1/models":                http.MethodGet,
 }
 
+// ParseUpstream parses and checks an upstream base URL: absolute https, no
+// user info, query or fragment, and not ending in /v1 (the request path
+// already starts with /v1).
+func ParseUpstream(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("modelproxy: upstream: %w", err)
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("modelproxy: upstream %q must be an absolute https URL: the proxy sends the API key to it", u.Redacted())
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("modelproxy: upstream %q must not carry user info, a query or a fragment", u.Redacted())
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	if strings.HasSuffix(u.Path, "/v1") {
+		return nil, fmt.Errorf("modelproxy: upstream %q ends in /v1; give the base URL without it (the request path starts with /v1)", u.Redacted())
+	}
+	return u, nil
+}
+
 // New returns the proxy handler. It fails when a field of cfg is missing.
 func New(cfg Config) (http.Handler, error) {
-	if cfg.Upstream == nil || cfg.Upstream.Scheme == "" || cfg.Upstream.Host == "" {
-		return nil, errors.New("modelproxy: upstream URL is missing or not absolute")
-	}
-	if cfg.Upstream.Scheme != "https" {
-		return nil, fmt.Errorf("modelproxy: upstream %s must use https: the proxy sends the API key to it", cfg.Upstream)
+	upstream, err := ParseUpstream(cfg.Upstream)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("modelproxy: API key is empty (set %s)", APIKeyEnv)
@@ -61,11 +81,17 @@ func New(cfg Config) (http.Handler, error) {
 	if cfg.Auth == nil {
 		return nil, errors.New("modelproxy: no Pod token authenticator")
 	}
-	upstream := *cfg.Upstream
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(&upstream)
+			r.SetURL(upstream)
+			// Send the allowed path in its plain spelling (ServeHTTP matched
+			// the decoded path), never an encoded variant the caller chose.
+			r.Out.URL.Path = upstream.Path + r.In.URL.Path
+			r.Out.URL.RawPath = ""
 			r.Out.Host = upstream.Host
+			// The Messages API is plain request/response; never open a tunnel
+			// that carries the key.
+			r.Out.Header.Del("Upgrade")
 			// The caller's credential is its Pod token. It must not reach the
 			// provider, and the provider must not see a second credential.
 			r.Out.Header.Del("Authorization")
@@ -77,12 +103,19 @@ func New(cfg Config) (http.Handler, error) {
 		// once.
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				// The agent hung up (e.g. it cancelled the turn); nobody reads
+				// an answer.
+				slog.DebugContext(r.Context(), "model proxy: caller went away", "component", "modelproxy", "path", r.URL.Path)
+				w.WriteHeader(statusClientClosed)
+				return
+			}
 			slog.WarnContext(r.Context(), "model proxy: upstream request failed",
 				"component", "modelproxy", "path", r.URL.Path, "err", err)
 			writeError(w, http.StatusBadGateway, "api_error", "agentloop model proxy: upstream request failed")
 		},
 	}
-	return &handler{proxy: rp, auth: cfg.Auth, upstream: upstream.String()}, nil
+	return &handler{proxy: rp, auth: cfg.Auth, upstream: upstream.Redacted()}, nil
 }
 
 type handler struct {
@@ -91,16 +124,14 @@ type handler struct {
 	upstream string
 }
 
+// statusClientClosed is nginx's code for "client closed the request". It is
+// only logged; the caller is gone.
+const statusClientClosed = 499
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	method, ok := allowed[r.URL.Path]
-	if !ok || r.Method != method {
-		slog.WarnContext(ctx, "model proxy: refused endpoint",
-			"component", "modelproxy", "method", r.Method, "path", r.URL.Path)
-		writeError(w, http.StatusNotFound, "not_found_error",
-			fmt.Sprintf("agentloop model proxy: %s %s is not forwarded", r.Method, r.URL.Path))
-		return
-	}
+	// Authenticate first: an unauthenticated caller learns nothing about the
+	// endpoints and cannot fill the log with WARN lines.
 	token := callerToken(r)
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error",
@@ -113,20 +144,45 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "agentloop model proxy: invalid worker token")
 		return
 	}
+	method, ok := allowed[r.URL.Path]
+	if !ok || r.Method != method {
+		slog.WarnContext(ctx, "model proxy: refused endpoint", "component", "modelproxy",
+			"loop", pc.Loop, "issue", pc.Issue, "pod", pc.Pod, "method", r.Method, "path", r.URL.Path)
+		writeError(w, http.StatusNotFound, "not_found_error",
+			fmt.Sprintf("agentloop model proxy: %s %s is not forwarded", r.Method, r.URL.Path))
+		return
+	}
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
+	// Deferred, so a stream that breaks mid-way (ReverseProxy then panics
+	// with http.ErrAbortHandler) still leaves a line.
+	defer func() {
+		aborted := recover()
+		h.logResult(ctx, pc, r.URL.Path, rec.code(), time.Since(start), aborted != nil)
+		if aborted != nil {
+			panic(aborted)
+		}
+	}()
 	h.proxy.ServeHTTP(rec, r)
+}
+
+func (h *handler) logResult(ctx context.Context, pc runstore.PodCaller, path string, code int, d time.Duration, aborted bool) {
 	attrs := []any{
 		"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "pod", pc.Pod,
-		"path", r.URL.Path, "status", rec.code(), "duration", time.Since(start).Round(time.Millisecond),
+		"path", path, "status", code, "duration", d.Round(time.Millisecond),
 	}
-	if rec.code() >= 400 {
+	switch {
+	case aborted:
+		slog.WarnContext(ctx, "model proxy: response broke off", append(attrs, "upstream", h.upstream)...)
+	case code == statusClientClosed:
+		slog.DebugContext(ctx, "model proxy: caller went away", attrs...)
+	case code >= 400:
 		// 401/403 here means the upstream refused the API key, 402 that the
 		// account is out of credit, 429 a rate limit: all operator problems.
 		slog.WarnContext(ctx, "model proxy: upstream returned an error", append(attrs, "upstream", h.upstream)...)
-		return
+	default:
+		slog.DebugContext(ctx, "model proxy: forwarded", attrs...)
 	}
-	slog.DebugContext(ctx, "model proxy: forwarded", attrs...)
 }
 
 // callerToken returns the worker's token. Claude Code sends
@@ -150,15 +206,18 @@ func writeError(w http.ResponseWriter, code int, typ, msg string) {
 	})
 }
 
-// statusRecorder remembers the status code for the log line. It forwards
-// Flush, which the streaming proxy needs.
+// statusRecorder remembers the status code for the log line. ReverseProxy
+// flushes through http.NewResponseController, which reaches the real writer
+// via Unwrap; Unwrap is what keeps streaming working. Flush is for callers
+// that type-assert http.Flusher.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
-	if s.status == 0 {
+	// 1xx responses are informational; the final status follows.
+	if s.status == 0 && code >= 200 {
 		s.status = code
 	}
 	s.ResponseWriter.WriteHeader(code)
