@@ -279,7 +279,8 @@ daemon that still has it set logs a warning at startup and ignores it.
     output back, and record the agent that finally ran in its acpx-config, all
     for its own run;
   - save and restore the session snapshot of its own acpx session;
-  - pull and push the agent credential (until #1540 step 3).
+  - pull and push the agent credential, unless every worker uses the model
+    proxy (`--model-proxy-worker-url`, #1585).
 
   It may not stage a prompt, or touch another run, even of the same issue,
   another session's snapshot, or another issue's or loop's run. Every message
@@ -2009,8 +2010,27 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
 - The `agentloop-runstore` Service needs a second port, `8091`, for workers to
   reach it.
 
-Workers do not use the proxy yet: wiring them to it (base URL, token, no
-credential blob) is the next step of #1585.
+**Which workers use it.** A worker uses the proxy when its environment has
+`AGENTLOOP_MODEL_PROXY_URL`:
+
+- `--model-proxy-worker-url` (e.g.
+  `http://agentloop-runstore.agentloop.svc:8091`) gives it to **every**
+  worker. The RunStore then also refuses `GetCredential` / `PutCredential`, so
+  no worker can read the leader's Claude subscription credential. This is the
+  SaaS setting.
+- Without that flag, set `AGENTLOOP_MODEL_PROXY_URL` in a repo or issue
+  `-env` Secret to move only that repo or issue to the proxy, e.g. to try it
+  out next to a subscription fleet. Those workers skip the credential, but
+  the RunStore still serves it to the others.
+
+A worker on the proxy sets `ANTHROPIC_BASE_URL` to the proxy and
+`ANTHROPIC_AUTH_TOKEN` to its Pod-bound token for the agent, and neither
+restores nor saves the leader's credential. It refuses to start (a preflight
+failure naming the variable) when `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is also set in its
+environment or the prompt's acpx-config, or the acpx-config routes to
+OpenRouter: each would bypass the proxy. To use OpenRouter, point
+`--model-proxy-upstream` at it instead.
 
 ## Injecting secrets into workers
 

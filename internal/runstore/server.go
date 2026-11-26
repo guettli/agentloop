@@ -55,6 +55,10 @@ type Server struct {
 	// noAuth turns authentication off. Only tests set it (WithoutAuth in
 	// export_test.go); a real server always has podAuth.
 	noAuth bool
+	// noCredentialRPCs refuses GetCredential and PutCredential: every worker
+	// uses the daemon's model proxy (#1585), so none needs the leader's
+	// subscription credential, and none may read it.
+	noCredentialRPCs bool
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -71,6 +75,13 @@ func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
 
 // ServerOption configures an optional Server behaviour.
 type ServerOption func(*Server)
+
+// WithCredentialRPCs serves (true) or refuses (false) GetCredential and
+// PutCredential. The daemon refuses them when every worker uses the model
+// proxy (--model-proxy-worker-url, #1585).
+func WithCredentialRPCs(on bool) ServerOption {
+	return func(s *Server) { s.noCredentialRPCs = !on }
+}
 
 // WithStore replaces the plain FS the server delegates the per-run files to,
 // e.g. with a Mirrored store. It must address the same files under base.
@@ -325,6 +336,9 @@ func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerSt
 // comparison happens before anything touches the leader's copy — the credential
 // is small (GetCredential already buffers it whole for the same reason).
 func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]) error {
+	if s.noCredentialRPCs {
+		return errCredentialRPCsOff
+	}
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
@@ -570,6 +584,9 @@ func installCredentialFile(src, dst, tmpDir string) error {
 // it, so a slow client cannot block a concurrent PutCredential. An
 // unauthenticated leader packs to a valid empty archive.
 func (s *Server) GetCredential(_ *runstorepb.GetCredentialRequest, stream grpc.ServerStreamingServer[runstorepb.CredentialChunk]) error {
+	if s.noCredentialRPCs {
+		return errCredentialRPCsOff
+	}
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
@@ -650,6 +667,11 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 	r.buf = r.buf[n:]
 	return n, nil
 }
+
+// errCredentialRPCsOff is what a worker gets for a credential RPC while every
+// worker must use the model proxy.
+var errCredentialRPCsOff = status.Error(codes.PermissionDenied,
+	"runstore: the agent credential is not handed out: workers use the daemon's model proxy (#1585)")
 
 // Serve registers a RunStore server backed by base (per-run files) and
 // credentialHome (the global Claude credential) on lis and blocks until the
