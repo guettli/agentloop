@@ -77,8 +77,31 @@ func TestUseModelProxyRefusesConflicts(t *testing.T) {
 	t.Run("openrouter provider", func(t *testing.T) {
 		clearModelEnv(t)
 		t.Setenv(k8s.ModelProxyURLEnv, "http://proxy:8091")
-		if _, err := useModelProxy(&agent.Config{Agent: "claude", Provider: "openrouter"}, tokenFile(t, "tok")); err == nil {
-			t.Fatal("accepted an OpenRouter acpx-config")
+		// Resolved the way the leader stages it: normalizeOpenRouter has
+		// already put ANTHROPIC_BASE_URL into Env.
+		cfg, err := agent.ParseConfig([]byte("agent: claude\nprovider: openrouter\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg = cfg.Resolve(nil)
+		_, err = useModelProxy(cfg, tokenFile(t, "tok"))
+		if err == nil || !strings.Contains(err.Error(), "OpenRouter") {
+			t.Fatalf("err = %v, want the OpenRouter hint", err)
+		}
+	})
+	t.Run("non-claude fallback", func(t *testing.T) {
+		clearModelEnv(t)
+		t.Setenv(k8s.ModelProxyURLEnv, "http://proxy:8091")
+		cfg := &agent.Config{Agent: "claude", Agents: []string{"claude", "codex"}}
+		if _, err := useModelProxy(cfg, tokenFile(t, "tok")); err == nil || !strings.Contains(err.Error(), "codex") {
+			t.Fatalf("err = %v, want one naming codex", err)
+		}
+	})
+	t.Run("relative url", func(t *testing.T) {
+		clearModelEnv(t)
+		t.Setenv(k8s.ModelProxyURLEnv, "agentloop-runstore:8091")
+		if _, err := useModelProxy(&agent.Config{Agent: "claude"}, tokenFile(t, "tok")); err == nil {
+			t.Fatal("accepted a URL without scheme")
 		}
 	})
 	t.Run("empty token", func(t *testing.T) {

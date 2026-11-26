@@ -444,7 +444,7 @@ everything else in it stays leader-only:
   the leader drops every other entry and refuses symlinks and hardlinks, so an
   untrusted worker cannot write anywhere else in the leader's `$HOME`
   (issue #1542). `.claude.json` and the setup-token file flow leader → worker
-  only. Claude in
+  only. A worker on the model proxy (#1585) pulls and pushes none of this. Claude in
   particular uses an OAuth token the CLI refreshes in place, which a static
   `Secret` value cannot represent. **Gemini is different**: it authenticates
   from a `GEMINI_API_KEY` env var delivered by the `agentloop-worker-env`
@@ -2018,19 +2018,39 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
   worker. The RunStore then also refuses `GetCredential` / `PutCredential`, so
   no worker can read the leader's Claude subscription credential. This is the
   SaaS setting.
-- Without that flag, set `AGENTLOOP_MODEL_PROXY_URL` in a repo or issue
-  `-env` Secret to move only that repo or issue to the proxy, e.g. to try it
+- Without that flag (the proxy itself still needs `--model-proxy-addr` and
+  `--model-proxy-upstream`), set `AGENTLOOP_MODEL_PROXY_URL` in a repo or
+  issue `-env` Secret to move only that repo or issue to the proxy, e.g. to try it
   out next to a subscription fleet. Those workers skip the credential, but
   the RunStore still serves it to the others.
 
 A worker on the proxy sets `ANTHROPIC_BASE_URL` to the proxy and
 `ANTHROPIC_AUTH_TOKEN` to its Pod-bound token for the agent, and neither
-restores nor saves the leader's credential. It refuses to start (a preflight
-failure naming the variable) when `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
-`ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is also set in its
-environment or the prompt's acpx-config, or the acpx-config routes to
-OpenRouter: each would bypass the proxy. To use OpenRouter, point
-`--model-proxy-upstream` at it instead.
+restores nor saves the leader's credential blob, so it also gets no
+`~/.claude.json` or `~/.claude/settings.json` (a headless API-key run needs
+neither). It refuses to start (a preflight failure naming the cause) when:
+
+- `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` /
+  `_FOUNDRY` is also set in its environment or the prompt's acpx-config;
+- the acpx-config routes to OpenRouter (point `--model-proxy-upstream` at
+  OpenRouter instead);
+- the acpx-config names any agent other than `claude`, also as a fallback:
+  codex or gemini would run on a provider key of their own;
+- `AGENTLOOP_MODEL_PROXY_URL` is not an absolute http(s) URL.
+
+Known gap: a cloned repo's `.claude/settings.json` `env` block can still point
+Claude Code elsewhere. That sends the Pod token, not the key, so nothing
+leaks, but the proxy is bypassed for that run.
+
+With OpenRouter as upstream, Claude Code sends Anthropic model ids, which
+OpenRouter's `/api/v1/messages` accepts (verified 2026-11-26 for
+`claude-haiku-4-5` and `claude-opus-4-6`). The default model `opus[1m]` and its
+1M-context beta through OpenRouter are not verified yet (#1585 prod test).
+
+Not done yet (#1585 follow-ups): a 401 from the provider (a bad key) still
+arms the Claude *subscription* auth hold, with "reconnect Claude" remediation,
+and releases only on the 30-minute backstop; a 402 is not classified.
 
 ## Injecting secrets into workers
 
