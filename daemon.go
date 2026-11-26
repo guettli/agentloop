@@ -22,6 +22,7 @@ import (
 	"github.com/guettli/agentloop/internal/installhist"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/modelproxy"
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/webhook"
@@ -57,6 +58,7 @@ func newDaemonCmd() *cobra.Command {
 		prebuild       bool
 		cacheRepo      string
 		cacheSecret    string
+		modelProxy     modelProxyFlags
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -71,6 +73,9 @@ func newDaemonCmd() *cobra.Command {
 			}
 			if workspaces && wsOwner == "" {
 				return fmt.Errorf("daemon: --workspace-templates needs --workspace-owner-deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT), the daemon's own Deployment, which owns the templates")
+			}
+			if err := modelProxy.validate(); err != nil {
+				return fmt.Errorf("daemon: %w", err)
 			}
 			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
 				return fmt.Errorf("daemon: %w", err)
@@ -226,6 +231,11 @@ func newDaemonCmd() *cobra.Command {
 					}
 					return runstore.PodCaller{Pod: run.Pod, Loop: run.Loop, Issue: run.Issue,
 						RunTS: run.RunTS, Session: run.Session}, nil
+				}
+				if modelProxy.enabled() {
+					if err := startModelProxy(modelProxy, podAuth); err != nil {
+						return fmt.Errorf("daemon: %w", err)
+					}
 				}
 				go func() {
 					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
@@ -641,6 +651,10 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on (PV-free workers dial it; issue #1089)")
+	cmd.Flags().StringVar(&modelProxy.addr, "model-proxy-addr", "",
+		"TCP address of the model proxy (e.g. 0.0.0.0:8091): workers send model requests here, and it forwards them to --model-proxy-upstream with the API key from "+modelproxy.APIKeyEnv+", so the key never enters a worker Pod (#1585). Empty: off")
+	cmd.Flags().StringVar(&modelProxy.upstream, "model-proxy-upstream", "",
+		"provider base URL the model proxy forwards to, without /v1: https://api.anthropic.com or https://openrouter.ai/api. Required with --model-proxy-addr")
 	cmd.Flags().BoolVar(&prebuild, "devcontainer-prebuild", false, "build each devcontainer-mode loop's devcontainer once in a prebuild Job, tag the image in the envbuilder cache repo, and run workers and IDE workspaces from it instead of building with envbuilder on every start. Needs pods/log and the cache Secret readable by the daemon")
 	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) for envbuilder's layer cache and prebuilt devcontainer images; empty means "+k8s.DefaultEnvbuilderCacheRepo)
 	cmd.Flags().StringVar(&cacheSecret, "envbuilder-cache-secret", "", "kubernetes.io/dockerconfigjson Secret with push access to --envbuilder-cache-repo; empty means ghcr-pull")

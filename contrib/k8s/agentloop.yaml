@@ -223,6 +223,11 @@ spec:
     - name: runstore
       port: 8090
       targetPort: 8090
+    # Model proxy (#1585), served only with --model-proxy-addr. Workers send
+    # their model requests here; the API key stays in the daemon.
+    - name: model-proxy
+      port: 8091
+      targetPort: 8091
 ---
 # Operator-supplied PodSpec for the per-issue worker. The leader overlays
 # container[0].command and args (agentloop run-issue …), injects the
@@ -410,6 +415,8 @@ spec:
               containerPort: 8080
             - name: runstore
               containerPort: 8090
+            - name: model-proxy
+              containerPort: 8091
           env:
             # Downward API: lease identity == Pod name. Also stamped onto every
             # span/metric/log record as agentloop.pod.
