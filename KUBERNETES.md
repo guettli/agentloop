@@ -1666,7 +1666,7 @@ actually using?".
 |---|---|---|
 | agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
 | agent CLI → provider | OAuth token (Claude subscription) | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
-| agent CLI → provider | API key | A `Secret` (today `agentloop-worker-env`) |
+| agent CLI → provider | API key | An env var from a `Secret` on the worker (e.g. `agentloop-worker-env`) |
 
 The rest of this section focuses on the **agent** half. For the forge half,
 see README "Running" (agentloop reuses the forge CLI's own resolution).
@@ -1681,8 +1681,9 @@ see README "Running" (agentloop reuses the forge CLI's own resolution).
   can use their own Claude subscription login (the rest of this section) or an
   API key.
 
-An API key works today: put `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) in
-`agentloop-worker-env` (see "Injecting secrets into workers"). It outranks the
+An API key works today: put `ANTHROPIC_API_KEY` in `agentloop-worker-env`
+(see "Injecting secrets into workers"). `ANTHROPIC_AUTH_TOKEN` is for
+gateways such as OpenRouter (see "Routing through OpenRouter"). It outranks the
 subscription login, and the subscription preflight is skipped. The catch: the
 key is then in the worker's environment, so the agent can read it. #1585 moves
 it into a proxy in the daemon, so it never enters a worker Pod.
@@ -1922,8 +1923,9 @@ account you mean to use.
 
 ### Routing through OpenRouter
 
-The interactive Claude Max login described above is one auth path; an
-API-key path is the alternative. [OpenRouter](https://openrouter.ai)
+The interactive Claude subscription login described above is one auth path;
+the API-key path (see "Which mode to use") is the other, and it can be routed
+through OpenRouter. [OpenRouter](https://openrouter.ai)
 exposes an Anthropic-compatible and an OpenAI-compatible endpoint, so the
 existing `claude` and `codex` agents work against it unchanged — only the
 environment changes. The key lives in a `Secret`, not on the PVC, because
