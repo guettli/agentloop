@@ -124,6 +124,10 @@ type GRPCWorkerConfig struct {
 	// in-cluster Service, reached from a virtual node via Liqo service reflection.
 	// The worker authenticates with its Pod-bound token (runstoretoken.go).
 	Endpoint string
+	// ModelProxyURL, when set, is the daemon's model proxy (#1585). Every
+	// worker gets it as AGENTLOOP_MODEL_PROXY_URL and sends its model
+	// requests there instead of using a credential of its own.
+	ModelProxyURL string
 }
 
 type JobDispatcher struct {
@@ -1601,11 +1605,19 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 // runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore:
 // the endpoint and the file holding its Pod-bound token (injectRunStoreToken).
 func runstoreEnv(grpc *GRPCWorkerConfig) []any {
-	return []any{
+	env := []any{
 		envVar("RUNSTORE_ENDPOINT", grpc.Endpoint),
 		envVar("RUNSTORE_TOKEN_FILE", RunStoreTokenFile),
 	}
+	if grpc.ModelProxyURL != "" {
+		env = append(env, envVar(ModelProxyURLEnv, grpc.ModelProxyURL))
+	}
+	return env
 }
+
+// ModelProxyURLEnv tells a worker to send its model requests to the daemon's
+// model proxy (#1585), authenticated with its Pod-bound RunStore token.
+const ModelProxyURLEnv = "AGENTLOOP_MODEL_PROXY_URL"
 
 // issueEnv is the per-issue env every worker gets, in PodSpec map form.
 func issueEnv(issue agent.Issue) []any {

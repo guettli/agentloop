@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -16,9 +17,15 @@ import (
 // modelProxyFlags are the daemon's model proxy settings (#1585). Both empty
 // leaves the proxy off; one without the other is an error.
 type modelProxyFlags struct {
-	addr     string
-	upstream string
+	addr      string
+	upstream  string
+	workerURL string
 }
+
+// forAllWorkers reports whether every worker uses the proxy. Then no worker
+// needs the leader's subscription credential, so the RunStore refuses to
+// hand it out.
+func (f modelProxyFlags) forAllWorkers() bool { return f.workerURL != "" }
 
 // enabled reports whether the proxy is configured. validate must have passed.
 func (f modelProxyFlags) enabled() bool { return f.addr != "" }
@@ -27,6 +34,15 @@ func (f modelProxyFlags) enabled() bool { return f.addr != "" }
 // missing API key, before the daemon sets anything else up, so a typo cannot
 // leave workers without a model provider.
 func (f modelProxyFlags) validate() error {
+	if f.workerURL != "" && f.addr == "" {
+		return errors.New("--model-proxy-worker-url needs --model-proxy-addr")
+	}
+	if f.workerURL != "" {
+		u, err := url.Parse(f.workerURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("--model-proxy-worker-url %q must be an absolute http(s) URL", f.workerURL)
+		}
+	}
 	if f.addr == "" && f.upstream == "" {
 		return nil
 	}
