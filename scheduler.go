@@ -77,6 +77,10 @@ type schedulerOpts struct {
 	// authenticate with a Pod-bound token, not a shared one (#1540).
 	RunStoreEndpoint string
 
+	// ModelProxyURL is the model proxy URL every worker uses (#1585), from
+	// --model-proxy-worker-url. Empty: workers use their own credential.
+	ModelProxyURL string
+
 	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
 	// step with the loop's worker environment, so IDE workspaces run in the
 	// same environment as the agents (#1516, A2). Off unless the daemon's
@@ -280,6 +284,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			HeadBranch:       r.Config.HeadBranch,
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
+			ModelProxyURL:    opts.ModelProxyURL,
 		}
 		if workspaces != nil {
 			// A workspace template that cannot be written must not stop the

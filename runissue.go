@@ -214,15 +214,30 @@ func newRunIssueCmd() *cobra.Command {
 			// deadline before the wall, so a killed run resumes instead of
 			// restarting from zero (issue #1200).
 			home := os.Getenv("HOME")
-			// The Claude OAuth credential is fleet-global shared state that lived
-			// on the PVC; pull it so acpx authenticates, and push the CLI-refreshed
-			// copy back after the run so the leader stays current.
-			if err := restoreCredential(store, home); err != nil {
-				err = fmt.Errorf("run-issue: restore credential: %w", err)
+			// With the model proxy (#1585) the agent authenticates with this
+			// Pod's token and needs no credential of its own.
+			viaProxy, err := useModelProxy(acpxConfig, tokenFile)
+			if err != nil {
+				err = fmt.Errorf("run-issue: %w", err)
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
 				return err
+			}
+			// Otherwise the Claude OAuth credential is fleet-global shared state
+			// that lived on the PVC; pull it so acpx authenticates, and push the
+			// CLI-refreshed copy back after the run so the leader stays current.
+			if viaProxy {
+				fmt.Fprintf(os.Stderr, "run-issue: model requests go through the daemon's model proxy; no agent credential restored\n")
+			}
+			if !viaProxy {
+				if err := restoreCredential(store, home); err != nil {
+					err = fmt.Errorf("run-issue: restore credential: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
+				}
 			}
 			// Key the environment snapshot by the acpx session name, not the
 			// per-run dir. A resumed run gets a fresh runDir, so a run-keyed
@@ -310,8 +325,10 @@ func newRunIssueCmd() *cobra.Command {
 			var saveOnce sync.Once
 			doSave := func(includeCode bool) {
 				saveOnce.Do(func() {
-					if err := saveCredential(store, home); err != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
+					if !viaProxy {
+						if err := saveCredential(store, home); err != nil {
+							fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
+						}
 					}
 					codeClone := cloneDir
 					if !includeCode {
