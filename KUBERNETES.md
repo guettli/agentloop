@@ -1968,6 +1968,50 @@ Claude Max login (e.g. one repo on each), but it is not required by the
 OpenRouter path on its own — the agent CLI reads the API key from env on
 every run and never writes credential state to disk.
 
+### Model proxy: the API key stays in the daemon
+
+With an API key in `agentloop-worker-env`, the agent can read the key. The
+model proxy (#1585) keeps it in the daemon instead:
+
+```
+worker ──Authorization: Bearer <Pod-bound RunStore token>──▶ daemon :8091
+daemon: TokenReview + Pod lookup (same check as the RunStore)
+        drop Authorization / x-api-key / Cookie, set x-api-key: <real key>
+        ──▶ --model-proxy-upstream (streamed)
+```
+
+- **Daemon flags:** `--model-proxy-addr` (e.g. `0.0.0.0:8091`) and
+  `--model-proxy-upstream`, both or neither. The upstream is the base URL
+  without `/v1`: `https://api.anthropic.com`, or `https://openrouter.ai/api`
+  (OpenRouter takes the key as `x-api-key` too, verified 2026-11-26). It must
+  be `https`, with no user info, query or fragment, and must not end in `/v1`.
+  The daemon checks this before anything else at startup.
+- **The key:** `MODEL_PROXY_API_KEY` in `agentloop-secrets`, which only the
+  leader loads. With the flags set and the key missing, the daemon refuses to
+  start.
+- **Endpoints:** only `POST /v1/messages`, `POST /v1/messages/count_tokens` and
+  `GET /v1/models` are forwarded, in their plain spelling, without `Upgrade`.
+  An authenticated caller asking for anything else gets a 404 and a WARN line
+  `model proxy: refused endpoint` naming the path, so the key cannot reach the
+  rest of the provider's API. An unauthenticated caller gets a 401 first.
+- **Auth:** the caller's token is the worker's Pod-bound RunStore token (see
+  "RunStore authentication"), sent as `Authorization: Bearer` (or
+  `x-api-key`). The leader refuses a token whose Pod is deleted or has
+  finished (Succeeded/Failed). A verdict is cached for a minute, so a token
+  copied out of a Pod stops working at most a minute after its Pod finished or
+  was deleted.
+- **Errors:** upstream 4xx/5xx pass through to the agent unchanged and are
+  logged at WARN (`model proxy: upstream returned an error`) with the loop,
+  issue and status: 401/403 means the key was refused, 402 no credit, 429 a
+  rate limit.
+- Like the RunStore, the proxy keeps serving while the daemon drains in-flight
+  workers on shutdown.
+- The `agentloop-runstore` Service needs a second port, `8091`, for workers to
+  reach it.
+
+Workers do not use the proxy yet: wiring them to it (base URL, token, no
+credential blob) is the next step of #1585.
+
 ## Injecting secrets into workers
 
 A worker (and therefore the agent running inside it) inherits its Pod's

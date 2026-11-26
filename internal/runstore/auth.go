@@ -299,3 +299,13 @@ func (s *authorizedStream) RecvMsg(m any) error {
 	}
 	return authorize(s.caller, s.method, m)
 }
+
+// CachePodAuthenticator wraps fn with the same verdict cache the RunStore
+// server uses (podVerdictTTL; shorter only if fn sets PodCaller.Expires,
+// which the daemon's TokenReview does not), for other
+// callers of Pod-bound tokens such as the model proxy (#1585). A worker sends
+// many model requests per run; without the cache each would cost a
+// TokenReview and a Pod lookup.
+func CachePodAuthenticator(fn PodAuthenticator) PodAuthenticator {
+	return newAuthenticator(fn).podCaller
+}
