@@ -140,6 +140,9 @@ func TestReviewWorkerTokenApiserverFailure(t *testing.T) {
 		"token review 500": {review: http.StatusInternalServerError},
 		"pod get 503":      {pod: http.StatusServiceUnavailable},
 		"pod get 429":      {pod: http.StatusTooManyRequests},
+		// The daemon's own RBAC is refused: no verdict on the worker's token
+		// (it is logged at ERROR instead).
+		"pod get 403": {pod: http.StatusForbidden},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

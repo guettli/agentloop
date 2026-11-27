@@ -191,8 +191,9 @@ func TestRefusesWithoutUpstreamCall(t *testing.T) {
 }
 
 // TestUnverifiedTokenIsRetryable: when the token cannot be checked, the
-// answer is the 503 overloaded_error Claude Code retries, with Retry-After,
-// not the 401 it reports as an auth failure (#1591).
+// answer is a 503 Claude Code retries (Retry-After, x-should-retry), not the
+// 401 it reports as an auth failure (#1591). Not overloaded_error: that
+// counts toward Claude Code's short "repeated 529" limit.
 func TestUnverifiedTokenIsRetryable(t *testing.T) {
 	px, hits := newProxy(t, func(http.ResponseWriter, *http.Request) {})
 	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + transientToken}, "{}")
@@ -201,11 +202,14 @@ func TestUnverifiedTokenIsRetryable(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
-	if got := resp.Header.Get("Retry-After"); got == "" {
-		t.Error("no Retry-After header")
+	if got := resp.Header.Get("Retry-After"); got != "5" {
+		t.Errorf("Retry-After %q, want 5", got)
 	}
-	if !strings.Contains(string(body), `"overloaded_error"`) {
-		t.Errorf("body %s, want an overloaded_error", body)
+	if got := resp.Header.Get("X-Should-Retry"); got != "true" {
+		t.Errorf("X-Should-Retry %q, want true", got)
+	}
+	if !strings.Contains(string(body), `"api_error"`) || strings.Contains(string(body), "overloaded") {
+		t.Errorf("body %s, want an api_error", body)
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("upstream got %d requests, want 0", n)

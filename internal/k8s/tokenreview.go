@@ -97,7 +97,7 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 		Spec:       tokenReviewSpec{Token: token, Audiences: []string{RunStoreAudience}},
 	}
 	if err := c.do(ctx, http.MethodPost, "/apis/authentication.k8s.io/v1/tokenreviews", &review, &review); err != nil {
-		return WorkerRun{}, fmt.Errorf("k8s: token review: %w", err)
+		return WorkerRun{}, noVerdict(ctx, fmt.Errorf("k8s: token review: %w", err))
 	}
 	st := review.Status
 	if !st.Authenticated {
@@ -122,7 +122,7 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 			return WorkerRun{}, runstore.Rejected("k8s: get Pod %s of token: %w", podName, err)
 		}
 		// Anything else (5xx, 429, transport) is no verdict; the caller retries.
-		return WorkerRun{}, fmt.Errorf("k8s: get Pod %s of token: %w", podName, err)
+		return WorkerRun{}, noVerdict(ctx, fmt.Errorf("k8s: get Pod %s of token: %w", podName, err))
 	}
 	if pod.Metadata.UID != podUID {
 		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has UID %s, token is bound to %s", podName, pod.Metadata.UID, podUID)
@@ -141,6 +141,20 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has finished (phase %q)", podName, pod.Status.Phase)
 	}
 	return workerRunFromMeta(podName, pod.Metadata)
+}
+
+// noVerdict passes on an apiserver error that leaves a worker token
+// unchecked; callers answer it with "retry" (#1591). A 401 or 403 means the
+// daemon's own credential or RBAC is refused, which retrying does not fix, so
+// it is logged at ERROR.
+func noVerdict(ctx context.Context, err error) error {
+	var ae *APIError
+	if errors.As(err, &ae) && (ae.Code == http.StatusUnauthorized || ae.Code == http.StatusForbidden) {
+		slog.ErrorContext(ctx, "daemon cannot check worker tokens: the apiserver refuses the daemon itself; "+
+			"check its system:auth-delegator binding and its get pods permission",
+			"component", "k8s", "code", ae.Code, "err", err)
+	}
+	return err
 }
 
 // workerRunFromMeta reads a worker Pod's run from its labels and annotations.

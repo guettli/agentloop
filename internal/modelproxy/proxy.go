@@ -145,13 +145,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		// No verdict (apiserver down, timeout). Claude Code retries a 503
-		// overloaded_error with backoff and reports a 401 as an auth failure,
-		// so a blip must not look like a bad token (#1591). The client only
-		// retries a few times: this covers a short outage, not a long one.
+		// No verdict (apiserver down, timeout). A 401 would be reported as
+		// an auth failure, so a blip must not look like a bad token (#1591).
+		// A plain 503 api_error takes Claude Code's normal 5xx retry budget;
+		// overloaded_error would count toward its much shorter "repeated
+		// 529" limit. x-should-retry asks the client to retry outright.
 		slog.WarnContext(ctx, "model proxy: could not verify worker token", "component", "modelproxy", "err", err)
 		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "overloaded_error",
+		w.Header().Set("X-Should-Retry", "true")
+		writeError(w, http.StatusServiceUnavailable, "api_error",
 			"agentloop model proxy: cannot verify the worker token right now; retry")
 		return
 	}

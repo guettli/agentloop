@@ -86,8 +86,9 @@ type PodAuthenticator func(ctx context.Context, token string) (PodCaller, error)
 var ErrTokenRejected = errors.New("runstore: worker token rejected")
 
 // Rejected returns an error that wraps ErrTokenRejected. format may use %w.
+// format is passed to fmt.Errorf as is, so go vet checks the callers.
 func Rejected(format string, a ...any) error {
-	return fmt.Errorf(format+": %w", append(a, ErrTokenRejected)...)
+	return fmt.Errorf("%w: %w", fmt.Errorf(format, a...), ErrTokenRejected)
 }
 
 // IsRejected reports whether err is a definite rejection of a worker token,
