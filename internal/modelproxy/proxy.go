@@ -139,9 +139,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pc, err := h.auth(ctx, token)
-	if err != nil {
+	if runstore.IsRejected(err) {
 		slog.WarnContext(ctx, "model proxy: rejected worker token", "component", "modelproxy", "err", err)
 		writeError(w, http.StatusUnauthorized, "authentication_error", "agentloop model proxy: invalid worker token")
+		return
+	}
+	if err != nil {
+		// No verdict (apiserver down, timeout). Claude Code retries a 503
+		// overloaded_error with backoff and reports a 401 as an auth failure,
+		// so a blip must not look like a bad token (#1591). The client only
+		// retries a few times: this covers a short outage, not a long one.
+		slog.WarnContext(ctx, "model proxy: could not verify worker token", "component", "modelproxy", "err", err)
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "overloaded_error",
+			"agentloop model proxy: cannot verify the worker token right now; retry")
 		return
 	}
 	method, ok := allowed[r.URL.Path]

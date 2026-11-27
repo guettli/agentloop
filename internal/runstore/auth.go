@@ -3,6 +3,7 @@ package runstore
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -73,7 +74,27 @@ type PodCaller struct {
 // PodAuthenticator verifies a pod-bound worker token (issue #1540 step 1) and
 // returns the run it belongs to. The daemon wires a Kubernetes TokenReview
 // implementation (internal/k8s); runstore stays free of Kubernetes code.
+//
+// An error that wraps ErrTokenRejected (see Rejected) is a verdict: the token
+// is not valid. Any other error means no verdict was reached (apiserver
+// unreachable, timeout), and callers answer "retry" instead of "refused".
 type PodAuthenticator func(ctx context.Context, token string) (PodCaller, error)
+
+// ErrTokenRejected marks a definite verdict on a worker token: it is not
+// valid for any run. An authenticator error that does not wrap it means the
+// authenticator could not decide, and the caller must retry (#1591).
+var ErrTokenRejected = errors.New("runstore: worker token rejected")
+
+// Rejected returns an error that wraps ErrTokenRejected. format may use %w.
+func Rejected(format string, a ...any) error {
+	return fmt.Errorf(format+": %w", append(a, ErrTokenRejected)...)
+}
+
+// IsRejected reports whether err is a definite rejection of a worker token,
+// as opposed to an authenticator that could not reach a verdict.
+func IsRejected(err error) bool {
+	return errors.Is(err, ErrTokenRejected)
+}
 
 // WithPodAuthenticator makes Serve accept pod-bound worker tokens, the only
 // credential it takes. A caller authenticated this way may only use the RPCs
@@ -151,9 +172,16 @@ func (a *authenticator) authenticate(ctx context.Context) (caller, error) {
 			continue
 		}
 		pc, err := a.podCaller(ctx, token)
-		if err != nil {
+		if IsRejected(err) {
 			slog.WarnContext(ctx, "runstore: rejected worker token", "component", "runstore", "err", err)
 			return caller{}, status.Error(codes.Unauthenticated, "runstore: invalid worker token")
+		}
+		if err != nil {
+			// No verdict (apiserver down, timeout). Unavailable is the code
+			// the worker's client retries (client.go); Unauthenticated would
+			// fail the run for a blip.
+			slog.WarnContext(ctx, "runstore: could not verify worker token", "component", "runstore", "err", err)
+			return caller{}, status.Error(codes.Unavailable, "runstore: cannot verify the worker token right now; retry")
 		}
 		return caller{pod: &pc}, nil
 	}

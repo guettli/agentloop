@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -193,7 +192,7 @@ func setupE2E(t *testing.T) *e2eEnv {
 		_ = runstore.Serve(lis, base, credHome, runstore.WithPodAuthenticator(
 			func(_ context.Context, got string) (runstore.PodCaller, error) {
 				if got != token {
-					return runstore.PodCaller{}, errors.New("unknown token")
+					return runstore.PodCaller{}, runstore.Rejected("unknown token")
 				}
 				return runstore.PodCaller{Pod: "e2e", Loop: "myloop", Issue: 42}, nil
 			}))
