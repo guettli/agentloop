@@ -23,6 +23,10 @@ import (
 
 const testPodToken = "pod-token-demo-7"
 
+// testTransientToken makes the fake authenticator fail without a verdict, as
+// when the apiserver is unreachable.
+const testTransientToken = "pod-token-apiserver-down"
+
 // testBearer attaches "authorization: Bearer <token>" to every call; an
 // empty token attaches nothing.
 type testBearer string
@@ -67,8 +71,11 @@ func podAuthServer(t *testing.T) (string, func(token string) runstorepb.RunStore
 	var calls atomic.Int32
 	podAuth := func(_ context.Context, token string) (PodCaller, error) {
 		calls.Add(1)
+		if token == testTransientToken {
+			return PodCaller{}, errors.New("apiserver unreachable")
+		}
 		if token != testPodToken {
-			return PodCaller{}, errors.New("unknown token")
+			return PodCaller{}, Rejected("unknown token")
 		}
 		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7}, nil
 	}
@@ -216,6 +223,22 @@ func TestUnknownTokenRejected(t *testing.T) {
 	wantCode(t, "unknown token", err, codes.Unauthenticated)
 	_, err = dial("").GetPrompt(context.Background(), ref("demo", 7))
 	wantCode(t, "no token", err, codes.Unauthenticated)
+}
+
+// TestUnverifiedTokenUnavailable: an authenticator that cannot reach a
+// verdict answers Unavailable, which the worker's client retries, not
+// Unauthenticated, which fails the run (#1591). Nothing is cached, so the
+// next call asks again.
+func TestUnverifiedTokenUnavailable(t *testing.T) {
+	_, dial, calls := podAuthServer(t)
+	c := dial(testTransientToken)
+	for range 2 {
+		_, err := c.GetPrompt(context.Background(), ref("demo", 7))
+		wantCode(t, "unverified token", err, codes.Unavailable)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("authenticator called %d times, want 2 (no verdict is cached)", n)
+	}
 }
 
 // TestPodVerdictCached: several RPCs of one worker cost one TokenReview.
@@ -371,7 +394,7 @@ func TestPodTokenBoundToRun(t *testing.T) {
 	const ownTS, otherTS = "20261121T000000Z", "20261120T000000Z"
 	podAuth := func(_ context.Context, token string) (PodCaller, error) {
 		if token != testPodToken {
-			return PodCaller{}, errors.New("unknown token")
+			return PodCaller{}, Rejected("unknown token")
 		}
 		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7, RunTS: ownTS, Session: "agentloop-demo-issue-7-code"}, nil
 	}

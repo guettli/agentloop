@@ -125,7 +125,60 @@ func TestReviewWorkerTokenRejects(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want one mentioning %q", err, tc.want)
 			}
+			if !runstore.IsRejected(err) {
+				t.Errorf("err = %v is not a rejection; callers would retry a dead token", err)
+			}
 		})
+	}
+}
+
+// TestReviewWorkerTokenApiserverFailure: when the apiserver fails, there is
+// no verdict, so the error must not be a rejection; the RunStore and the
+// model proxy then answer "retry" instead of "invalid token" (#1591).
+func TestReviewWorkerTokenApiserverFailure(t *testing.T) {
+	cases := map[string]struct{ review, pod int }{
+		"token review 500": {review: http.StatusInternalServerError},
+		"pod get 503":      {pod: http.StatusServiceUnavailable},
+		"pod get 429":      {pod: http.StatusTooManyRequests},
+		// The daemon's own RBAC is refused: no verdict on the worker's token
+		// (it is logged at ERROR instead).
+		"pod get 403": {pod: http.StatusForbidden},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/apis/authentication.k8s.io/v1/tokenreviews", func(w http.ResponseWriter, r *http.Request) {
+				if tc.review != 0 {
+					http.Error(w, `{"kind":"Status"}`, tc.review)
+					return
+				}
+				var rv tokenReview
+				_ = json.NewDecoder(r.Body).Decode(&rv)
+				rv.Status = validReview()
+				_ = json.NewEncoder(w).Encode(rv)
+			})
+			mux.HandleFunc("/api/v1/namespaces/agentloop/pods/", func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, `{"kind":"Status"}`, tc.pod)
+			})
+			ts := httptest.NewServer(mux)
+			t.Cleanup(ts.Close)
+			_, err := newTestClient(t, ts.URL).ReviewWorkerToken(context.Background(), "tok")
+			if err == nil || runstore.IsRejected(err) {
+				t.Fatalf("err = %v, want a non-rejection error", err)
+			}
+		})
+	}
+}
+
+// TestReviewWorkerTokenTransportFailure: an unreachable apiserver is no
+// verdict either.
+func TestReviewWorkerTokenTransportFailure(t *testing.T) {
+	ts := httptest.NewServer(http.NotFoundHandler())
+	url := ts.URL
+	ts.Close()
+	_, err := newTestClient(t, url).ReviewWorkerToken(context.Background(), "tok")
+	if err == nil || runstore.IsRejected(err) {
+		t.Fatalf("err = %v, want a non-rejection error", err)
 	}
 }
 

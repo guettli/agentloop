@@ -85,6 +85,9 @@ type WorkerRun struct {
 // Workers on Liqo virtual nodes get the same Pod-bound token: Liqo requests it
 // from this cluster's API server for the local Pod (verified on p16, #1540).
 //
+// Every refusal wraps runstore.ErrTokenRejected. An error that does not is an
+// apiserver failure with no verdict, which callers answer with "retry".
+//
 // The daemon needs "create tokenreviews" (the system:auth-delegator
 // ClusterRole) and "get pods" in its namespace.
 func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun, error) {
@@ -94,30 +97,35 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 		Spec:       tokenReviewSpec{Token: token, Audiences: []string{RunStoreAudience}},
 	}
 	if err := c.do(ctx, http.MethodPost, "/apis/authentication.k8s.io/v1/tokenreviews", &review, &review); err != nil {
-		return WorkerRun{}, fmt.Errorf("k8s: token review: %w", err)
+		return WorkerRun{}, noVerdict(ctx, fmt.Errorf("k8s: token review: %w", err))
 	}
 	st := review.Status
 	if !st.Authenticated {
-		return WorkerRun{}, fmt.Errorf("k8s: token not authenticated: %s", st.Error)
+		return WorkerRun{}, runstore.Rejected("k8s: token not authenticated: %s", st.Error)
 	}
 	if !slices.Contains(st.Audiences, RunStoreAudience) {
-		return WorkerRun{}, fmt.Errorf("k8s: token audiences %v do not include %q", st.Audiences, RunStoreAudience)
+		return WorkerRun{}, runstore.Rejected("k8s: token audiences %v do not include %q", st.Audiences, RunStoreAudience)
 	}
 	ns, ok := serviceAccountNamespace(st.User.Username)
 	if !ok || ns != c.Namespace {
-		return WorkerRun{}, fmt.Errorf("k8s: token user %q is not a ServiceAccount of namespace %q", st.User.Username, c.Namespace)
+		return WorkerRun{}, runstore.Rejected("k8s: token user %q is not a ServiceAccount of namespace %q", st.User.Username, c.Namespace)
 	}
 	podName := singleExtra(st.User.Extra, podNameExtra)
 	podUID := singleExtra(st.User.Extra, podUIDExtra)
 	if podName == "" || podUID == "" {
-		return WorkerRun{}, errors.New("k8s: token is not bound to a Pod")
+		return WorkerRun{}, runstore.Rejected("k8s: token is not bound to a Pod")
 	}
 	var pod Pod
 	if err := c.Get(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", c.Namespace, podName), &pod); err != nil {
-		return WorkerRun{}, fmt.Errorf("k8s: get Pod %s of token: %w", podName, err)
+		if IsNotFound(err) {
+			// The Pod is gone, so its token is dead: a verdict.
+			return WorkerRun{}, runstore.Rejected("k8s: get Pod %s of token: %w", podName, err)
+		}
+		// Anything else (5xx, 429, transport) is no verdict; the caller retries.
+		return WorkerRun{}, noVerdict(ctx, fmt.Errorf("k8s: get Pod %s of token: %w", podName, err))
 	}
 	if pod.Metadata.UID != podUID {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has UID %s, token is bound to %s", podName, pod.Metadata.UID, podUID)
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has UID %s, token is bound to %s", podName, pod.Metadata.UID, podUID)
 	}
 	// A finished Pod still exists until its Job is garbage-collected, and its
 	// token stays valid until then. Nothing legitimate calls the RunStore after
@@ -130,24 +138,38 @@ func (c *Client) ReviewWorkerToken(ctx context.Context, token string) (WorkerRun
 	// (#1200, workerTerminationGraceSecs). Refusing those saves would lose the
 	// session and could lose a rotated refresh token (#1419).
 	if pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has finished (phase %q)", podName, pod.Status.Phase)
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has finished (phase %q)", podName, pod.Status.Phase)
 	}
 	return workerRunFromMeta(podName, pod.Metadata)
+}
+
+// noVerdict passes on an apiserver error that leaves a worker token
+// unchecked; callers answer it with "retry" (#1591). A 401 or 403 means the
+// daemon's own credential or RBAC is refused, which retrying does not fix, so
+// it is logged at ERROR.
+func noVerdict(ctx context.Context, err error) error {
+	var ae *APIError
+	if errors.As(err, &ae) && (ae.Code == http.StatusUnauthorized || ae.Code == http.StatusForbidden) {
+		slog.ErrorContext(ctx, "daemon cannot check worker tokens: the apiserver refuses the daemon itself; "+
+			"check its system:auth-delegator binding and its get pods permission",
+			"component", "k8s", "code", ae.Code, "err", err)
+	}
+	return err
 }
 
 // workerRunFromMeta reads a worker Pod's run from its labels and annotations.
 func workerRunFromMeta(podName string, meta ObjectMeta) (WorkerRun, error) {
 	labels := meta.Labels
 	if labels[workerNameLabel] != workerNameValue || labels[managedByLabel] != managedByValue {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s is not an agentloop worker", podName)
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s is not an agentloop worker", podName)
 	}
 	loop := labels[workerLoopLabel]
 	if loop == "" {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has no %s label", podName, workerLoopLabel)
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has no %s label", podName, workerLoopLabel)
 	}
 	issue, err := strconv.Atoi(labels[workerIssueLabel])
 	if err != nil || issue <= 0 {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s has no valid %s label: %q", podName, workerIssueLabel, labels[workerIssueLabel])
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has no valid %s label: %q", podName, workerIssueLabel, labels[workerIssueLabel])
 	}
 	run := WorkerRun{Pod: podName, Loop: loop, Issue: issue,
 		RunTS: meta.Annotations[workerRunAnnotation], Session: meta.Annotations[workerSessionAnnotation]}
@@ -157,7 +179,7 @@ func workerRunFromMeta(podName string, meta ObjectMeta) (WorkerRun, error) {
 		return run, nil
 	}
 	if run.RunTS == "" || run.Session == "" {
-		return WorkerRun{}, fmt.Errorf("k8s: Pod %s needs both %s and %s annotations, has run %q session %q",
+		return WorkerRun{}, runstore.Rejected("k8s: Pod %s needs both %s and %s annotations, has run %q session %q",
 			podName, workerRunAnnotation, workerSessionAnnotation, run.RunTS, run.Session)
 	}
 	return run, nil
