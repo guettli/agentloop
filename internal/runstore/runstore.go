@@ -37,6 +37,9 @@ const (
 	// SessionSnapshotFile holds the tar-gzipped acpx session store
 	// ($HOME/.acpx/sessions) captured after a run.
 	SessionSnapshotFile = "session.tar.gz"
+	// ModelUsageFile holds the run's token usage as the daemon's model proxy
+	// measured it (#1585 step 4). Only the leader writes it; a worker cannot.
+	ModelUsageFile = "model-usage.json"
 )
 
 // RunStore abstracts the worker-visible files of a single run directory. The

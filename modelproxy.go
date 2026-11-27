@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/modelproxy"
+	"github.com/guettli/agentloop/internal/modelusage"
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
@@ -62,11 +65,12 @@ func (f modelProxyFlags) validate() error {
 // background. Like the RunStore it is not stopped on SIGTERM: in-flight
 // workers still need it while the daemon drains them, and it ends with the
 // process.
-func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator) error {
+func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator, onUsage modelproxy.UsageFunc) error {
 	h, err := modelproxy.New(modelproxy.Config{
 		Upstream: f.upstream,
 		APIKey:   os.Getenv(modelproxy.APIKeyEnv),
 		Auth:     runstore.CachePodAuthenticator(auth),
+		OnUsage:  onUsage,
 	})
 	if err != nil {
 		return err
@@ -84,4 +88,35 @@ func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator) error {
 	}()
 	slog.Info("model proxy listening", "component", "modelproxy", "addr", f.addr, "upstream", f.upstream)
 	return nil
+}
+
+// modelUsageSink books the usage the proxy measured (#1585 step 4): into the
+// per-loop metrics, and into the run's ledger file (runstore.ModelUsageFile),
+// which the run database mirrors like the other run files. A Pod dispatched
+// before the leader recorded its run (no RunTS) is metered per loop only.
+func modelUsageSink(dataDir string, store runstore.RunStore, reg *metrics.Registry) modelproxy.UsageFunc {
+	putter, ok := store.(modelusage.Putter)
+	if !ok {
+		slog.Warn("model proxy: the run store cannot write usage ledgers; usage is metered per loop only",
+			"component", "modelproxy", "store", fmt.Sprintf("%T", store))
+	}
+	var rec *modelusage.Recorder
+	if ok {
+		rec = modelusage.NewRecorder(dataDir, putter)
+	}
+	return func(ctx context.Context, pc runstore.PodCaller, u modelusage.Usage) {
+		reg.RecordModelUsage(pc.Loop, u)
+		if u.Incomplete {
+			slog.InfoContext(ctx, "model proxy: response without its final usage; output tokens may be undercounted",
+				"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "pod", pc.Pod, "model", u.Model)
+		}
+		if rec == nil || pc.RunTS == "" {
+			return
+		}
+		ref := runstore.RunRef{Loop: pc.Loop, Issue: pc.Issue, RunTS: pc.RunTS}
+		if err := rec.Add(ref, u); err != nil {
+			slog.ErrorContext(ctx, "model proxy: cannot write the run's usage ledger",
+				"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "run_ts", pc.RunTS, "err", err)
+		}
+	}
 }

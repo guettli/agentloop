@@ -75,6 +75,17 @@ func (s Mirrored) PutConfig(runDir string, data []byte) (string, error) {
 	return p, nil
 }
 
+// PutModelUsage writes the model-usage ledger and copies it to the mirror.
+func (s Mirrored) PutModelUsage(runDir string, data []byte) error {
+	if err := s.FS.PutModelUsage(runDir, data); err != nil {
+		return err
+	}
+	if dir, ok := s.key(runDir); ok {
+		s.m.PutFile(dir, ModelUsageFile, bytes.Clone(data))
+	}
+	return nil
+}
+
 // MirrorMaxPutBytes bounds a file Mirrored holds in memory for the mirror (a
 // session snapshot); a larger one stays on the volume only.
 const MirrorMaxPutBytes = 256 << 20

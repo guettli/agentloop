@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/modelusage"
 )
 
 // scrape renders the registry's Prometheus exposition through Handler, which is
@@ -234,6 +236,7 @@ func TestRegistryNilSafe(t *testing.T) {
 	r.RecordCache("c", "hit")
 	r.RecordTick("agentloop", Snapshot{Started: 1}, time.Second, time.Now(), nil)
 	r.SetClock(time.Now)
+	r.RecordModelUsage("agentloop", modelusage.Usage{InputTokens: 1})
 }
 
 func TestDispatchHealthMetrics(t *testing.T) {
@@ -281,6 +284,26 @@ func TestRunFailuresExposed(t *testing.T) {
 		`agentloop_run_failures_total{error_kind="timeout",loop="parca"} 1`,
 		`agentloop_run_failures_total{error_kind="oom",loop="sharedinbox"} 1`,
 		`agentloop_run_failures_total{error_kind="other",loop="parca"} 1`,
+	)
+}
+
+func TestModelUsageExposed(t *testing.T) {
+	r := NewRegistry()
+	r.RecordModelUsage("acme", modelusage.Usage{Model: "claude-opus-4-5", InputTokens: 10, OutputTokens: 20, CacheReadInputTokens: 300})
+	r.RecordModelUsage("acme", modelusage.Usage{Model: "claude-opus-4-5", InputTokens: 5, OutputTokens: 1})
+	// A broken-off response counts as an incomplete request.
+	r.RecordModelUsage("acme", modelusage.Usage{Model: "anthropic/claude-opus-4.5", InputTokens: 7, Incomplete: true})
+	// A model id that is not slug-shaped is bucketed.
+	r.RecordModelUsage("acme", modelusage.Usage{Model: "Some Model {x}", OutputTokens: 2})
+
+	mustContain(t, scrape(t, r),
+		`agentloop_model_proxy_tokens_total{kind="input",loop="acme",model="claude-opus-4-5"} 15`,
+		`agentloop_model_proxy_tokens_total{kind="output",loop="acme",model="claude-opus-4-5"} 21`,
+		`agentloop_model_proxy_tokens_total{kind="cache_read",loop="acme",model="claude-opus-4-5"} 300`,
+		`agentloop_model_proxy_tokens_total{kind="input",loop="acme",model="anthropic/claude-opus-4.5"} 7`,
+		`agentloop_model_proxy_tokens_total{kind="output",loop="acme",model="other"} 2`,
+		`agentloop_model_proxy_requests_total{complete="true",loop="acme",model="claude-opus-4-5"} 2`,
+		`agentloop_model_proxy_requests_total{complete="false",loop="acme",model="anthropic/claude-opus-4.5"} 1`,
 	)
 }
 

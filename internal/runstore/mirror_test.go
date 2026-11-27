@@ -94,6 +94,9 @@ func TestMirroredCopiesEveryWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := s.PutModelUsage(runDir, []byte(`{"version":1}`)); err != nil {
+		t.Fatal(err)
+	}
 	snapDir := runstore.SessionSnapshotKeyDir(runDir, "sess")
 	if err := s.PutSessionSnapshot(snapDir, strings.NewReader("snapshot")); err != nil {
 		t.Fatal(err)
@@ -104,6 +107,7 @@ func TestMirroredCopiesEveryWrite(t *testing.T) {
 		rel + "/" + runstore.ConfigFile:                                    "cfg",
 		rel + "/" + runstore.OutputFile:                                    "abc",
 		rel + "/" + runstore.StderrFile:                                    "abc",
+		rel + "/" + runstore.ModelUsageFile:                                `{"version":1}`,
 		"loop/issues/7.meta/run-sess-sess/" + runstore.SessionSnapshotFile: "snapshot",
 	}
 	for key, data := range want {
@@ -194,5 +198,25 @@ func TestServerWritesThroughStore(t *testing.T) {
 	}
 	if got, _ := m.get(rel + "/" + runstore.OutputFile); string(got) != `{"done":true}` {
 		t.Fatalf("mirror got %q", got)
+	}
+}
+
+func TestPutModelUsageReplacesWholeFile(t *testing.T) {
+	_, runDir, _, s := setup(t)
+	for _, data := range []string{"a longer first ledger", "short"} {
+		if err := s.PutModelUsage(runDir, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(runDir, runstore.ModelUsageFile))
+	if err != nil || string(got) != "short" {
+		t.Fatalf("ledger = %q, %v; want %q", got, err, "short")
+	}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("run dir holds %d entries, want only the ledger (no temporary files left)", len(entries))
 	}
 }
