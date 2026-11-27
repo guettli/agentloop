@@ -2,8 +2,10 @@ package modelproxy_test
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -216,14 +218,81 @@ func TestUnverifiedTokenIsRetryable(t *testing.T) {
 	}
 }
 
-func TestPassesUpstreamError(t *testing.T) {
-	px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusPaymentRequired)
-	})
-	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, "{}")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("status %d", resp.StatusCode)
+// TestMarksProviderRefusal: a provider 401/403/402 reaches the agent with the
+// status kept and a marker the leader classifies on, without the provider's
+// own body (#1591). Other errors pass through unchanged.
+func TestMarksProviderRefusal(t *testing.T) {
+	const upstreamBody = `{"type":"error","error":{"type":"x","message":"provider says no"}}`
+	cases := []struct {
+		status   int
+		gzipped  bool
+		wantBody string // substring; "" means the upstream body unchanged
+	}{
+		{http.StatusUnauthorized, false, modelproxy.ProviderAuthMarker},
+		{http.StatusForbidden, false, modelproxy.ProviderAuthMarker},
+		{http.StatusPaymentRequired, false, modelproxy.ProviderCreditMarker},
+		{http.StatusPaymentRequired, true, modelproxy.ProviderCreditMarker},
+		{http.StatusTooManyRequests, false, ""},
+		{http.StatusInternalServerError, false, ""},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%d gzip=%v", c.status, c.gzipped), func(t *testing.T) {
+			px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if c.gzipped {
+					w.Header().Set("Content-Encoding", "gzip")
+					w.WriteHeader(c.status)
+					zw := gzip.NewWriter(w)
+					_, _ = zw.Write([]byte(upstreamBody))
+					_ = zw.Close()
+					return
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(upstreamBody))
+			})
+			req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/messages", strings.NewReader("{}"))
+			req.Header.Set("Authorization", "Bearer "+podToken)
+			// Ask for gzip explicitly, so the client does not decompress
+			// behind the test's back.
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != c.status {
+				t.Fatalf("status %d, want %d", resp.StatusCode, c.status)
+			}
+			if c.wantBody == "" {
+				if string(body) != upstreamBody {
+					t.Fatalf("body %q, want the upstream body unchanged", body)
+				}
+				return
+			}
+			if !strings.Contains(string(body), c.wantBody) {
+				t.Fatalf("body %s, want it to contain %q", body, c.wantBody)
+			}
+			if strings.Contains(string(body), "provider says no") {
+				t.Fatalf("body %s carries the provider's own body", body)
+			}
+			if enc := resp.Header.Get("Content-Encoding"); enc != "" {
+				t.Fatalf("Content-Encoding %q on a rewritten body", enc)
+			}
+		})
+	}
+}
+
+func TestKeyFingerprint(t *testing.T) {
+	if modelproxy.KeyFingerprint("") != "" {
+		t.Error("empty key has a fingerprint")
+	}
+	a, b := modelproxy.KeyFingerprint("sk-a"), modelproxy.KeyFingerprint("sk-b")
+	if a == "" || a == b || a != modelproxy.KeyFingerprint("sk-a") {
+		t.Errorf("fingerprints %q %q: want stable and distinct", a, b)
+	}
+	if strings.Contains(a, "sk-a") {
+		t.Error("fingerprint contains the key")
 	}
 }
 

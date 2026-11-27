@@ -7,14 +7,20 @@
 package modelproxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +30,25 @@ import (
 // APIKeyEnv is the daemon environment variable that holds the upstream API
 // key. It belongs in agentloop-secrets, which only the leader loads.
 const APIKeyEnv = "MODEL_PROXY_API_KEY"
+
+// Markers the proxy puts into the error message of a provider refusal, so
+// the leader can tell "the provider refused the daemon's key" from a signed-out
+// Claude subscription (#1591). They are a contract with internal/loop's
+// classifier; change both together.
+const (
+	ProviderAuthMarker   = "agentloop model proxy: the provider refused MODEL_PROXY_API_KEY"
+	ProviderCreditMarker = "agentloop model proxy: the provider reports no credit for MODEL_PROXY_API_KEY"
+)
+
+// KeyFingerprint is a short digest of key, to tell whether the key changed
+// without storing it. Empty for an empty key.
+func KeyFingerprint(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
 
 // Config is what the proxy needs. Every field is required.
 type Config struct {
@@ -101,7 +126,8 @@ func New(cfg Config) (http.Handler, error) {
 		},
 		// Messages responses are server-sent events; pass every chunk on at
 		// once.
-		FlushInterval: -1,
+		FlushInterval:  -1,
+		ModifyResponse: func(resp *http.Response) error { return markProviderRefusal(resp, upstream.Host) },
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
 				// The agent hung up (e.g. it cancelled the turn); nobody reads
@@ -196,6 +222,77 @@ func (h *handler) logResult(ctx context.Context, pc runstore.PodCaller, path str
 	default:
 		slog.DebugContext(ctx, "model proxy: forwarded", attrs...)
 	}
+}
+
+// providerErrorMax caps how much of a provider's error body is read for the
+// log line.
+const providerErrorMax = 4096
+
+// markProviderRefusal replaces the body of a provider 401, 403 or 402 with an
+// error carrying ProviderAuthMarker or ProviderCreditMarker, which Claude
+// Code shows in its error and the leader classifies on (#1591). The status
+// stays. The provider's own message goes to the daemon log only. Every other
+// response, including streams, passes through untouched.
+func markProviderRefusal(resp *http.Response, host string) error {
+	var marker, typ string
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		marker, typ = ProviderAuthMarker, "authentication_error"
+	case http.StatusForbidden:
+		marker, typ = ProviderAuthMarker, "permission_error"
+	case http.StatusPaymentRequired:
+		marker, typ = ProviderCreditMarker, "billing_error"
+	default:
+		return nil
+	}
+	var src io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		// The caller's Accept-Encoding is passed on, so the body may be
+		// compressed; only the log line reads it.
+		if zr, err := gzip.NewReader(resp.Body); err == nil {
+			src = zr
+		}
+	}
+	raw, _ := io.ReadAll(io.LimitReader(src, providerErrorMax))
+	_ = resp.Body.Close()
+	slog.WarnContext(resp.Request.Context(), "model proxy: provider refused the request",
+		"component", "modelproxy", "status", resp.StatusCode, "upstream", host,
+		"providerMessage", providerMessage(raw))
+	body, err := json.Marshal(map[string]any{
+		"type": "error",
+		"error": map[string]string{
+			"type":    typ,
+			"message": fmt.Sprintf("%s (%s answered %d)", marker, host, resp.StatusCode),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Del("Content-Encoding")
+	return nil
+}
+
+// providerMessage extracts the error message of a Messages API error body,
+// cut to one line of at most 300 characters, for the log.
+func providerMessage(raw []byte) string {
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	msg := string(raw)
+	if json.Unmarshal(raw, &e) == nil && e.Error.Message != "" {
+		msg = e.Error.Message
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if r := []rune(msg); len(r) > 300 {
+		msg = string(r[:300]) + "…"
+	}
+	return msg
 }
 
 // callerToken returns the worker's token. Claude Code sends
