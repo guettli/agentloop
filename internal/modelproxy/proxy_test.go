@@ -234,7 +234,7 @@ func TestMarksProviderRefusal(t *testing.T) {
 		status   int
 		body     string
 		gzipped  bool
-		wantBody string // substring; "" means the upstream body unchanged
+		wantBody string // substring; "" means the upstream body unchanged (decoded: the transport asked for the gzip itself)
 	}{
 		{"401", http.StatusUnauthorized, errBody("authentication_error", "provider says no"), false, modelproxy.ProviderAuthMarker},
 		{"403 permission", http.StatusForbidden, errBody("permission_error", "provider says no"), false, modelproxy.ProviderAuthMarker},
@@ -267,7 +267,8 @@ func TestMarksProviderRefusal(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/messages", strings.NewReader("{}"))
 			req.Header.Set("Authorization", "Bearer "+podToken)
 			// Ask for gzip explicitly, so the client does not decompress
-			// behind the test's back.
+			// behind the test's back: the proxy drops it, and the worker gets
+			// the body decoded.
 			req.Header.Set("Accept-Encoding", "gzip")
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -282,7 +283,7 @@ func TestMarksProviderRefusal(t *testing.T) {
 				t.Fatalf("status %d, want %d", resp.StatusCode, c.status)
 			}
 			if c.wantBody == "" {
-				if !bytes.Equal(body, sent) {
+				if string(body) != c.body {
 					t.Fatalf("body %q, want the upstream body unchanged", body)
 				}
 				return

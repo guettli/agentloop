@@ -18,7 +18,7 @@ import (
 // only ones this package stores.
 var mirroredFiles = []string{
 	runstore.PromptFile, runstore.ConfigFile, runstore.OutputFile,
-	runstore.StderrFile, runstore.SessionSnapshotFile,
+	runstore.StderrFile, runstore.SessionSnapshotFile, runstore.ModelUsageFile,
 }
 
 func isMirrored(name string) bool { return slices.Contains(mirroredFiles, name) }

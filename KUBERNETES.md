@@ -2017,9 +2017,10 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
   MODEL_PROXY_API_KEY` or `… reports no credit for MODEL_PROXY_API_KEY`. The
   leader classifies runs on that text (see "Model-proxy hold" below). The
   provider's own message goes only to the daemon log (`model proxy: provider
-  refused the request`, `providerMessage`). Every other response, including
-  429, 5xx and streams, passes through unchanged. Every upstream error is
-  logged at WARN (`model proxy: upstream returned an error`) with the loop,
+  refused the key`, `providerMessage`). Every other response, including 429,
+  5xx and streams, passes through unchanged, except that the proxy asks the
+  provider for gzip itself and hands the body on decoded. Every upstream
+  error is logged at WARN (`model proxy: upstream returned an error`) with the loop,
   issue and status.
 - Like the RunStore, the proxy keeps serving while the daemon drains in-flight
   workers on shutdown.
@@ -2089,6 +2090,40 @@ A repo or issue that opted in through its `-env` Secret alone does not park
 the loop (the other issues may still run on the subscription). Its run fails
 with the classified `errorKind`, and it does not arm the Claude auth hold
 either.
+
+**Usage metering (#1585 step 4).** The proxy reads the token usage from
+every successful `POST /v1/messages` response as it passes through: from the
+`message_start` and `message_delta` events of a stream, or from `usage` in a
+plain JSON answer. The numbers are what the provider reported, measured in the
+daemon; a worker cannot change them, unlike the usage it reports about itself
+in `output.json` and `run-stats.json`. They go to two places:
+
+- `model-usage.json` in the run's directory, the run's totals and a split per
+  model: requests, input, output, cache-read and cache-creation tokens (the
+  latter also split into 5-minute and 1-hour cache writes, which are priced
+  differently), and server-side web searches. Only the leader writes it, from
+  one background writer, and the run database mirrors and restores it like the
+  other run files. A ledger that cannot be read (cut short by a crash) is
+  moved aside to `model-usage.json.corrupt-<time>` and a new one starts with
+  `"reset": true`. A Pod dispatched before the leader recorded its run gets no
+  ledger.
+- the counters `agentloop_model_proxy_tokens_total{loop,model,kind}` (kind
+  `input`, `output`, `cache_read`, `cache_creation`) and
+  `agentloop_model_proxy_requests_total{loop,model,complete}`. Only Claude
+  model ids (`claude-…`, `anthropic/claude-…`) become a `model` label, since
+  the worker picks the model; any other is `other`. The ledger keeps the exact
+  id.
+
+Stream counts are cumulative, so the largest value of each count wins. When a
+worker hangs up before the stream's end, the proxy keeps reading it for up to
+5 seconds: `message_delta`, which carries the output count, follows the last
+content at once, so hanging up early does not hide the output. For that the
+proxy reads the request body before forwarding it (up to the API's 32 MB
+limit; larger requests get 413). A response that still ends before its final
+usage counts as `complete="false"` (`incompleteRequests` in the ledger): its
+output tokens may be undercounted, since the provider bills what it
+generated. Errors, `count_tokens` and `models` are not metered. Prices and
+spend caps are not applied here yet; this is the base for both.
 
 ## Injecting secrets into workers
 

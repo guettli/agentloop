@@ -194,6 +194,16 @@ func newDaemonCmd() *cobra.Command {
 				queueTick()
 			}
 
+			// One registry per process is shared between the tick worker and
+			// the Web UI handler, so /metrics and the dashboard health card
+			// observe the same numbers. Created before the model proxy, which
+			// meters usage into it.
+			reg := metrics.NewRegistry()
+			// Detached from cmd.Context(): that context is already cancelled by
+			// the time this defer runs on SIGTERM, and the OTLP push exporter
+			// has a batch worth keeping at exactly that moment.
+			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
+
 			// Start the runstore gRPC server now that the wake machinery exists.
 			// Its output-close callback fires when a PV-free worker finishes
 			// writing output.json; for a repo-chat run (a synthetic key at or
@@ -233,7 +243,7 @@ func newDaemonCmd() *cobra.Command {
 						RunTS: run.RunTS, Session: run.Session}, nil
 				}
 				if modelProxy.enabled() {
-					if err := startModelProxy(modelProxy, podAuth); err != nil {
+					if err := startModelProxy(modelProxy, podAuth, modelUsageSink(resolvedData, runStore, reg)); err != nil {
 						return fmt.Errorf("daemon: %w", err)
 					}
 				}
@@ -248,15 +258,6 @@ func newDaemonCmd() *cobra.Command {
 				}()
 				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
-
-			// One registry per process is shared between the tick worker and
-			// the Web UI handler, so /metrics and the dashboard health card
-			// observe the same numbers.
-			reg := metrics.NewRegistry()
-			// Detached from cmd.Context(): that context is already cancelled by
-			// the time this defer runs on SIGTERM, and the OTLP push exporter
-			// has a batch worth keeping at exactly that moment.
-			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
 
 			// One rate-limit tracker per process, shared the same way so
 			// every loop reports into it and the Web UI banner + per-loop
