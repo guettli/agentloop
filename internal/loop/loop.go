@@ -201,6 +201,12 @@ type Runner struct {
 	// nil-method-set deref later in the loop.
 	Dispatcher agent.Dispatcher
 
+	// ModelProxy is true when every worker sends its model requests through
+	// the daemon's model proxy (--model-proxy-worker-url, #1585). An auth or
+	// credit failure then parks the loop in a model-proxy hold instead of the
+	// Claude auth hold, even without the proxy's marker (#1591).
+	ModelProxy bool
+
 	// Metrics receives the per-tick counters at the end of each Run. nil
 	// disables recording — the cron entrypoint and most tests leave it unset.
 	// The daemon shares one Registry across every loop so /metrics serves a
@@ -2625,7 +2631,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			attribute.Bool("claude.refreshTokenPresent", cred.RefreshTokenPresent),
 			attribute.Int64("claude.refreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw),
 			attribute.Bool("claude.refreshable", cred.Refreshable),
-			attribute.String("claude.credentialMode", cred.Mode))
+			attribute.String("claude.credentialMode", cred.Mode),
+			attribute.Bool("run.modelProxy", r.ModelProxy))
 		slog.InfoContext(ctx, "run outcome",
 			"component", "loop", "issue", issue.Number, "branch", runBranch,
 			"errorKind", runErrorKind, "authIsError", authIsError,
@@ -2635,7 +2642,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
 			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
 			"claudeRefreshable", cred.Refreshable,
-			"claudeCredentialMode", cred.Mode)
+			"claudeCredentialMode", cred.Mode,
+			// With every worker on the model proxy (#1585), the claude.*
+			// fields describe a credential no run uses.
+			"modelProxy", r.ModelProxy)
 		// A non-empty errorKind means this run finished as a failure: runErrorKind
 		// is assigned only on the failure branches above, each of which returns
 		// before the success path, so on success it keeps its "" zero value and is
@@ -2885,7 +2895,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 			return r.armReviewerHold(ctx, p, issue, cause)
 		}
-		if errMsg, ok := authFailure(res, runDir); ok && r.runsOnClaude(ctx, p, issue) {
+		// The model provider refused the daemon's key or reports no credit
+		// (#1591). Checked before the Claude auth branch: the Claude credential
+		// file is not involved, so the Claude hold would ask for the wrong fix
+		// and never release. With every worker on the proxy the loop parks;
+		// a loop that only opted in through an -env Secret fails this issue
+		// with the classified kind instead, without touching the Claude hold.
+		proxyKind, proxyDetail, proxyFailed := r.modelProxyFailure(res, runDir)
+		if proxyFailed && r.ModelProxy {
+			runBranch, runErrorKind = "model-"+proxyKind, modelProxyErrorKind(proxyKind)
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			return r.handleModelProxyHold(ctx, p, issue, proxyKind, proxyDetail)
+		}
+		// On a proxy fleet no run uses the Claude subscription, so its hold is
+		// never the answer, not even for the proxy's own token refusal.
+		if errMsg, ok := authFailure(res, runDir); ok && !proxyFailed && !r.ModelProxy && r.runsOnClaude(ctx, p, issue) {
 			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			// If .credentials.json was replaced AFTER this run was dispatched with
@@ -7537,8 +7561,14 @@ type cooldownFile struct {
 	// that actually applies — and so the reason stays truthful if the mode has
 	// changed since the hold armed. Empty on rate-limit cooldowns and on auth
 	// files written before the field existed, which read as OAuth mode (the
-	// only mode that existed then).
+	// only mode that existed then). A model-proxy hold records
+	// agent.ClaudeCredentialModeModelProxy.
 	Mode string `json:"mode,omitempty"`
+
+	// Kind tells the two model-proxy holds apart: modelProxyKindAuth (the
+	// provider refused the key) or modelProxyKindCredit (no credit) (#1591).
+	// Empty on every other cooldown.
+	Kind string `json:"kind,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -7605,7 +7635,7 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 	if err != nil {
 		return cooldownFile{}, err
 	}
-	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+	if (cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd)) || modelProxyHoldReleased(cd) {
 		if err := r.clearCooldown(); err != nil {
 			return cooldownFile{}, err
 		}
@@ -7642,6 +7672,9 @@ func cooldownSkipReason(cd cooldownFile) string {
 		return fmt.Sprintf("loop parked by a Claude auth hold — %s. %s; the loop "+
 			"auto-resumes once the credential is valid again (backstop %s)",
 			detail, cooldownAuthRemediation(cd.Mode), until)
+	case cd.Reason == cooldownReasonModelProxy:
+		return fmt.Sprintf("loop parked by a model-proxy hold — %s: %s. %s (backstop %s)",
+			modelProxyHoldTitle(cd.Kind), cd.Detail, modelProxyRemediation(cd.Kind), until)
 	case cd.Message != "" || cd.Scope != "":
 		// A quota cooldown, reached only when Reason != auth. Message can be
 		// empty when the hit was classified by errorKind alone (rateLimitWait
@@ -7800,7 +7833,7 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
 		cd = cooldownFile{}
 	}
-	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+	if (cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd)) || modelProxyHoldReleased(cd) {
 		cd = cooldownFile{}
 	}
 	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
@@ -7816,7 +7849,7 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	if cd.Until.IsZero() {
 		return waitStateCooldown{}
 	}
-	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason}
+	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason, Kind: cd.Kind}
 }
 
 func (r *Runner) now() time.Time {

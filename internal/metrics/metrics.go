@@ -94,6 +94,7 @@ type Snapshot struct {
 	CIWorkflowFlakesRecovered int
 	RateLimited               int
 	AuthHold                  int
+	ModelProxyHold            int
 	Waiting                   int
 	Skipped                   int
 	IdleAlerted               int
@@ -203,6 +204,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"ci_workflow_flakes_recovered": int64(s.CIWorkflowFlakesRecovered),
 		"rate_limited":                 int64(s.RateLimited),
 		"auth_hold":                    int64(s.AuthHold),
+		"model_proxy_hold":             int64(s.ModelProxyHold),
 		"waiting":                      int64(s.Waiting),
 		"skipped":                      int64(s.Skipped),
 		"idle_alerted":                 int64(s.IdleAlerted),

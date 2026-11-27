@@ -2,12 +2,16 @@ package modelproxy_test
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,14 +220,121 @@ func TestUnverifiedTokenIsRetryable(t *testing.T) {
 	}
 }
 
-func TestPassesUpstreamError(t *testing.T) {
+// TestMarksProviderRefusal: a provider refusal of the key (401, a 403 about
+// authentication or permission) or a 402 reaches the agent with the status
+// kept and a marker the leader classifies on, without the provider's own body
+// (#1591). Other errors, including a 403 about one request's content, pass
+// through unchanged.
+func TestMarksProviderRefusal(t *testing.T) {
+	errBody := func(typ, msg string) string {
+		return `{"type":"error","error":{"type":"` + typ + `","message":"` + msg + `"}}`
+	}
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		gzipped  bool
+		wantBody string // substring; "" means the upstream body unchanged
+	}{
+		{"401", http.StatusUnauthorized, errBody("authentication_error", "provider says no"), false, modelproxy.ProviderAuthMarker},
+		{"403 permission", http.StatusForbidden, errBody("permission_error", "provider says no"), false, modelproxy.ProviderAuthMarker},
+		{"403 moderation", http.StatusForbidden, errBody("permission_error", "provider says no: input was flagged"), false, ""},
+		{"403 other", http.StatusForbidden, errBody("forbidden", "provider says no: region blocked"), false, ""},
+		{"403 not json", http.StatusForbidden, "provider says no", false, ""},
+		{"402", http.StatusPaymentRequired, errBody("x", "provider says no"), false, modelproxy.ProviderCreditMarker},
+		{"402 gzip", http.StatusPaymentRequired, errBody("x", "provider says no"), true, modelproxy.ProviderCreditMarker},
+		{"403 gzip moderation", http.StatusForbidden, errBody("permission_error", "provider says no: flagged"), true, ""},
+		{"429", http.StatusTooManyRequests, errBody("rate_limit_error", "provider says no"), false, ""},
+		{"500", http.StatusInternalServerError, errBody("api_error", "provider says no"), false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var sent []byte
+			px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				sent = []byte(c.body)
+				if c.gzipped {
+					var buf bytes.Buffer
+					zw := gzip.NewWriter(&buf)
+					_, _ = zw.Write([]byte(c.body))
+					_ = zw.Close()
+					sent = buf.Bytes()
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write(sent)
+			})
+			req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/messages", strings.NewReader("{}"))
+			req.Header.Set("Authorization", "Bearer "+podToken)
+			// Ask for gzip explicitly, so the client does not decompress
+			// behind the test's back.
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if resp.StatusCode != c.status {
+				t.Fatalf("status %d, want %d", resp.StatusCode, c.status)
+			}
+			if c.wantBody == "" {
+				if !bytes.Equal(body, sent) {
+					t.Fatalf("body %q, want the upstream body unchanged", body)
+				}
+				return
+			}
+			if !strings.Contains(string(body), c.wantBody) {
+				t.Fatalf("body %s, want it to contain %q", body, c.wantBody)
+			}
+			if strings.Contains(string(body), "provider says no") {
+				t.Fatalf("body %s carries the provider's own body", body)
+			}
+			if enc := resp.Header.Get("Content-Encoding"); enc != "" {
+				t.Fatalf("Content-Encoding %q on a rewritten body", enc)
+			}
+		})
+	}
+}
+
+// TestProviderRefusalLogHidesKey: a provider that echoes the key in its
+// error message does not get it into the daemon log.
+func TestProviderRefusalLogHidesKey(t *testing.T) {
+	// The proxy logs its result line after the response is sent, so the
+	// buffer is written while the test reads it.
+	buf := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 	px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusPaymentRequired)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"bad key ` + realKey + `"}}`))
 	})
 	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, "{}")
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("status %d", resp.StatusCode)
+	out := buf.String()
+	if strings.Contains(out, realKey) {
+		t.Fatalf("log contains the key: %s", out)
+	}
+	if !strings.Contains(out, "provider refused the key") || !strings.Contains(out, "issue=7") {
+		t.Fatalf("log %s: want the refusal line with the caller's issue", out)
+	}
+}
+
+func TestKeyFingerprint(t *testing.T) {
+	if modelproxy.KeyFingerprint("") != "" {
+		t.Error("empty key has a fingerprint")
+	}
+	a, b := modelproxy.KeyFingerprint("sk-a"), modelproxy.KeyFingerprint("sk-b")
+	if a == "" || a == b || a != modelproxy.KeyFingerprint("sk-a") {
+		t.Errorf("fingerprints %q %q: want stable and distinct", a, b)
+	}
+	if strings.Contains(a, "sk-a") {
+		t.Error("fingerprint contains the key")
 	}
 }
 
@@ -261,4 +372,22 @@ func TestParseUpstream(t *testing.T) {
 			t.Errorf("%q: accepted", raw)
 		}
 	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent Write and String.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

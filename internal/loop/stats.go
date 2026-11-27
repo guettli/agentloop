@@ -192,6 +192,11 @@ type tickStats struct {
 	// see agent.authErrorRE.
 	authHold int
 
+	// modelProxyHold counts runs that failed because the model provider
+	// refused MODEL_PROXY_API_KEY or reported no credit, and parked the loop
+	// in a model-proxy hold (#1591).
+	modelProxyHold int
+
 	// waiting counts InputLabel issues that were skipped this tick because
 	// at least one declared dependency (a "Depends on #N" line in the issue
 	// body) is still open or unreachable.
@@ -429,6 +434,7 @@ func (s *tickStats) log(loopName string) {
 		"ci_workflow_flakes_recovered", s.ciWorkflowFlakesRecovered,
 		"rate_limited", s.rateLimited,
 		"auth_hold", s.authHold,
+		"model_proxy_hold", s.modelProxyHold,
 		"waiting", s.waiting,
 		"skipped", s.skipped,
 		"idle_alerted", s.idleAlerted,
@@ -495,6 +501,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CIWorkflowFlakesRecovered: s.ciWorkflowFlakesRecovered,
 		RateLimited:               s.rateLimited,
 		AuthHold:                  s.authHold,
+		ModelProxyHold:            s.modelProxyHold,
 		Waiting:                   s.waiting,
 		Skipped:                   s.skipped,
 		IdleAlerted:               s.idleAlerted,

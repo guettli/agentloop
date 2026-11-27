@@ -12,6 +12,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/modelproxy"
 )
 
 // WorkerPodLogFile is the per-run sidecar carrying the worker container's
@@ -142,6 +143,10 @@ func computeErrorKind(res agent.Result, timeout bool) string {
 	switch {
 	case timeout:
 		return "timeout"
+	case strings.Contains(res.ErrorMessage, modelproxy.ProviderCreditMarker):
+		return "insufficient_credits"
+	case strings.Contains(res.ErrorMessage, modelproxy.ProviderAuthMarker):
+		return "model_proxy_auth"
 	case res.ErrorKind != "":
 		return res.ErrorKind
 	default:

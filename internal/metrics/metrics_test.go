@@ -84,6 +84,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		ReviewerHeldSkipped:       43,
 		AutoMergeUnreviewed:       44,
 		ProbeHeld:                 46,
+		ModelProxyHold:            47,
 	}
 	want := map[string]int64{
 		"started":                      1,
@@ -131,6 +132,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		"reviewer_held_skipped":        43,
 		"automerge_unreviewed":         44,
 		"probe_held":                   46,
+		"model_proxy_hold":             47,
 	}
 	if got := tickCounts(snap); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tickCounts mismatch\ngot:  %v\nwant: %v", got, want)

@@ -532,6 +532,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		HelperCmd:       helperCmd(),
 		WorkerHelperCmd: workerHelper,
 		Dispatcher:      dispatcher,
+		ModelProxy:      dispatchesToModelProxy(dispatcher),
 		Metrics:         reg,
 		RateLimits:      rateLimits,
 		ForgeAuth:       forgeAuth,
@@ -579,4 +580,11 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 		r.RepoTriggerOnly = false
 		r.ChatFinalizeOnly = false
 	}
+}
+
+// dispatchesToModelProxy reports whether dispatcher hands every worker the
+// model proxy URL (--model-proxy-worker-url, #1585).
+func dispatchesToModelProxy(d agent.Dispatcher) bool {
+	jd, ok := d.(*k8s.JobDispatcher)
+	return ok && jd.GRPC != nil && jd.GRPC.ModelProxyURL != ""
 }
