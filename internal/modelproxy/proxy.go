@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,13 @@ const APIKeyEnv = "MODEL_PROXY_API_KEY"
 const (
 	ProviderAuthMarker   = "agentloop model proxy: the provider refused MODEL_PROXY_API_KEY"
 	ProviderCreditMarker = "agentloop model proxy: the provider reports no credit for MODEL_PROXY_API_KEY"
+)
+
+// The proxy's own 401 answers, for a worker token it refused. They are not a
+// provider refusal; the leader must not treat them as one (#1591).
+const (
+	NoWorkerTokenMessage      = "agentloop model proxy: no worker token"
+	InvalidWorkerTokenMessage = "agentloop model proxy: invalid worker token"
 )
 
 // KeyFingerprint is a short digest of key, to tell whether the key changed
@@ -127,7 +135,7 @@ func New(cfg Config) (http.Handler, error) {
 		// Messages responses are server-sent events; pass every chunk on at
 		// once.
 		FlushInterval:  -1,
-		ModifyResponse: func(resp *http.Response) error { return markProviderRefusal(resp, upstream.Host) },
+		ModifyResponse: func(resp *http.Response) error { return markProviderRefusal(resp, upstream.Host, cfg.APIKey) },
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
 				// The agent hung up (e.g. it cancelled the turn); nobody reads
@@ -161,13 +169,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := callerToken(r)
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error",
-			"agentloop model proxy: no worker token (send the Pod-bound RunStore token as Authorization: Bearer)")
+			NoWorkerTokenMessage+" (send the Pod-bound RunStore token as Authorization: Bearer)")
 		return
 	}
 	pc, err := h.auth(ctx, token)
 	if runstore.IsRejected(err) {
 		slog.WarnContext(ctx, "model proxy: rejected worker token", "component", "modelproxy", "err", err)
-		writeError(w, http.StatusUnauthorized, "authentication_error", "agentloop model proxy: invalid worker token")
+		writeError(w, http.StatusUnauthorized, "authentication_error", InvalidWorkerTokenMessage)
 		return
 	}
 	if err != nil {
@@ -191,6 +199,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("agentloop model proxy: %s %s is not forwarded", r.Method, r.URL.Path))
 		return
 	}
+	// ModifyResponse logs provider refusals with the caller's run.
+	r = r.WithContext(context.WithValue(ctx, callerKey{}, pc))
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
 	// Deferred, so a stream that breaks mid-way (ReverseProxy then panics
@@ -224,44 +234,56 @@ func (h *handler) logResult(ctx context.Context, pc runstore.PodCaller, path str
 	}
 }
 
-// providerErrorMax caps how much of a provider's error body is read for the
-// log line.
+// callerKey carries the authenticated runstore.PodCaller in a request's
+// context.
+type callerKey struct{}
+
+// providerErrorMax caps how much of a provider's error body is read.
 const providerErrorMax = 4096
 
-// markProviderRefusal replaces the body of a provider 401, 403 or 402 with an
+// markProviderRefusal replaces the body of a provider refusal of the key
+// (401, or a 403 about authentication or permission) or of a 402 with an
 // error carrying ProviderAuthMarker or ProviderCreditMarker, which Claude
 // Code shows in its error and the leader classifies on (#1591). The status
-// stays. The provider's own message goes to the daemon log only. Every other
-// response, including streams, passes through untouched.
-func markProviderRefusal(resp *http.Response, host string) error {
-	var marker, typ string
+// stays. The provider's own message goes to the daemon log only, with the key
+// cut out. Every other response, including streams and a 403 that is not
+// about the key (e.g. a moderation refusal of one request), passes through
+// untouched.
+func markProviderRefusal(resp *http.Response, host, apiKey string) error {
 	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		marker, typ = ProviderAuthMarker, "authentication_error"
-	case http.StatusForbidden:
-		marker, typ = ProviderAuthMarker, "permission_error"
-	case http.StatusPaymentRequired:
-		marker, typ = ProviderCreditMarker, "billing_error"
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
 	default:
 		return nil
 	}
-	var src io.Reader = resp.Body
-	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		// The caller's Accept-Encoding is passed on, so the body may be
-		// compressed; only the log line reads it.
-		if zr, err := gzip.NewReader(resp.Body); err == nil {
-			src = zr
-		}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, providerErrorMax))
+	if err != nil {
+		return err
 	}
-	raw, _ := io.ReadAll(io.LimitReader(src, providerErrorMax))
+	typ, msg := providerError(raw, resp.Header.Get("Content-Encoding"))
+	if resp.StatusCode == http.StatusForbidden && !keyRefusal(typ, msg) {
+		// Hand the body on as it came, read part first.
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+		return nil
+	}
 	_ = resp.Body.Close()
-	slog.WarnContext(resp.Request.Context(), "model proxy: provider refused the request",
-		"component", "modelproxy", "status", resp.StatusCode, "upstream", host,
-		"providerMessage", providerMessage(raw))
+	marker, outType := ProviderAuthMarker, "authentication_error"
+	if resp.StatusCode == http.StatusPaymentRequired {
+		marker, outType = ProviderCreditMarker, "billing_error"
+	}
+	if apiKey != "" {
+		msg = strings.ReplaceAll(msg, apiKey, "[MODEL_PROXY_API_KEY]")
+	}
+	pc, _ := resp.Request.Context().Value(callerKey{}).(runstore.PodCaller)
+	slog.WarnContext(resp.Request.Context(), "model proxy: provider refused the key",
+		"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "pod", pc.Pod,
+		"status", resp.StatusCode, "upstream", host, "providerType", typ, "providerMessage", msg)
 	body, err := json.Marshal(map[string]any{
 		"type": "error",
 		"error": map[string]string{
-			"type":    typ,
+			"type":    outType,
 			"message": fmt.Sprintf("%s (%s answered %d)", marker, host, resp.StatusCode),
 		},
 	})
@@ -276,23 +298,51 @@ func markProviderRefusal(resp *http.Response, host string) error {
 	return nil
 }
 
-// providerMessage extracts the error message of a Messages API error body,
-// cut to one line of at most 300 characters, for the log.
-func providerMessage(raw []byte) string {
+// moderationRE matches a 403 that refuses one request's content, not the key.
+var moderationRE = regexp.MustCompile(`(?i)moderat|flagged`)
+
+// keyRefusal reports whether a provider 403 is about the key: an
+// authentication or permission error that is not a content refusal.
+// Anthropic's edge answers 403 for a blocked network too; that is not the
+// key either, and it carries neither type.
+func keyRefusal(typ, msg string) bool {
+	if typ != "authentication_error" && typ != "permission_error" {
+		return false
+	}
+	return !moderationRE.MatchString(msg)
+}
+
+// providerError extracts the type and message of a Messages API error body,
+// the message cut to one line of at most 300 characters. A gzip body is
+// decoded; another encoding is named instead of logged as bytes.
+func providerError(raw []byte, encoding string) (typ, msg string) {
+	switch strings.ToLower(encoding) {
+	case "", "identity":
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return "", "(gzip body not readable: " + err.Error() + ")"
+		}
+		// A body cut at providerErrorMax ends early; use what decoded.
+		raw, _ = io.ReadAll(zr)
+	default:
+		return "", "(body in Content-Encoding " + encoding + " not decoded)"
+	}
 	var e struct {
 		Error struct {
+			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	msg := string(raw)
+	msg = string(raw)
 	if json.Unmarshal(raw, &e) == nil && e.Error.Message != "" {
-		msg = e.Error.Message
+		typ, msg = e.Error.Type, e.Error.Message
 	}
 	msg = strings.Join(strings.Fields(msg), " ")
 	if r := []rune(msg); len(r) > 300 {
 		msg = string(r[:300]) + "…"
 	}
-	return msg
+	return typ, msg
 }
 
 // callerToken returns the worker's token. Claude Code sends
