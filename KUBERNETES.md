@@ -2011,10 +2011,16 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
   itself (401/403: a lost `system:auth-delegator` binding or `get pods`
   permission), the daemon logs `daemon cannot check worker tokens` at ERROR;
   retrying does not fix that.
-- **Errors:** upstream 4xx/5xx pass through to the agent unchanged and are
+- **Errors:** an upstream 401/403 (the key was refused) or 402 (no credit)
+  reaches the agent with its status but a body of the proxy's own, whose
+  message starts with `agentloop model proxy: the provider refused
+  MODEL_PROXY_API_KEY` or `… reports no credit for MODEL_PROXY_API_KEY`. The
+  leader classifies runs on that text (see "Model-proxy hold" below). The
+  provider's own message goes only to the daemon log (`model proxy: provider
+  refused the request`, `providerMessage`). Every other response, including
+  429, 5xx and streams, passes through unchanged. Every upstream error is
   logged at WARN (`model proxy: upstream returned an error`) with the loop,
-  issue and status: 401/403 means the key was refused, 402 no credit, 429 a
-  rate limit.
+  issue and status.
 - Like the RunStore, the proxy keeps serving while the daemon drains in-flight
   workers on shutdown.
 - The `agentloop-runstore` Service needs a second port, `8091`, for workers to
@@ -2058,9 +2064,31 @@ OpenRouter's `/api/v1/messages` accepts (verified 2026-11-26 for
 `claude-haiku-4-5` and `claude-opus-4-6`). A full plan run on the default model
 (`opus[1m]`) through OpenRouter succeeded in prod on 2026-11-27 (#1585).
 
-Not done yet (#1585 follow-ups): a 401 from the provider (a bad key) still
-arms the Claude *subscription* auth hold, with "reconnect Claude" remediation,
-and releases only on the 30-minute backstop; a 402 is not classified.
+**Model-proxy hold (#1591).** When the provider refuses the key or reports
+no credit, every run fails the same way. With `--model-proxy-worker-url` set
+(every worker on the proxy), the leader then parks the loop instead of
+failing each issue:
+
+- the issue goes back to its input label without using its restart budget;
+- it gets one comment per key and kind ("the model provider refused
+  MODEL_PROXY_API_KEY" / "… reports no credit …") with the fix, and the
+  issue's state chip reads "🔑 paused — the model provider refused the
+  daemon's API key" or "💳 paused — the model provider reports no credit";
+- the daemon logs one `FLEET MODEL-PROXY HOLD ARMED` line and sends one
+  notification;
+- the run's `errorKind` is `model_proxy_auth` or `insufficient_credits`.
+
+The hold releases when the key in the leader's environment changes, which
+means `agentloop-secrets` changed and the leader restarted, or after the
+30-minute backstop, when the next run tries again. A restart with the same
+key, or reconnecting Claude, does not release it. The Claude subscription
+auth hold is never armed on such a fleet, also not for a provider 401
+without the marker.
+
+A repo or issue that opted in through its `-env` Secret alone does not park
+the loop (the other issues may still run on the subscription). Its run fails
+with the classified `errorKind`, and it does not arm the Claude auth hold
+either.
 
 ## Injecting secrets into workers
 

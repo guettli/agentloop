@@ -1219,7 +1219,9 @@ func (d *Data) QuotaHeldLoops(now time.Time) []QuotaHeldLoop {
 		if err != nil {
 			continue
 		}
-		if !cd.Held || cd.Reason == CooldownReasonAuth || !now.Before(cd.Until) {
+		// Only a quota cooldown has no reason; auth and model-proxy holds
+		// (#1591) are not quota and must not read as one.
+		if !cd.Held || cd.Reason != "" || !now.Before(cd.Until) {
 			continue
 		}
 		held = append(held, QuotaHeldLoop{Name: l.Name, Until: cd.Until, Scope: cd.Scope, Message: cd.Message})
