@@ -154,6 +154,10 @@ review lane is parked because the reviewing agent cannot start — a condition
 that deliberately escalates nothing, so no other instrument moves for it), and
 `agentloop_probe_hold` (1 while the whole loop is paused because the repo's
 capability probe keeps failing — likewise escalation-free).
+`agentloop_model_proxy_tokens_total` and
+`agentloop_model_proxy_requests_total` meter the tokens that runs use through
+the model proxy, per loop and model (see
+[KUBERNETES.md](../KUBERNETES.md#model-proxy-the-api-key-stays-in-the-daemon)).
 [`docs/alerting/`](alerting/) ships ready-to-load
 Prometheus rules and an Alertmanager route example for all six — the
 metric-backed alternative to the in-process shoutrrr notifier described in

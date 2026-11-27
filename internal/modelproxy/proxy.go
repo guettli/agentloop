@@ -58,7 +58,7 @@ func KeyFingerprint(key string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// Config is what the proxy needs. Every field is required.
+// Config is what the proxy needs. Every field is required except OnUsage.
 type Config struct {
 	// Upstream is the provider's base URL without /v1, e.g.
 	// https://api.anthropic.com or https://openrouter.ai/api. The request path
@@ -70,6 +70,9 @@ type Config struct {
 	// Auth resolves a worker's Pod-bound token to its run. Pass a cached one
 	// (runstore.CachePodAuthenticator): a run makes many requests.
 	Auth runstore.PodAuthenticator
+	// OnUsage, if set, receives the token usage of every successful
+	// /v1/messages response (#1585 step 4).
+	OnUsage UsageFunc
 }
 
 // allowed are the provider endpoints Claude Code uses. Anything else is
@@ -125,6 +128,10 @@ func New(cfg Config) (http.Handler, error) {
 			// The Messages API is plain request/response; never open a tunnel
 			// that carries the key.
 			r.Out.Header.Del("Upgrade")
+			// Without the caller's Accept-Encoding the transport asks for gzip
+			// itself and hands on the decoded body, which the usage meter and
+			// the refusal check can read. The hop to the worker is in-cluster.
+			r.Out.Header.Del("Accept-Encoding")
 			// The caller's credential is its Pod token. It must not reach the
 			// provider, and the provider must not see a second credential.
 			r.Out.Header.Del("Authorization")
@@ -134,8 +141,14 @@ func New(cfg Config) (http.Handler, error) {
 		},
 		// Messages responses are server-sent events; pass every chunk on at
 		// once.
-		FlushInterval:  -1,
-		ModifyResponse: func(resp *http.Response) error { return markProviderRefusal(resp, upstream.Host, cfg.APIKey) },
+		FlushInterval: -1,
+		ModifyResponse: func(resp *http.Response) error {
+			if err := markProviderRefusal(resp, upstream.Host, cfg.APIKey); err != nil {
+				return err
+			}
+			meterUsage(resp, upstream.Path, cfg.OnUsage)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
 				// The agent hung up (e.g. it cancelled the turn); nobody reads
@@ -157,6 +170,9 @@ type handler struct {
 	auth     runstore.PodAuthenticator
 	upstream string
 }
+
+// maxRequestBody is the Messages API's own request size limit (32 MB).
+const maxRequestBody = 32 << 20
 
 // statusClientClosed is nginx's code for "client closed the request". It is
 // only logged; the caller is gone.
@@ -199,8 +215,37 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("agentloop model proxy: %s %s is not forwarded", r.Method, r.URL.Path))
 		return
 	}
-	// ModifyResponse logs provider refusals with the caller's run.
-	r = r.WithContext(context.WithValue(ctx, callerKey{}, pc))
+	// ModifyResponse logs provider refusals with the caller's run, and the
+	// usage meter books the tokens to it.
+	//
+	// The upstream request outlives the caller by drainWait: a caller that
+	// hangs up after the content but before message_delta (the event with
+	// the output count) would otherwise get its output unmetered. The meter
+	// reads the rest of the stream in that window (see usageReader.Close).
+	upCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(drainWait, cancel) })
+	defer stop()
+	upCtx = context.WithValue(upCtx, callerKey{}, pc)
+	upCtx = context.WithValue(upCtx, cancelKey{}, cancel)
+	// The body is read here, so the upstream request no longer reads from
+	// the caller's connection: when the caller hangs up, the transport would
+	// otherwise fail on that read and close the upstream connection, and with
+	// it the drain.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "agentloop model proxy: cannot read the request body")
+		return
+	}
+	if len(body) > maxRequestBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large",
+			fmt.Sprintf("agentloop model proxy: request body over %d bytes", maxRequestBody))
+		return
+	}
+	r = r.WithContext(upCtx)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
 	// Deferred, so a stream that breaks mid-way (ReverseProxy then panics
