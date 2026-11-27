@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,9 +303,11 @@ func TestMarksProviderRefusal(t *testing.T) {
 // TestProviderRefusalLogHidesKey: a provider that echoes the key in its
 // error message does not get it into the daemon log.
 func TestProviderRefusalLogHidesKey(t *testing.T) {
-	var buf bytes.Buffer
+	// The proxy logs its result line after the response is sent, so the
+	// buffer is written while the test reads it.
+	buf := &lockedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	px, _ := newProxy(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -369,4 +372,22 @@ func TestParseUpstream(t *testing.T) {
 			t.Errorf("%q: accepted", raw)
 		}
 	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent Write and String.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
