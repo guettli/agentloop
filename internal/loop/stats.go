@@ -501,6 +501,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CIWorkflowFlakesRecovered: s.ciWorkflowFlakesRecovered,
 		RateLimited:               s.rateLimited,
 		AuthHold:                  s.authHold,
+		ModelProxyHold:            s.modelProxyHold,
 		Waiting:                   s.waiting,
 		Skipped:                   s.skipped,
 		IdleAlerted:               s.idleAlerted,

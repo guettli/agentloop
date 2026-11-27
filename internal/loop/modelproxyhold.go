@@ -52,9 +52,9 @@ func modelProxyHoldReleased(cd cooldownFile) bool {
 //
 // The proxy's marker in the error or the stderr tail is the signal; it works
 // for a loop that got the proxy from an -env Secret too. When every worker
-// uses the proxy (r.ModelProxy), an auth or credit failure without a marker
-// counts as well: on such a fleet the Claude subscription is not used, so the
-// Claude auth hold is never the right answer.
+// uses the proxy (r.ModelProxy), an auth failure or a 402 without a marker
+// counts as well, except the proxy's own refusal of a worker token: that is
+// one run's problem, not the key's.
 func (r *Runner) modelProxyFailure(res agent.Result, runDir string) (kind, detail string, ok bool) {
 	stderr, _ := stderrTailText(runDir)
 	for _, m := range []struct{ marker, kind string }{
@@ -71,13 +71,18 @@ func (r *Runner) modelProxyFailure(res agent.Result, runDir string) (kind, detai
 	if !r.ModelProxy {
 		return "", "", false
 	}
-	if agent.IsInsufficientCredits(res) {
+	// Narrower than agent.IsInsufficientCredits (and the insufficient_credits
+	// ErrorKind ParseResult derives from it), which match a bare "402"
+	// anywhere: a false hit here parks the whole loop. Claude Code reports a
+	// provider 402 as "API Error: 402 …".
+	if strings.Contains(res.ErrorMessage, "API Error: 402") {
 		return modelProxyKindCredit, res.ErrorMessage, true
 	}
-	if msg, isAuth := authFailure(res, runDir); isAuth {
-		return modelProxyKindAuth, msg, true
+	msg, isAuth := authFailure(res, runDir)
+	if !isAuth || strings.Contains(msg, modelproxy.InvalidWorkerTokenMessage) || strings.Contains(msg, modelproxy.NoWorkerTokenMessage) {
+		return "", "", false
 	}
-	return "", "", false
+	return modelProxyKindAuth, msg, true
 }
 
 // lineContaining returns the first line of text that contains sub, trimmed.

@@ -2907,7 +2907,9 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			return r.handleModelProxyHold(ctx, p, issue, proxyKind, proxyDetail)
 		}
-		if errMsg, ok := authFailure(res, runDir); ok && !proxyFailed && r.runsOnClaude(ctx, p, issue) {
+		// On a proxy fleet no run uses the Claude subscription, so its hold is
+		// never the answer, not even for the proxy's own token refusal.
+		if errMsg, ok := authFailure(res, runDir); ok && !proxyFailed && !r.ModelProxy && r.runsOnClaude(ctx, p, issue) {
 			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			// If .credentials.json was replaced AFTER this run was dispatched with
