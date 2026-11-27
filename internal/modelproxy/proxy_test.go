@@ -19,11 +19,16 @@ import (
 const (
 	podToken = "pod-token"
 	realKey  = "sk-real"
+	// transientToken makes auth fail without a verdict (apiserver down).
+	transientToken = "pod-token-apiserver-down"
 )
 
 func auth(_ context.Context, token string) (runstore.PodCaller, error) {
+	if token == transientToken {
+		return runstore.PodCaller{}, errors.New("apiserver unreachable")
+	}
 	if token != podToken {
-		return runstore.PodCaller{}, errors.New("unknown token")
+		return runstore.PodCaller{}, runstore.Rejected("unknown token")
 	}
 	return runstore.PodCaller{Pod: "w-1", Loop: "acme", Issue: 7}, nil
 }
@@ -158,6 +163,7 @@ func TestRefusesWithoutUpstreamCall(t *testing.T) {
 	}{
 		{"no token", http.MethodPost, "/v1/messages", nil, http.StatusUnauthorized},
 		{"wrong token", http.MethodPost, "/v1/messages", map[string]string{"Authorization": "Bearer nope"}, http.StatusUnauthorized},
+		{"unverified token", http.MethodPost, "/v1/messages", map[string]string{"Authorization": "Bearer " + transientToken}, http.StatusServiceUnavailable},
 		{"other endpoint", http.MethodPost, "/v1/files", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
 		{"wrong method", http.MethodGet, "/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
 		{"double slash", http.MethodPost, "//v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, http.StatusNotFound},
@@ -178,6 +184,32 @@ func TestRefusesWithoutUpstreamCall(t *testing.T) {
 				t.Fatalf("status %d, want %d", resp.StatusCode, c.want)
 			}
 		})
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("upstream got %d requests, want 0", n)
+	}
+}
+
+// TestUnverifiedTokenIsRetryable: when the token cannot be checked, the
+// answer is a 503 Claude Code retries (Retry-After, x-should-retry), not the
+// 401 it reports as an auth failure (#1591). Not overloaded_error: that
+// counts toward Claude Code's short "repeated 529" limit.
+func TestUnverifiedTokenIsRetryable(t *testing.T) {
+	px, hits := newProxy(t, func(http.ResponseWriter, *http.Request) {})
+	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + transientToken}, "{}")
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "5" {
+		t.Errorf("Retry-After %q, want 5", got)
+	}
+	if got := resp.Header.Get("X-Should-Retry"); got != "true" {
+		t.Errorf("X-Should-Retry %q, want true", got)
+	}
+	if !strings.Contains(string(body), `"api_error"`) || strings.Contains(string(body), "overloaded") {
+		t.Errorf("body %s, want an api_error", body)
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("upstream got %d requests, want 0", n)

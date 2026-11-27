@@ -53,6 +53,26 @@ type Config struct {
 	TokenFile string
 }
 
+// retryServiceConfig retries every RunStore RPC that fails with UNAVAILABLE:
+// the leader answers that when it cannot check a worker token right now
+// (#1591), and gRPC also uses it for a lost connection. Five attempts with a
+// jittered backoff of up to 1s, 2s, 4s and 8s ride out a short apiserver
+// outage. gRPC retries a stream only before the server answered and while
+// the request fits its retry buffer, so the output and stderr streams keep
+// their own reconnect (client.go streamWriter).
+const retryServiceConfig = `{
+  "methodConfig": [{
+    "name": [{"service": "agentloop.runstore.v1.RunStore"}],
+    "retryPolicy": {
+      "maxAttempts": 5,
+      "initialBackoff": "1s",
+      "maxBackoff": "8s",
+      "backoffMultiplier": 2,
+      "retryableStatusCodes": ["UNAVAILABLE"]
+    }
+  }]
+}`
+
 // New dials the leader's RunStore gRPC server at cfg.Endpoint and returns a
 // client. The caller owns the returned store for the process lifetime (the grpc
 // client's connection closes on exit).
@@ -71,6 +91,9 @@ func New(cfg Config) (RunStore, error) {
 		// Surface a parked unary call (WaitForReady riding out a runstore
 		// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
 		grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
+		// Retry an Unavailable answer, e.g. when the leader could not check
+		// the worker token because the apiserver blipped (#1591).
+		grpc.WithDefaultServiceConfig(retryServiceConfig),
 		// A daemon rollout restarts the runstore server (its only endpoint
 		// is the daemon Pod itself) and can hand the runstore Service a new
 		// ClusterIP. Reconnect aggressively so the channel re-resolves DNS

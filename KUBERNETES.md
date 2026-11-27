@@ -2000,7 +2000,17 @@ daemon: TokenReview + Pod lookup (same check as the RunStore)
   `x-api-key`). The leader refuses a token whose Pod is deleted or has
   finished (Succeeded/Failed). A verdict is cached for a minute, so a token
   copied out of a Pod stops working at most a minute after its Pod finished or
-  was deleted.
+  was deleted. When the token cannot be checked at all (TokenReview or the Pod
+  lookup fails, e.g. the apiserver is briefly down), the proxy answers `503
+  api_error` with `Retry-After: 5` and `x-should-retry: true`, which Claude
+  Code retries, instead of a 401, which it reports as an auth failure. Nothing
+  is cached then. The RunStore answers the same case with gRPC `Unavailable`
+  instead of `Unauthenticated`; the worker's client retries every RPC on
+  `Unavailable` up to five times (about 15 s at most). Both cover a short
+  apiserver outage, not a long one. When the apiserver refuses the daemon
+  itself (401/403: a lost `system:auth-delegator` binding or `get pods`
+  permission), the daemon logs `daemon cannot check worker tokens` at ERROR;
+  retrying does not fix that.
 - **Errors:** upstream 4xx/5xx pass through to the agent unchanged and are
   logged at WARN (`model proxy: upstream returned an error`) with the loop,
   issue and status: 401/403 means the key was refused, 402 no credit, 429 a
@@ -2045,8 +2055,8 @@ leaks, but the proxy is bypassed for that run.
 
 With OpenRouter as upstream, Claude Code sends Anthropic model ids, which
 OpenRouter's `/api/v1/messages` accepts (verified 2026-11-26 for
-`claude-haiku-4-5` and `claude-opus-4-6`). The default model `opus[1m]` and its
-1M-context beta through OpenRouter are not verified yet (#1585 prod test).
+`claude-haiku-4-5` and `claude-opus-4-6`). A full plan run on the default model
+(`opus[1m]`) through OpenRouter succeeded in prod on 2026-11-27 (#1585).
 
 Not done yet (#1585 follow-ups): a 401 from the provider (a bad key) still
 arms the Claude *subscription* auth hold, with "reconnect Claude" remediation,
