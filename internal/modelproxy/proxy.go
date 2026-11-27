@@ -171,6 +171,9 @@ type handler struct {
 	upstream string
 }
 
+// maxRequestBody is the Messages API's own request size limit (32 MB).
+const maxRequestBody = 32 << 20
+
 // statusClientClosed is nginx's code for "client closed the request". It is
 // only logged; the caller is gone.
 const statusClientClosed = 499
@@ -214,7 +217,35 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// ModifyResponse logs provider refusals with the caller's run, and the
 	// usage meter books the tokens to it.
-	r = r.WithContext(context.WithValue(ctx, callerKey{}, pc))
+	//
+	// The upstream request outlives the caller by drainWait: a caller that
+	// hangs up after the content but before message_delta (the event with
+	// the output count) would otherwise get its output unmetered. The meter
+	// reads the rest of the stream in that window (see usageReader.Close).
+	upCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(drainWait, cancel) })
+	defer stop()
+	upCtx = context.WithValue(upCtx, callerKey{}, pc)
+	upCtx = context.WithValue(upCtx, cancelKey{}, cancel)
+	// The body is read here, so the upstream request no longer reads from
+	// the caller's connection: when the caller hangs up, the transport would
+	// otherwise fail on that read and close the upstream connection, and with
+	// it the drain.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "agentloop model proxy: cannot read the request body")
+		return
+	}
+	if len(body) > maxRequestBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large",
+			fmt.Sprintf("agentloop model proxy: request body over %d bytes", maxRequestBody))
+		return
+	}
+	r = r.WithContext(upCtx)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
 	// Deferred, so a stream that breaks mid-way (ReverseProxy then panics

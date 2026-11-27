@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/guettli/agentloop/internal/modelusage"
 	"github.com/guettli/agentloop/internal/runstore"
@@ -26,6 +27,16 @@ const (
 	maxSSELine  = 64 << 10
 	maxJSONBody = 8 << 20
 )
+
+// drainWait is how long the proxy keeps reading a stream for its usage
+// after the caller went away. message_delta follows the last content at
+// once, so this only has to cover a caller that hung up right at the end; a
+// turn cancelled mid-generation stops generating after it.
+const drainWait = 5 * time.Second
+
+// cancelKey carries the upstream request's cancel func in its context, for
+// the drain to end it.
+type cancelKey struct{}
 
 // meterUsage wraps the body of a successful /v1/messages response so its
 // usage reaches fn once the body was read or closed. Other responses are
@@ -59,6 +70,7 @@ type usageReader struct {
 
 	stream      bool
 	undecodable bool
+	eof         bool
 
 	line     []byte // the current SSE line so far
 	skipLine bool   // the current line is over maxSSELine
@@ -78,16 +90,29 @@ func (r *usageReader) Read(p []byte) (int, error) {
 		r.observe(p[:n])
 	}
 	if err == io.EOF {
+		r.eof = true
 		r.finish(true)
 	}
 	return n, err
 }
 
+// Close drains a stream that was closed before its end, for drainWait at
+// most, so a usage event still on its way is booked.
 func (r *usageReader) Close() error {
+	if r.stream && !r.undecodable && !r.eof {
+		if cancel, ok := r.ctx.Value(cancelKey{}).(context.CancelFunc); ok {
+			t := time.AfterFunc(drainWait, cancel)
+			_, _ = io.Copy(io.Discard, readerOnly{r})
+			t.Stop()
+		}
+	}
 	err := r.ReadCloser.Close()
-	r.finish(false)
+	r.finish(r.eof)
 	return err
 }
+
+// readerOnly hides usageReader's other methods from io.Copy.
+type readerOnly struct{ io.Reader }
 
 func (r *usageReader) observe(b []byte) {
 	if !r.stream {
@@ -125,29 +150,43 @@ func (r *usageReader) observe(b []byte) {
 	}
 }
 
-// apiUsage is the Messages API's usage object.
+// apiUsage is the Messages API's usage object, with the parts that are
+// priced differently: cache writes by lifetime and server-side web searches.
 type apiUsage struct {
-	InputTokens              *int64 `json:"input_tokens"`
-	OutputTokens             *int64 `json:"output_tokens"`
-	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheCreation            struct {
+		Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+		Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
+	ServerToolUse struct {
+		WebSearchRequests int64 `json:"web_search_requests"`
+	} `json:"server_tool_use"`
 }
 
-// apply sets the counts a has. message_delta's counts are cumulative, so a
-// later event replaces an earlier one.
+// apply merges a into u. The counts in a stream's events are cumulative,
+// so each one only grows: the larger value wins. That also keeps a provider
+// that sends 0 for a count in message_delta from erasing message_start's.
 func (a *apiUsage) apply(u *modelusage.Usage) {
 	if a == nil {
 		return
 	}
-	set := func(dst *int64, v *int64) {
-		if v != nil {
-			*dst = *v
-		}
+	for _, f := range []struct {
+		dst *int64
+		v   int64
+	}{
+		{&u.InputTokens, a.InputTokens},
+		{&u.OutputTokens, a.OutputTokens},
+		{&u.CacheReadInputTokens, a.CacheReadInputTokens},
+		{&u.CacheCreationInputTokens, a.CacheCreationInputTokens},
+		{&u.CacheCreation5mInputTokens, a.CacheCreation.Ephemeral5m},
+		{&u.CacheCreation1hInputTokens, a.CacheCreation.Ephemeral1h},
+		{&u.WebSearchRequests, a.ServerToolUse.WebSearchRequests},
+	} {
+		*f.dst = max(*f.dst, f.v)
 	}
-	set(&u.InputTokens, a.InputTokens)
-	set(&u.OutputTokens, a.OutputTokens)
-	set(&u.CacheReadInputTokens, a.CacheReadInputTokens)
-	set(&u.CacheCreationInputTokens, a.CacheCreationInputTokens)
 }
 
 func (r *usageReader) sseLine(line []byte) {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/modelusage"
@@ -25,9 +26,19 @@ func TestModelUsageSinkWritesRunLedger(t *testing.T) {
 	// loop only, no ledger anywhere.
 	sink(context.Background(), runstore.PodCaller{Pod: "w-0", Loop: "acme", Issue: 7}, modelusage.Usage{InputTokens: 100})
 
-	l, err := modelusage.Read(dir)
-	if err != nil {
-		t.Fatal(err)
+	// The ledger is written in the background.
+	var l modelusage.Ledger
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		l, err = modelusage.Read(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Total.Requests > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if l.Total.Requests != 1 || l.Total.InputTokens != 3 || l.Total.OutputTokens != 4 {
 		t.Errorf("ledger total = %+v, want the one request of the run", l.Total)

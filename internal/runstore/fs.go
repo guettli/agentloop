@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -92,6 +93,13 @@ func (FS) PutModelUsage(runDir string, data []byte) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
+	// Synced before the rename, so a crash cannot leave a renamed but empty
+	// ledger.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmp.Name())
 		return err
@@ -104,7 +112,12 @@ func (FS) PutModelUsage(runDir string, data []byte) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	return nil
+	d, err := os.Open(runDir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	return errors.Join(err, d.Close())
 }
 
 // GetSessionSnapshot opens runDir/SessionSnapshotFile. The caller closes the

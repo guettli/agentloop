@@ -102,10 +102,10 @@ func TestMetersStreamedUsage(t *testing.T) {
 		}
 	})
 	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken, "Accept-Encoding": "br"}, `{}`)
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if string(body) != sseStream {
-		t.Fatalf("stream changed on the way through (%d bytes, want %d)", len(body), len(sseStream))
+		t.Fatalf("stream changed on the way through (%d bytes, want %d, err %v)", len(body), len(sseStream), err)
 	}
 	if acceptEncoding == "br" {
 		t.Errorf("the caller's Accept-Encoding reached the provider")
@@ -218,4 +218,57 @@ func TestDoesNotMeterOtherResponses(t *testing.T) {
 			log.none(t)
 		})
 	}
+}
+
+func TestMetersOutputAfterCallerHangsUp(t *testing.T) {
+	// The worker reads the content and hangs up before message_delta, which
+	// carries the output count. The proxy keeps reading the stream for it.
+	px, log := newMeteredProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n"+
+			`data: {"type":"content_block_stop","index":0}`+"\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, `data: {"type":"message_delta","usage":{"output_tokens":5000}}`+"\n\n")
+	})
+	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, `{}`)
+	buf := make([]byte, 1)
+	if _, err := resp.Body.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := log.wait(t, 1)[0].u; got.OutputTokens != 5000 || got.Incomplete {
+		t.Errorf("usage = %+v, want output 5000, complete", got)
+	}
+}
+
+func TestMetersKeepsLargestCount(t *testing.T) {
+	// A provider that sends 0 for the input-side counts in message_delta must
+	// not erase message_start's.
+	stream := `data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":5000,"cache_read_input_tokens":70,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"message_delta","usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9,"server_tool_use":{"web_search_requests":2}}}` + "\n\n"
+	px, log := newMeteredProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	})
+	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, `{}`)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	want := modelusage.Usage{Model: "m", InputTokens: 5000, OutputTokens: 9, CacheReadInputTokens: 70,
+		CacheCreationInputTokens: 30, CacheCreation5mInputTokens: 10, CacheCreation1hInputTokens: 20, WebSearchRequests: 2}
+	if got := log.wait(t, 1)[0].u; got != want {
+		t.Errorf("usage = %+v, want %+v", got, want)
+	}
+}
+
+func TestRefusesOversizedRequest(t *testing.T) {
+	px, log := newMeteredProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("an oversized request reached the provider")
+	})
+	resp := post(t, px.URL+"/v1/messages", map[string]string{"Authorization": "Bearer " + podToken}, strings.Repeat("x", 32<<20+1))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("status %d, want 413", resp.StatusCode)
+	}
+	log.none(t)
 }

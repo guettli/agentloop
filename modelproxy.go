@@ -94,15 +94,34 @@ func startModelProxy(f modelProxyFlags, auth runstore.PodAuthenticator, onUsage 
 // per-loop metrics, and into the run's ledger file (runstore.ModelUsageFile),
 // which the run database mirrors like the other run files. A Pod dispatched
 // before the leader recorded its run (no RunTS) is metered per loop only.
+//
+// The ledger is written by one background goroutine, so the end of a
+// response never waits for file I/O or for another run's update. When the
+// queue is full, the request waits for room (it is not dropped: these
+// numbers are the base for billing).
 func modelUsageSink(dataDir string, store runstore.RunStore, reg *metrics.Registry) modelproxy.UsageFunc {
 	putter, ok := store.(modelusage.Putter)
 	if !ok {
 		slog.Warn("model proxy: the run store cannot write usage ledgers; usage is metered per loop only",
 			"component", "modelproxy", "store", fmt.Sprintf("%T", store))
 	}
-	var rec *modelusage.Recorder
+	type entry struct {
+		pc runstore.PodCaller
+		u  modelusage.Usage
+	}
+	var queue chan entry
 	if ok {
-		rec = modelusage.NewRecorder(dataDir, putter)
+		rec := modelusage.NewRecorder(dataDir, putter)
+		queue = make(chan entry, modelUsageQueue)
+		go func() {
+			for e := range queue {
+				ref := runstore.RunRef{Loop: e.pc.Loop, Issue: e.pc.Issue, RunTS: e.pc.RunTS}
+				if err := rec.Add(ref, e.u); err != nil {
+					slog.Error("model proxy: cannot write the run's usage ledger",
+						"component", "modelproxy", "loop", e.pc.Loop, "issue", e.pc.Issue, "run_ts", e.pc.RunTS, "err", err)
+				}
+			}
+		}()
 	}
 	return func(ctx context.Context, pc runstore.PodCaller, u modelusage.Usage) {
 		reg.RecordModelUsage(pc.Loop, u)
@@ -110,13 +129,13 @@ func modelUsageSink(dataDir string, store runstore.RunStore, reg *metrics.Regist
 			slog.InfoContext(ctx, "model proxy: response without its final usage; output tokens may be undercounted",
 				"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "pod", pc.Pod, "model", u.Model)
 		}
-		if rec == nil || pc.RunTS == "" {
+		if queue == nil || pc.RunTS == "" {
 			return
 		}
-		ref := runstore.RunRef{Loop: pc.Loop, Issue: pc.Issue, RunTS: pc.RunTS}
-		if err := rec.Add(ref, u); err != nil {
-			slog.ErrorContext(ctx, "model proxy: cannot write the run's usage ledger",
-				"component", "modelproxy", "loop", pc.Loop, "issue", pc.Issue, "run_ts", pc.RunTS, "err", err)
-		}
+		queue <- entry{pc, u}
 	}
 }
+
+// modelUsageQueue is how many responses' usage may wait for the ledger
+// writer.
+const modelUsageQueue = 1024

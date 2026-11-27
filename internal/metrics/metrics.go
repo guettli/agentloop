@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -715,15 +716,18 @@ func (r *Registry) RecordModelUsage(loop string, u modelusage.Usage) {
 	}
 }
 
-// sanitizeModel bounds the model label: a model id is short and made of
-// lowercase letters, digits and ._-/: (claude-opus-4-5-20251101,
-// anthropic/claude-opus-4.5). Anything else, and an empty id, is "other".
+// sanitizeModel bounds the model label. The model id is the one the
+// response names, which the worker chose in its request; on OpenRouter that
+// can be any of hundreds of models and variants. Only Claude models keep
+// their id (claude-opus-4-5-20251101, anthropic/claude-opus-4.5), and only
+// when it is short and slug-shaped; everything else is "other". The run's
+// ledger keeps the exact id.
 func sanitizeModel(model string) string {
-	if model == "" || len(model) > 80 {
+	if len(model) > 80 || (!strings.HasPrefix(model, "claude-") && !strings.HasPrefix(model, "anthropic/claude-")) {
 		return "other"
 	}
 	for _, c := range model {
-		if !isSlugChar(c) && c != '.' && c != '/' && c != ':' {
+		if !isSlugChar(c) && c != '.' && c != '/' {
 			return "other"
 		}
 	}

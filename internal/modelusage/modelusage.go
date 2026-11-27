@@ -31,15 +31,17 @@ type Usage struct {
 	OutputTokens             int64
 	CacheReadInputTokens     int64
 	CacheCreationInputTokens int64
+	// CacheCreation5m/1hInputTokens split CacheCreationInputTokens by cache
+	// lifetime, which is priced differently. Zero when the provider does not
+	// split it.
+	CacheCreation5mInputTokens int64
+	CacheCreation1hInputTokens int64
+	// WebSearchRequests are server-side web searches, priced per search.
+	WebSearchRequests int64
 	// Incomplete is true when the response broke off before its final usage
 	// (a stream that ended before message_delta). The provider may bill more
 	// output than was seen.
 	Incomplete bool
-}
-
-// Empty reports whether u carries no tokens at all.
-func (u Usage) Empty() bool {
-	return u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadInputTokens == 0 && u.CacheCreationInputTokens == 0
 }
 
 // Tokens are summed token counts.
@@ -50,6 +52,10 @@ type Tokens struct {
 	OutputTokens             int64 `json:"outputTokens"`
 	CacheReadInputTokens     int64 `json:"cacheReadInputTokens,omitempty"`
 	CacheCreationInputTokens int64 `json:"cacheCreationInputTokens,omitempty"`
+	// CacheCreation5m/1hInputTokens are parts of CacheCreationInputTokens.
+	CacheCreation5mInputTokens int64 `json:"cacheCreation5mInputTokens,omitempty"`
+	CacheCreation1hInputTokens int64 `json:"cacheCreation1hInputTokens,omitempty"`
+	WebSearchRequests          int64 `json:"webSearchRequests,omitempty"`
 }
 
 func (t *Tokens) add(u Usage) {
@@ -61,6 +67,9 @@ func (t *Tokens) add(u Usage) {
 	t.OutputTokens += u.OutputTokens
 	t.CacheReadInputTokens += u.CacheReadInputTokens
 	t.CacheCreationInputTokens += u.CacheCreationInputTokens
+	t.CacheCreation5mInputTokens += u.CacheCreation5mInputTokens
+	t.CacheCreation1hInputTokens += u.CacheCreation1hInputTokens
+	t.WebSearchRequests += u.WebSearchRequests
 }
 
 // Ledger is the content of runstore.ModelUsageFile: a run's usage in total
@@ -73,6 +82,9 @@ type Ledger struct {
 	Total     Tokens            `json:"total"`
 	ByModel   map[string]Tokens `json:"byModel"`
 	UpdatedAt time.Time         `json:"updatedAt"`
+	// Reset is true when an unreadable ledger was moved aside and this one
+	// started from zero: the totals miss what that one held.
+	Reset bool `json:"reset,omitempty"`
 }
 
 // ledgerVersion is Ledger.Version as written by this code.
@@ -104,7 +116,10 @@ func NewRecorder(base string, store Putter) *Recorder {
 	return &Recorder{base: base, store: store, now: time.Now}
 }
 
-// Add adds u to the ledger of run ref.
+// Add adds u to the ledger of run ref. A ledger that cannot be read (cut
+// short by a crash, or of an unknown version) is moved aside to
+// model-usage.json.corrupt-<time>, and a new one is started with Reset set,
+// so one bad file does not stop the metering of the rest of the run.
 func (r *Recorder) Add(ref runstore.RunRef, u Usage) error {
 	if err := ref.Validate(); err != nil {
 		return err
@@ -112,9 +127,15 @@ func (r *Recorder) Add(ref runstore.RunRef, u Usage) error {
 	dir := filepath.Join(r.base, filepath.FromSlash(ref.Path()))
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	l, err := Read(dir)
-	if err != nil {
-		return err
+	l, readErr := Read(dir)
+	if readErr != nil && !errors.Is(readErr, errUnreadable) {
+		return readErr
+	}
+	var moveErr error
+	if readErr != nil {
+		l = Ledger{Version: ledgerVersion, ByModel: map[string]Tokens{}, Reset: true}
+		cur := filepath.Join(dir, runstore.ModelUsageFile)
+		moveErr = os.Rename(cur, cur+".corrupt-"+r.now().UTC().Format("20060102T150405.000000000Z"))
 	}
 	if l.Loop == "" {
 		l.Loop, l.Issue, l.RunTS = ref.Loop, ref.Issue, ref.RunTS
@@ -132,8 +153,15 @@ func (r *Recorder) Add(ref runstore.RunRef, u Usage) error {
 	if err != nil {
 		return err
 	}
-	return r.store.PutModelUsage(dir, append(data, '\n'))
+	if err := r.store.PutModelUsage(dir, append(data, '\n')); err != nil {
+		return err
+	}
+	// Still report the bad ledger: its usage is lost from the totals.
+	return errors.Join(readErr, moveErr)
 }
+
+// errUnreadable marks a ledger file that exists but cannot be used.
+var errUnreadable = errors.New("modelusage: unreadable ledger")
 
 // Read returns the ledger in runDir. A run without one has an empty ledger.
 func Read(runDir string) (Ledger, error) {
@@ -146,10 +174,10 @@ func Read(runDir string) (Ledger, error) {
 		return l, err
 	}
 	if err := json.Unmarshal(data, &l); err != nil {
-		return l, fmt.Errorf("modelusage: %s: %w", runstore.ModelUsageFile, err)
+		return l, fmt.Errorf("%w: %s: %w", errUnreadable, runstore.ModelUsageFile, err)
 	}
 	if l.Version != ledgerVersion {
-		return l, fmt.Errorf("modelusage: %s has version %d, want %d", runstore.ModelUsageFile, l.Version, ledgerVersion)
+		return l, fmt.Errorf("%w: %s has version %d, want %d", errUnreadable, runstore.ModelUsageFile, l.Version, ledgerVersion)
 	}
 	if l.ByModel == nil {
 		l.ByModel = map[string]Tokens{}

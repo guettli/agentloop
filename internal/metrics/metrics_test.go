@@ -295,13 +295,16 @@ func TestModelUsageExposed(t *testing.T) {
 	r.RecordModelUsage("acme", modelusage.Usage{Model: "anthropic/claude-opus-4.5", InputTokens: 7, Incomplete: true})
 	// A model id that is not slug-shaped is bucketed.
 	r.RecordModelUsage("acme", modelusage.Usage{Model: "Some Model {x}", OutputTokens: 2})
+	// Only Claude models keep their id: a worker picks the model, and on
+	// OpenRouter it could cycle through hundreds.
+	r.RecordModelUsage("acme", modelusage.Usage{Model: "openai/gpt-5", OutputTokens: 3})
 
 	mustContain(t, scrape(t, r),
 		`agentloop_model_proxy_tokens_total{kind="input",loop="acme",model="claude-opus-4-5"} 15`,
 		`agentloop_model_proxy_tokens_total{kind="output",loop="acme",model="claude-opus-4-5"} 21`,
 		`agentloop_model_proxy_tokens_total{kind="cache_read",loop="acme",model="claude-opus-4-5"} 300`,
 		`agentloop_model_proxy_tokens_total{kind="input",loop="acme",model="anthropic/claude-opus-4.5"} 7`,
-		`agentloop_model_proxy_tokens_total{kind="output",loop="acme",model="other"} 2`,
+		`agentloop_model_proxy_tokens_total{kind="output",loop="acme",model="other"} 5`,
 		`agentloop_model_proxy_requests_total{complete="true",loop="acme",model="claude-opus-4-5"} 2`,
 		`agentloop_model_proxy_requests_total{complete="false",loop="acme",model="anthropic/claude-opus-4.5"} 1`,
 	)

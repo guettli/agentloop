@@ -114,6 +114,32 @@ func TestReadMissingAndBadLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := modelusage.Read(dir); err == nil {
-		t.Fatal("a ledger of an unknown version must not be read (and then overwritten)")
+		t.Fatal("a ledger of an unknown version must not be read as an empty one")
+	}
+}
+
+func TestRecorderStartsOverAfterCorruptLedger(t *testing.T) {
+	base, ref, dir := newRun(t)
+	// A ledger cut short, e.g. by a crash.
+	if err := os.WriteFile(filepath.Join(dir, runstore.ModelUsageFile), []byte(`{"version":1,"tot`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := modelusage.NewRecorder(base, runstore.FS{})
+	if err := rec.Add(ref, modelusage.Usage{Model: "m", InputTokens: 1}); err == nil {
+		t.Error("want the bad ledger reported")
+	}
+	if err := rec.Add(ref, modelusage.Usage{Model: "m", InputTokens: 2}); err != nil {
+		t.Fatalf("the run must be metered again after the reset: %v", err)
+	}
+	l, err := modelusage.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l.Reset || l.Total.Requests != 2 || l.Total.InputTokens != 3 {
+		t.Errorf("ledger = %+v, want reset with 2 requests", l)
+	}
+	aside, _ := filepath.Glob(filepath.Join(dir, runstore.ModelUsageFile+".corrupt-*"))
+	if len(aside) != 1 {
+		t.Errorf("the bad ledger was not kept aside: %v", aside)
 	}
 }

@@ -2099,19 +2099,31 @@ daemon; a worker cannot change them, unlike the usage it reports about itself
 in `output.json` and `run-stats.json`. They go to two places:
 
 - `model-usage.json` in the run's directory, the run's totals and a split per
-  model (requests, input, output, cache-read and cache-creation tokens). Only
-  the leader writes it, and the run database mirrors and restores it like the
-  other run files. A Pod dispatched before the leader recorded its run gets no
+  model: requests, input, output, cache-read and cache-creation tokens (the
+  latter also split into 5-minute and 1-hour cache writes, which are priced
+  differently), and server-side web searches. Only the leader writes it, from
+  one background writer, and the run database mirrors and restores it like the
+  other run files. A ledger that cannot be read (cut short by a crash) is
+  moved aside to `model-usage.json.corrupt-<time>` and a new one starts with
+  `"reset": true`. A Pod dispatched before the leader recorded its run gets no
   ledger.
 - the counters `agentloop_model_proxy_tokens_total{loop,model,kind}` (kind
   `input`, `output`, `cache_read`, `cache_creation`) and
-  `agentloop_model_proxy_requests_total{loop,model,complete}`.
+  `agentloop_model_proxy_requests_total{loop,model,complete}`. Only Claude
+  model ids (`claude-…`, `anthropic/claude-…`) become a `model` label, since
+  the worker picks the model; any other is `other`. The ledger keeps the exact
+  id.
 
-A response that broke off before its final usage counts as
-`complete="false"` (`incompleteRequests` in the ledger): its output tokens may
-be undercounted, since the provider bills what it generated. Errors,
-`count_tokens` and `models` are not metered. Prices and spend caps are not
-applied here yet; this is the base for both.
+Stream counts are cumulative, so the largest value of each count wins. When a
+worker hangs up before the stream's end, the proxy keeps reading it for up to
+5 seconds: `message_delta`, which carries the output count, follows the last
+content at once, so hanging up early does not hide the output. For that the
+proxy reads the request body before forwarding it (up to the API's 32 MB
+limit; larger requests get 413). A response that still ends before its final
+usage counts as `complete="false"` (`incompleteRequests` in the ledger): its
+output tokens may be undercounted, since the provider bills what it
+generated. Errors, `count_tokens` and `models` are not metered. Prices and
+spend caps are not applied here yet; this is the base for both.
 
 ## Injecting secrets into workers
 
