@@ -66,6 +66,8 @@ func applyReverseDepsSection(body string, deps []ReverseDep) string {
 // requires visiting every issue, so a stale block on A is removed the tick
 // the last B that referenced A drops its "Depends on #A" line.
 //
+// Dependent issues by non-allowlisted authors are ignored (#1596).
+//
 // Per-issue write errors are collected and returned joined so one stuck
 // issue does not block reconciliation of the rest of the repository.
 func (r *Runner) reconcileReverseDeps(ctx context.Context) error {
@@ -86,6 +88,14 @@ func (r *Runner) reconcileReverseDeps(ctx context.Context) error {
 	// are filtered out by parseDependencies.
 	reverse := map[int][]ReverseDep{}
 	for _, b := range issues {
+		// Only allowlisted authors' issues count as dependents (#1596): B's
+		// title is copied into A's body and from there into A's agent prompt,
+		// so a stranger's issue must not be able to place text there. Since
+		// every block is recomputed from scratch, an existing block that
+		// still lists a stranger's issue is rewritten without it.
+		if !r.loginAllowed(b.Author.Login) {
+			continue
+		}
 		for _, aNum := range parseDependencies(b.Body, b.Number) {
 			// Only attach back-links to open issues we can see. A reference
 			// to an unknown / closed issue surfaces in B's own waiting block
