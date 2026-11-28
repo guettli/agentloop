@@ -55,8 +55,10 @@ What limits a worker:
   `agentloop doctor --profile worker`, which fails on leader-only env vars or
   a mounted API token.
 - The model proxy (#1585) keeps the provider API key in the daemon. It is
-  off by default, works with an API key only (not a Claude subscription), and
-  is enabled with `--model-proxy-addr`.
+  off by default and works with an API key only (not a Claude subscription).
+  Enable it with `--model-proxy-addr`, `--model-proxy-upstream`,
+  `--model-proxy-worker-url` and `MODEL_PROXY_API_KEY`; only then does no
+  worker get the Claude credential.
 
 **Known limits.** These are accepted for now and tracked in #1540:
 

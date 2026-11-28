@@ -111,7 +111,7 @@ and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both. The worker Pod gets the
 same env so the `TRACEPARENT` the dispatcher injects actually produces **one**
 trace across the Pod boundary rather than two unrelated ones.
 
-Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
+Read-back (the `/ci/<traceID>` viewer and `/explore`) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
 read-only `agentloop_ro` user. There is no private database: which rows that
 user sees is decided in ClickHouse. Row policies on the tenant resource
@@ -1492,7 +1492,7 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it; the reference deployment grants it all rows), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer and `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 

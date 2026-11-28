@@ -82,7 +82,8 @@ export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9
 
 `CLICKHOUSE_DSN` is optional (issue #1036): without it, or if ClickHouse is
 unreachable at startup, the daemon logs a warning and the CI trace viewer,
-`/explore` and the forge-API usage panel answer 503. The read side is
+`/explore` answer 503 (the forge-API usage panel reads VictoriaMetrics via
+`VICTORIAMETRICS_URL` instead). The read side is
 *not* a separate database: what the read-only user sees of the shared tables is
 decided in ClickHouse. otelhouse can scope it with **row policies** on
 `ResourceAttributes['tenant']` to agentloop's own rows. Without row policies,

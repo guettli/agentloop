@@ -158,7 +158,7 @@ stringData:
   # (and so every Web UI user, via /explore) reads every tenant's rows.
   #
   # Optional (issue #1036): without it the daemon logs a warning and the CI
-  # trace viewer, /explore and the usage panel answer 503.
+  # trace viewer and /explore answer 503.
   CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
