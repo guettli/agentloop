@@ -151,9 +151,9 @@ env** Secret so every worker gets them (all access is read-only):
 
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
-  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
-  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
-  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
+  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=clickhouse.monitoring.internal \
   --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
   --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
   --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
@@ -168,7 +168,7 @@ kubectl -n agentloop create secret generic agentloop-worker-env \
 | `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs + traces | A read-only user, **distinct** from the daemon's `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
 | `OTEL_CLICKHOUSE_DATABASE` | logs + traces | Usually `otel` (the `otel_logs` / `otel_traces` tables). |
 
-Endpoints above are the `tc` cluster's WireGuard-reachable host (`10.0.0.10`);
+The hostnames above are placeholders;
 substitute your own. AGENTS.md documents the query recipes agents use against
 these vars. Provision a **read-only** ClickHouse user — agents must never be
 handed a write- or admin-capable credential.

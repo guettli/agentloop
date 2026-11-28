@@ -709,9 +709,9 @@ func recordInstallHistory(dataDir string) {
 }
 
 // openOTelStore returns the ClickHouse-backed otelstore the CI trace/log viewer
-// renders from. CLICKHOUSE_DSN is mandatory: agentloop depends on the otelhouse
-// ClickHouse infra and has no fallback (issue #646), so an empty DSN or an
-// unreachable ClickHouse is a hard startup failure. Retention is handled by
+// renders from. The caller treats ClickHouse as a soft dependency (issue
+// #1036): an empty DSN or an unreachable ClickHouse disables these surfaces
+// instead of failing startup. Retention is handled by
 // otelhouse's ClickHouse TTL, not by the daemon.
 //
 // The forge API usage panel no longer shares this store: its metric counter

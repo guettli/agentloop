@@ -92,10 +92,11 @@ it, adjust:
 - the image reference (if you build your own),
 - the `storageClassName` on the PVC (any `ReadWriteOnce` class; blank uses the
   cluster default, e.g. `local-path` on k3s),
-- the tokens in the `Secret` — the forge token, the per-tenant `OTLP_JWT` and
-  the `CLICKHOUSE_DSN` (see "Observability" below), and
-- populate the config DB with `agentloop config import <dir>` — see
-  "Delivering the repo config" below.
+- the tokens in the `Secret`: the forge token, plus the optional per-tenant
+  `OTLP_JWT` and `CLICKHOUSE_DSN` (see "Observability" below). Keep the
+  `OTLP_JWT` key even without a telemetry gateway, because the worker
+  PodSpec references it; a placeholder value is fine.
+- add repos through the Web UI — see "Delivering the repo config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
@@ -110,13 +111,12 @@ and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both. The worker Pod gets the
 same env so the `TRACEPARENT` the dispatcher injects actually produces **one**
 trace across the Pod boundary rather than two unrelated ones.
 
-Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
+Read-back (the `/ci/<traceID>` viewer and `/explore`) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
 read-only `agentloop_ro` user. There is no private database: which rows that
 user sees is decided in ClickHouse. Row policies on the tenant resource
-attribute can scope it to its tenant; the reference deployment has none, so the
-CI viewer and `/explore` show every tenant's rows to anyone logged into the Web
-UI. The full picture is in
+attribute can scope it to its tenant; without them, the CI viewer and
+`/explore` show every tenant's rows to anyone logged into the Web UI. The full picture is in
 [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
@@ -214,9 +214,9 @@ export KUBECONFIG=~/.kube/agentloop.yaml
 #    pulls ghcr.io/guettli/agentloop:latest from the registry automatically.
 kubectl apply -f contrib/k8s/agentloop.yaml
 
-# 3a. Populate the config DB with `agentloop config import` (see
-#     "Delivering the repo config"). The Deployment CrashLoops with an
-#     empty DB until at least one repo lands.
+# 3a. Open the Web UI and add a repo (see "Delivering the repo config").
+#     The daemon starts with an empty config DB and ticks nothing until
+#     the first repo lands.
 
 # 4. Watch the tick log.
 kubectl -n agentloop logs -f deploy/agentloop
@@ -1354,10 +1354,10 @@ Flags:
 | `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) for envbuilder's layer cache and the prebuilt images; default `ghcr.io/guettlibot/agentloop-devcontainer-cache` |
 | `--envbuilder-cache-secret` | `kubernetes.io/dockerconfigjson` Secret that may push to that repo; default `ghcr-pull` |
 
-On the guettli fleet the nodes pull `ghcr.io` through a zot mirror that does
-not serve private ghcr repos. The cache repo is therefore a private repo in
-that zot (`registry.wg.thomas-guettler.de:5000/agentloop-devcontainer`), with
-its own push user in the `agentloop-zot-push` Secret.
+If your nodes pull `ghcr.io` through a mirror that does not serve private
+ghcr repos, put the cache repo in a registry the nodes reach directly (for
+example a private repo in that mirror), with its own push user in a separate
+Secret passed as `--envbuilder-cache-secret`.
 
 The daemon needs `get` on the cache Secret, `pods/log`, and `create`, `get`
 and `delete` on Jobs; the vps Role already grants these.
@@ -1489,10 +1489,10 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 
 | Setting | Source of truth | Set via | Inspect with |
 | --- | --- | --- | --- |
-| repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
+| repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it; the reference deployment grants it all rows), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer and `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
@@ -2199,9 +2199,9 @@ observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
 
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
-  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
-  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
-  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
+  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=clickhouse.monitoring.internal \
   --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
   --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
   --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
