@@ -21,21 +21,31 @@ func (m *Mirror) UpsertPR(row PRRow) (written bool, err error) {
 		merged = 1
 	}
 	res, err := m.db.Exec(`
-		INSERT INTO prs (loop, number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO prs (loop, number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, author, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop, number) DO UPDATE SET
 			state=excluded.state, merged=excluded.merged, mergeability=excluded.mergeability,
 			head_branch=excluded.head_branch, head_sha=excluded.head_sha,
 			base_branch=excluded.base_branch, html_url=excluded.html_url,
+			author=CASE WHEN excluded.author <> '' THEN excluded.author ELSE prs.author END,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
 		WHERE excluded.updated_at > prs.updated_at`,
 		m.loop, row.Number, row.State, merged, row.Mergeability, row.HeadBranch, row.HeadSHA,
-		row.BaseBranch, row.HTMLURL, marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
+		row.BaseBranch, row.HTMLURL, row.Author, marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
 		return false, fmt.Errorf("forgemirror: upsert pr %d: %w", row.Number, err)
 	}
 	n, _ := res.RowsAffected()
+	if n == 0 {
+		// The updated_at guard rejected the row, but a PR's author never
+		// changes, so a known login is always safe to fill in. Without this a
+		// row mirrored before schema v8 would stay author-less (and so be
+		// re-resolved live on every lookup) until the PR itself next changed.
+		if err := m.BackfillPRAuthor(row.Number, row.Author); err != nil {
+			return false, err
+		}
+	}
 	return n > 0, nil
 }
 
@@ -49,7 +59,7 @@ func (m *Mirror) scanPR(scan func(...any) error) (PRRow, error) {
 		etag      sql.NullString
 	)
 	if err := scan(&row.Number, &row.State, &merged, &row.Mergeability, &row.HeadBranch,
-		&row.HeadSHA, &row.BaseBranch, &row.HTMLURL, &labels, &updatedAt, &fetchedAt, &etag); err != nil {
+		&row.HeadSHA, &row.BaseBranch, &row.HTMLURL, &row.Author, &labels, &updatedAt, &fetchedAt, &etag); err != nil {
 		return PRRow{}, err
 	}
 	row.Merged = merged != 0
@@ -60,7 +70,7 @@ func (m *Mirror) scanPR(scan func(...any) error) (PRRow, error) {
 	return row, nil
 }
 
-const prSelect = `SELECT number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag FROM prs`
+const prSelect = `SELECT number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, author, labels_json, updated_at, fetched_at, etag FROM prs`
 
 // GetPR returns the mirrored PR row for n, or ErrNotFound.
 func (m *Mirror) GetPR(n int) (PRRow, error) {
@@ -94,25 +104,40 @@ func (m *Mirror) ListPRsByLabel(label string) ([]PRRow, error) {
 	return out, rows.Err()
 }
 
-// FindPRByBranchPrefix returns the first open PR whose head branch starts with
-// prefix (lowest number first), or ErrNotFound when none matches.
-func (m *Mirror) FindPRByBranchPrefix(prefix string) (PRRow, error) {
+// ListOpenPRsByBranchPrefix returns every open PR whose head branch starts
+// with prefix, lowest number first (empty, not ErrNotFound, when none match).
+// It returns all matches rather than the first because the caller filters on
+// the PR author: a stranger's PR on a matching branch must not hide the
+// allowlisted one behind it (guettli/agentloop#1596).
+func (m *Mirror) ListOpenPRsByBranchPrefix(prefix string) ([]PRRow, error) {
 	rows, err := m.db.Query(prSelect+` WHERE loop=? AND state='open' AND head_branch LIKE ? ORDER BY number`, m.loop, prefix+"%")
 	if err != nil {
-		return PRRow{}, fmt.Errorf("forgemirror: find pr by prefix %q: %w", prefix, err)
+		return nil, fmt.Errorf("forgemirror: find pr by prefix %q: %w", prefix, err)
 	}
 	defer func() { _ = rows.Close() }()
-	if rows.Next() {
+	var out []PRRow
+	for rows.Next() {
 		row, err := m.scanPR(rows.Scan)
 		if err != nil {
-			return PRRow{}, fmt.Errorf("forgemirror: scan pr: %w", err)
+			return nil, fmt.Errorf("forgemirror: scan pr: %w", err)
 		}
-		return row, nil
+		out = append(out, row)
 	}
-	if err := rows.Err(); err != nil {
-		return PRRow{}, err
+	return out, rows.Err()
+}
+
+// BackfillPRAuthor records author on PR n's row when the row exists and does
+// not know its author yet. A PR's author never changes, so this needs no
+// updated_at guard; it lets a listing that already carries authors fix up rows
+// mirrored before schema v8 without inserting rows for PRs nobody looked up.
+func (m *Mirror) BackfillPRAuthor(n int, author string) error {
+	if author == "" {
+		return nil
 	}
-	return PRRow{}, ErrNotFound
+	if _, err := m.db.Exec(`UPDATE prs SET author=? WHERE loop=? AND number=? AND author=''`, author, m.loop, n); err != nil {
+		return fmt.Errorf("forgemirror: backfill pr %d author: %w", n, err)
+	}
+	return nil
 }
 
 // DeletePR removes the PR and all its associated comments, etags, and dirty queue

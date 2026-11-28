@@ -6,6 +6,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/guettli/agentloop/internal/meta"
@@ -256,6 +257,25 @@ type ChatConfig struct {
 	// the periodic sweeper removes them. Defaults to DefaultChatRetention.
 	// Zero disables the sweep.
 	Retention time.Duration
+}
+
+// AllowsLogin reports whether login is on the allowlist (Usernames ∪
+// BotUsernames): an issue or PR author the loop may act for. Forge logins are
+// case-insensitive, so the match is too, and an empty login (the forge did not
+// say who) is never allowed. The loop and the Web UI share this one check so
+// they cannot drift apart (guettli/agentloop#1596).
+func (c *Config) AllowsLogin(login string) bool {
+	if login == "" {
+		return false
+	}
+	for _, list := range [][]string{c.Usernames, c.BotUsernames} {
+		for _, u := range list {
+			if strings.EqualFold(login, u) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Config) applyDefaults() {

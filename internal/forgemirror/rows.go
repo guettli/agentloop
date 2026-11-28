@@ -42,10 +42,15 @@ type PRRow struct {
 	HeadSHA      string
 	BaseBranch   string
 	HTMLURL      string
-	Labels       []string
-	UpdatedAt    time.Time
-	FetchedAt    time.Time
-	ETag         string
+	// Author is the login that opened the PR; "" when not known yet (a row
+	// written before schema v8, or by a source that does not carry it). A
+	// reader deciding whether a PR may be mapped to an issue must treat "" as
+	// unknown, never as allowed (guettli/agentloop#1596).
+	Author    string
+	Labels    []string
+	UpdatedAt time.Time
+	FetchedAt time.Time
+	ETag      string
 }
 
 // CommentRow is one row of the comments table.

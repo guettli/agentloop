@@ -367,6 +367,34 @@ func TestMergeIssuePRHappyPath(t *testing.T) {
 	}
 }
 
+// TestMergeIssuePRRefusesStrangerPR — a recorded code PR (possibly from
+// before the author check, #1596) whose mirrored author is not allowlisted is
+// not merged from the button.
+func TestMergeIssuePRRefusesStrangerPR(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	ff.issue = issueWithLabels(7, "loop/code-done")
+	s.cfg.Data.PRLookup = func(string, int) (PRInfo, bool) {
+		return PRInfo{Number: 42, HeadBranch: "issue-7-evil", Author: "mallory"}, true
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "allowlist") {
+		t.Fatalf("status %d, want 409 naming the allowlist — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.merges) != 0 {
+		t.Fatalf("a stranger's PR was merged: %+v", ff.merges)
+	}
+	// An allowlisted author, matched case-insensitively, merges as before.
+	s.cfg.Data.PRLookup = func(string, int) (PRInfo, bool) {
+		return PRInfo{Number: 42, HeadBranch: "issue-7-x", Author: "ALICE"}, true
+	}
+	if w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("allowlisted author: status %d — body=%s", w.Code, w.Body.String())
+	}
+}
+
 // TestMergeIssuePRCloseError — the merge landed but the follow-up CloseIssue
 // fails. The request still returns 204 (the merge is done and irreversible),
 // and the mirror is left untouched so it never reports a closed state the

@@ -136,7 +136,7 @@ func (r *Runner) dependencyState(ctx context.Context, issue forges.Issue) (Depen
 		if dep.State == "closed" {
 			continue
 		}
-		pr, err := r.Tracker.FindPRByBranchPrefix(ctx, branchPrefix(n))
+		pr, err := r.Tracker.FindPRByBranchPrefix(ctx, branchPrefix(n), r.acceptPR)
 		if err != nil {
 			return DependencyState{}, err
 		}
