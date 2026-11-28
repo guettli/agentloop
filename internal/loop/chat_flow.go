@@ -90,16 +90,22 @@ func (r *Runner) postChatPing(ctx context.Context, issue forges.Issue) error {
 // the chat ping: the last non-bot human who commented on the issue,
 // falling back to the issue's author. Bot logins (Config.BotUsernames and
 // BotUsername) are skipped so the ping never tags a CI bot or the loop's
-// own reply account. Returns "" when nothing resolves — the caller then
-// posts the ping without an @mention rather than tagging the whole
-// allowlist.
+// own reply account, and so is anyone not on the allowlist (#1596). Returns
+// "" when nothing resolves — the caller then posts the ping without an
+// @mention rather than tagging the whole allowlist.
 func (r *Runner) resolveChatPingMention(ctx context.Context, issue forges.Issue) string {
 	bots := map[string]bool{}
 	for _, b := range r.Repo.Config.BotUsernames {
-		bots[b] = true
+		bots[strings.ToLower(b)] = true
 	}
 	if b := strings.TrimSpace(r.Repo.Config.BotUsername); b != "" {
-		bots[b] = true
+		bots[strings.ToLower(b)] = true
+	}
+	// Only a human on the allowlist (Usernames) is pinged: tagging a
+	// stranger who commented on the issue would invite them into the chat
+	// (#1596).
+	pingable := func(login string) bool {
+		return login != "" && !bots[strings.ToLower(login)] && r.loginAllowed(login)
 	}
 	comments, err := r.Tracker.ListIssueComments(ctx, issue.Number)
 	if err != nil {
@@ -111,7 +117,7 @@ func (r *Runner) resolveChatPingMention(ctx context.Context, issue forges.Issue)
 	}
 	for i := len(comments) - 1; i >= 0; i-- {
 		login := strings.TrimSpace(comments[i].Author.Login)
-		if login == "" || bots[login] {
+		if !pingable(login) {
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(comments[i].Body), agentloopCommentPrefix) {
@@ -119,7 +125,7 @@ func (r *Runner) resolveChatPingMention(ctx context.Context, issue forges.Issue)
 		}
 		return login
 	}
-	if a := strings.TrimSpace(issue.Author.Login); a != "" && !bots[a] {
+	if a := strings.TrimSpace(issue.Author.Login); pingable(a) {
 		return a
 	}
 	return ""
