@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -205,7 +206,7 @@ var _ agent.DevcontainerPreparer = (*JobDispatcher)(nil)
 // content key and every dispatcher setting that changes what envbuilder
 // produces (including the template's own ENVBUILDER_* and KANIKO_* env).
 func (d *JobDispatcher) prebuildBase(contentKey string) string {
-	parts := []string{contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage, "sshd " + devcontainersshd.Version()}
+	parts := []string{contentKey, d.envbuilderImage(), d.EnvbuilderCacheRepo, d.WorkerImage, "sshd " + devcontainersshd.Version()}
 	parts = append(parts, templateBuildEnv(d.Template)...)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])[:20]
@@ -291,7 +292,12 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 	key := d.prebuildKey(ref.Key, now)
 	id := d.LoopName + "/" + key
 	baseID := d.LoopName + "/" + d.prebuildBase(ref.Key)
-	repo := d.envbuilderCacheRepo()
+	repo := d.EnvbuilderCacheRepo
+	if repo == "" {
+		// The daemon refuses --devcontainer-prebuild without a cache repo;
+		// this only guards other callers. There is no repo to tag images in.
+		return "", errors.New("prebuilt devcontainer images need EnvbuilderCacheRepo (--envbuilder-cache-repo)")
+	}
 
 	p.mu.Lock()
 	image, ready := p.ready[id]
@@ -654,7 +660,7 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	if err != nil {
 		return nil, err
 	}
-	env.EnvbuilderCacheRepo = d.envbuilderCacheRepo()
+	env.EnvbuilderCacheRepo = d.EnvbuilderCacheRepo
 	env.PrebuiltImage = ""
 	run := podRun{
 		Argv:        []string{"true"},

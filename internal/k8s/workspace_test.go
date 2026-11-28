@@ -110,7 +110,7 @@ func workspaceTestEnvs() map[string]podEnv {
 			AgentloopBinary:     "/agentloop-bin/agentloop",
 			DefaultImage:        "ghcr.io/guettli/agentloop:v0.0.1",
 			EnvbuilderImage:     DefaultEnvbuilderImage,
-			EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
+			EnvbuilderCacheRepo: "registry.example/acme/devcontainer-cache",
 		}
 	}
 	envs := map[string]podEnv{}

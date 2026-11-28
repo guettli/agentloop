@@ -820,3 +820,52 @@ func TestPrebuildSSHDInitSeesDevcontainerSettings(t *testing.T) {
 		t.Errorf("%s envFrom = %s, want the build container's ConfigMap", sshdInitContainer, js)
 	}
 }
+
+// TestDevcontainerCacheRepoOptional: there is no default cache repo (#1012).
+// An empty EnvbuilderCacheRepo builds without a layer cache: no cache env, no
+// docker-config init container, no push credential. A set repo enables it.
+func TestDevcontainerCacheRepoOptional(t *testing.T) {
+	podJSON := func(repo string) string {
+		t.Helper()
+		d := &JobDispatcher{
+			Namespace: "agentloop", LoopName: "acme", Template: workspaceTestTemplate(),
+			AgentloopBinary: "/agentloop-bin/agentloop", DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1",
+			Devcontainer: true, EnvbuilderCacheRepo: repo, GRPC: workspaceTestGRPC,
+		}
+		in := d.podInput("", agent.Issue{Number: 1},
+			agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s", CloneDir: "/c"})
+		in.RunStoreTokenSecs = 3600
+		spec, err := buildWorkerPodSpec(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	cacheMarks := []string{"ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "ENVBUILDER_EXIT_ON_PUSH_FAILURE", "DOCKER_CONFIG", "envbuilder-docker-config", ghcrPullSecretName}
+	empty := podJSON("")
+	for _, m := range cacheMarks {
+		if strings.Contains(empty, m) {
+			t.Errorf("no cache repo, but the Pod has %s: %s", m, empty)
+		}
+	}
+	set := podJSON("registry.example:5000/agentloop-devcontainer")
+	for _, m := range append(cacheMarks, "registry.example:5000/agentloop-devcontainer") {
+		if !strings.Contains(set, m) {
+			t.Errorf("cache repo set, but the Pod lacks %s: %s", m, set)
+		}
+	}
+}
+
+// TestPrebuildNeedsCacheRepo: prebuilt images are tagged in the cache repo,
+// so a prebuild without one fails rather than guessing a repo (#1012).
+func TestPrebuildNeedsCacheRepo(t *testing.T) {
+	d := &JobDispatcher{LoopName: "acme", Devcontainer: true, Prebuilds: NewPrebuilds("")}
+	_, err := d.Prebuilds.resolve(context.Background(), d, agent.DevcontainerRef{Key: "k", Commit: "c"})
+	if err == nil || !strings.Contains(err.Error(), "EnvbuilderCacheRepo") {
+		t.Fatalf("resolve without a cache repo: err = %v, want a missing-cache-repo error", err)
+	}
+}

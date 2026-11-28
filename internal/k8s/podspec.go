@@ -31,9 +31,11 @@ type podEnv struct {
 	DefaultImage string
 	// Devcontainer selects envbuilder-based devcontainer mode.
 	Devcontainer bool
-	// EnvbuilderImage and EnvbuilderCacheRepo are the resolved (non-empty)
-	// envbuilder image and layer-cache repo used in devcontainer mode.
-	EnvbuilderImage     string
+	// EnvbuilderImage is the resolved (non-empty) envbuilder image used in
+	// devcontainer mode.
+	EnvbuilderImage string
+	// EnvbuilderCacheRepo is the layer-cache repo used in devcontainer mode;
+	// empty disables the layer cache.
 	EnvbuilderCacheRepo string
 	// EnvbuilderCacheSecret is the dockerconfigjson Secret for the layer
 	// cache; empty means ghcr-pull.
@@ -56,7 +58,7 @@ func (d *JobDispatcher) podEnv() podEnv {
 		DefaultImage:          d.DefaultImage,
 		Devcontainer:          d.Devcontainer,
 		EnvbuilderImage:       d.envbuilderImage(),
-		EnvbuilderCacheRepo:   d.envbuilderCacheRepo(),
+		EnvbuilderCacheRepo:   d.EnvbuilderCacheRepo,
 		EnvbuilderCacheSecret: d.EnvbuilderCacheSecret,
 		PrebuiltImage:         d.prebuiltImage,
 		GRPC:                  d.GRPC,

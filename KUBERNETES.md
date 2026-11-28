@@ -564,17 +564,16 @@ ConfigMap — is often private, in which case the kubelet returns
 Pod.
 
 Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
-or the registry's equivalent read-only role. If any repo runs in devcontainer
-mode (`devcontainer: true`), the same `ghcr-pull` token is reused as
-envbuilder's push/pull credential for the devcontainer layer cache
-(`ghcr.io/guettlibot/agentloop-devcontainer-cache`), so extend the PAT with
-`write:packages` — a fresh, pull-only token would let the build read the cache
-but fail to push new layers. The cache repo's **namespace must belong to the
-token's own account**: GHCR only lets an account create packages under its own
-namespace, so a `guettlibot` token cannot push to `ghcr.io/guettli/…` (it fails
-`DENIED: create_package`, even with `write:packages`). Keep the cache repo under
-the same account as the `ghcr-pull` token. See **Devcontainer layer cache**
-below.
+or the registry's equivalent read-only role. If you enable the devcontainer
+layer cache (`--envbuilder-cache-repo`) and set no `--envbuilder-cache-secret`,
+the same `ghcr-pull` token is reused as envbuilder's push/pull credential for
+the cache repo, so extend the PAT with `write:packages` — a pull-only token
+would let the build read the cache but fail to push new layers. The cache
+repo's **namespace must belong to the token's own account**: GHCR only lets an
+account create packages under its own namespace, so a token of account `alice`
+cannot push to `ghcr.io/bob/…` (it fails `DENIED: create_package`, even with
+`write:packages`). Without a cache repo the token stays read-only. See
+**Devcontainer layer cache** below.
 
 ```bash
 kubectl -n agentloop create secret docker-registry ghcr-pull \
@@ -673,20 +672,25 @@ attach points as commented-out fields; uncomment the one you want.
 
 Repos in devcontainer mode (`devcontainer: true`) build their image inside the
 worker with `coder/envbuilder`. Without a cache every run rebuilds from scratch
-(~8 min observed), so the dispatcher points envbuilder at a shared registry
-cache: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
-`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The default cache repo is
-`ghcr.io/guettlibot/agentloop-devcontainer-cache`; the cache key is
-content-addressed over the `.devcontainer` definition, so unchanged devcontainers
-reuse layers and differing ones never collide across source repos.
+(~8 min observed). The cache is **off by default**: there is no default cache
+repo. To enable it, set `--envbuilder-cache-repo` to a registry repo
+(`host/path`, no tag) you own and can push to. The dispatcher then points
+envbuilder at it: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
+`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The cache key is
+content-addressed over the `.devcontainer` definition, so unchanged
+devcontainers reuse layers and differing ones never collide across source
+repos. Use a repo only you can write to: every devcontainer worker runs the
+layers it pulls from there.
 
-* **Auth.** Push/pull reuses the `ghcr-pull` credential (above), fed to
-  envbuilder via `DOCKER_CONFIG` on the writable `/data` volume rather than a
-  read-only Secret mount (which envbuilder's temp-remount of `/` breaks on,
-  issue \#1187). The token must carry `write:packages` on the cache repo.
-* **Forcing a fresh build.** Bump/change the cache-repo ref
-  (`JobDispatcher.EnvbuilderCacheRepo`, default `DefaultEnvbuilderCacheRepo` in
-  `internal/k8s/dispatcher.go`); clearing it disables the cache cluster-wide.
+* **Auth.** Push/pull uses the `--envbuilder-cache-secret` dockerconfigjson
+  Secret (default `ghcr-pull`, above), fed to envbuilder via `DOCKER_CONFIG` on
+  the writable `/data` volume rather than a read-only Secret mount (which
+  envbuilder's temp-remount of `/` breaks on, issue \#1187). The token must be
+  able to push to the cache repo. A failed push fails the run
+  (`ENVBUILDER_EXIT_ON_PUSH_FAILURE`). Without a cache repo no credential is
+  handed to the worker.
+* **Forcing a fresh build.** Change the `--envbuilder-cache-repo` ref; leaving
+  it empty disables the cache cluster-wide.
 
 ### Wind-down and environment-snapshot resume
 
@@ -1351,7 +1355,7 @@ Flags:
 | Flag | Meaning |
 | --- | --- |
 | `--devcontainer-prebuild` | turn the above on |
-| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) for envbuilder's layer cache and the prebuilt images; default `ghcr.io/guettlibot/agentloop-devcontainer-cache` |
+| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) you own, for envbuilder's layer cache and the prebuilt images; no default (empty means no layer cache), and `--devcontainer-prebuild` refuses to start without it |
 | `--envbuilder-cache-secret` | `kubernetes.io/dockerconfigjson` Secret that may push to that repo; default `ghcr-pull` |
 
 If your nodes pull `ghcr.io` through a mirror that does not serve private
