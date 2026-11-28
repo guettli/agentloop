@@ -31,33 +31,43 @@ case-insensitively. Only text and PRs from those accounts steer AgentLoop:
 - Comments, PR reviews and review comments from other users are filtered out
   before they reach a prompt.
 - A PR counts as an issue's PR only if an allowlisted account opened it.
-  Auto-merge merges only the exact commit that was reviewed (#1596).
+  Auto-merge merges only the head commit that passed CI and the review gate,
+  pinned at the forge (#1596).
 - A stranger's issue or PR that a maintainer @-mentions the bot on is linked,
   not quoted. The prompt marks it as untrusted.
 
 **The agent itself is not trusted.** It reads repository contents,
 dependencies, web pages and CI logs, any of which can carry a prompt
-injection. Treat everything inside a worker Pod as readable by the agent:
+injection. Treat everything inside a worker Pod as readable by the agent.
+That includes the forge token, every `agentloop-worker-*` and
+`agentloop-repo-<loop>-*` Secret, and the model credential (see below).
 
-- The worker runs as a Kubernetes Job under a ServiceAccount with no RBAC and
-  no mounted token.
-- Its RunStore identity is a short-lived, Pod-bound token that is scoped to
-  its own run (#1540).
+What limits a worker:
+
+- It runs as a Kubernetes Job under a ServiceAccount with no RBAC and no
+  Kubernetes API token.
+- It reaches the leader's RunStore with a projected token for the RunStore
+  audience only. The token is bound to the Pod and lives about as long as the
+  Job deadline. The RunStore only lets it read and write its own loop and
+  issue, and its own run where the Pod carries the run binding.
 - Leader-only secrets (the config DB encryption key, the webhook secret, the
-  ClickHouse DSN) never reach workers. `agentloop doctor --profile worker`
-  checks this.
-- With the model proxy (#1585), the model provider's API key stays in the
-  daemon. The worker only holds a Pod-bound token that is worthless once the
-  Pod is gone.
+  ClickHouse DSN) are not handed to workers. The shipped job template runs
+  `agentloop doctor --profile worker`, which fails on leader-only env vars or
+  a mounted API token.
+- The model proxy (#1585) keeps the provider API key in the daemon. It is
+  off by default, works with an API key only (not a Claude subscription), and
+  is enabled with `--model-proxy-addr`.
 
-**Known limits.** These are accepted for now and documented in #1540:
+**Known limits.** These are accepted for now and tracked in #1540:
 
-- Workers have open outbound network access. A prompt-injected agent can
-  send whatever its Pod holds anywhere.
+- Without the model proxy, a worker holds the fleet-wide Claude credential
+  and can replace it for later runs (`PutCredential`).
 - The forge token a worker uses to push and open PRs is fleet-wide, not
   scoped to one repo.
-- Without the model proxy, the worker holds the Claude subscription
-  credential.
+- Workers have open outbound network access. A prompt-injected agent can
+  send whatever its Pod holds anywhere.
+- Worker-to-RunStore traffic is not encrypted (no TLS); it is meant to stay
+  inside the cluster or a private network.
 - AgentLoop does not protect against a malicious operator or a compromised
   leader.
 

@@ -55,9 +55,13 @@ for the rest.
 AgentLoop runs in your own Kubernetes cluster. `agentloop daemon` refuses to
 start outside a Pod. A single-node k3s is enough:
 
-1. Edit [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) (tokens in
-   the Secret) and `kubectl apply` it.
-2. Add a repo through the Web UI and authenticate the agent.
+1. Edit [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) (the
+   forge token in the Secret) and `kubectl apply` it.
+2. Add a repo through the Web UI and
+   [authenticate the agent](KUBERNETES.md#agent-authentication).
+
+Telemetry (an OTLP gateway, ClickHouse for the CI trace viewer) is optional;
+without it the daemon logs a warning and those views are off.
 
 [KUBERNETES.md](KUBERNETES.md) has the walkthrough ("Quickstart on k3s") and
 the full deployment model.

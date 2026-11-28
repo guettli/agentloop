@@ -13,14 +13,14 @@
 #     the leader over the RunStore gRPC service (issue #1089). The agent's
 #     process tree is decoupled from the leader Pod.
 #   * Reads the repo set from a SQLite config DB on the leader's PVC (issue
-#     #687). Populate it once with `agentloop config import <dir>`; subsequent
-#     edits go through the Web UI. There is no git-sync sidecar and no
-#     `agentloop-loop` ConfigMap.
+#     #687). Add repos through the Web UI (or /api/v1/repos). There is no
+#     git-sync sidecar and no `agentloop-loop` ConfigMap.
 #
 # The leader loads the whole agentloop-secrets Secret. Workers run as the
-# RBAC-less agentloop-worker ServiceAccount without a token and pick only
-# GITHUB_TOKEN and OTLP_JWT out of that Secret (issue #1541). Leader-only keys
-# never reach a worker.
+# RBAC-less agentloop-worker ServiceAccount without a Kubernetes API token and
+# pick only GITHUB_TOKEN and OTLP_JWT out of that Secret (issue #1541). They
+# also load every agentloop-worker-* and agentloop-repo-<loop>-* Secret, so
+# anything put there is visible to the agent.
 ---
 apiVersion: v1
 kind: Namespace
@@ -157,8 +157,8 @@ stringData:
   # ResourceAttributes['tenant'] may scope it to this tenant; without them it
   # (and so every Web UI user, via /explore) reads every tenant's rows.
   #
-  # MANDATORY for `agentloop daemon` and `agentloop serve`: an empty or
-  # unopenable DSN is a hard startup failure (issue #646 removed the fallback).
+  # Optional (issue #1036): without it the daemon logs a warning and the CI
+  # trace viewer, /explore and the usage panel answer 503.
   CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
@@ -394,9 +394,8 @@ spec:
           image: ghcr.io/guettli/agentloop:latest
           command: ["agentloop", "daemon"]
           # Reads the repo set from --config-db (the SQLite file on the
-          # leader's PVC — see issue #687). Populate it with
-          # `agentloop config import <dir>` once, then subsequent edits go
-          # through the Web UI (which shares the same DB).
+          # leader's PVC — see issue #687). Add repos through the Web UI,
+          # which shares the same DB.
           #
           # The leader hosts the RunStore gRPC server on --runstore-addr; PV-free
           # workers dial it via RUNSTORE_ENDPOINT below.
@@ -466,8 +465,7 @@ spec:
             # - name: AGENTLOOP_LOG_LEVEL
             #   value: debug
           envFrom:
-            # Forge tokens + CLICKHOUSE_DSN (mandatory for daemon: an empty DSN
-            # is a hard startup failure).
+            # Forge tokens and the optional CLICKHOUSE_DSN.
             - secretRef:
                 name: agentloop-secrets
           # /livez checks nothing external on purpose (a ClickHouse outage must

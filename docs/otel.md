@@ -80,15 +80,14 @@ read-only user:
 export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9000/otel?dial_timeout=10s"
 ```
 
-`CLICKHOUSE_DSN` is **mandatory** for `daemon` and `serve` (issue #646):
-agentloop depends on the otelhouse ClickHouse infra with no fallback, so an
-empty DSN or an unopenable DSN is a hard startup failure. The read side is
+`CLICKHOUSE_DSN` is optional (issue #1036): without it, or if ClickHouse is
+unreachable at startup, the daemon logs a warning and the CI trace viewer,
+`/explore` and the forge-API usage panel answer 503. The read side is
 *not* a separate database: what the read-only user sees of the shared tables is
 decided in ClickHouse. otelhouse can scope it with **row policies** on
-`ResourceAttributes['tenant']` to agentloop's own rows. The reference
-deployment instead grants `agentloop_ro` every row (gitops#1045), so the CI
-viewer and `/explore` show all tenants' logs and traces to anyone logged into
-the Web UI. Treat Web UI access accordingly.
+`ResourceAttributes['tenant']` to agentloop's own rows. Without row policies,
+the CI viewer and `/explore` show all tenants' logs and traces to anyone
+logged into the Web UI. Treat Web UI access accordingly.
 
 Logging has two knobs of its own:
 
