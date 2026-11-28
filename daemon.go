@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -73,6 +74,9 @@ func newDaemonCmd() *cobra.Command {
 			}
 			if workspaces && wsOwner == "" {
 				return fmt.Errorf("daemon: --workspace-templates needs --workspace-owner-deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT), the daemon's own Deployment, which owns the templates")
+			}
+			if err := validatePrebuildCacheRepo(prebuild, cacheRepo); err != nil {
+				return fmt.Errorf("daemon: %w", err)
 			}
 			if err := modelProxy.validate(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
@@ -663,7 +667,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modelProxy.workerURL, "model-proxy-worker-url", "",
 		"URL workers reach the model proxy at (e.g. http://agentloop-runstore.agentloop.svc:8091). Set: every worker uses the proxy and none gets the leader's Claude subscription credential. Empty: only workers whose -env Secret sets "+k8s.ModelProxyURLEnv+" use it. Needs --model-proxy-addr")
 	cmd.Flags().BoolVar(&prebuild, "devcontainer-prebuild", false, "build each devcontainer-mode loop's devcontainer once in a prebuild Job, tag the image in the envbuilder cache repo, and run workers and IDE workspaces from it instead of building with envbuilder on every start. Needs pods/log and the cache Secret readable by the daemon")
-	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) for envbuilder's layer cache and prebuilt devcontainer images; empty means "+k8s.DefaultEnvbuilderCacheRepo)
+	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) you own and can push to, for envbuilder's layer cache and prebuilt devcontainer images; empty means no layer cache (envbuilder builds from scratch every run). Required by --devcontainer-prebuild")
 	cmd.Flags().StringVar(&cacheSecret, "envbuilder-cache-secret", "", "kubernetes.io/dockerconfigjson Secret with push access to --envbuilder-cache-repo; empty means ghcr-pull")
 	cmd.Flags().StringVar(&sshAliasPrefix, "ssh-alias-prefix", os.Getenv("AGENTLOOP_SSH_ALIAS_PREFIX"),
 		"prefix of ssh host aliases for IDE workspaces (<prefix>--<repo>--<workspace>); default: the public origin's host, e.g. agentloop.example.com (env AGENTLOOP_SSH_ALIAS_PREFIX)")
@@ -926,4 +930,14 @@ func drainLoop(ctx context.Context, countActive func(context.Context) (int, erro
 		slog.Info("runstore drain: waiting for in-flight workers", "active", active)
 		time.Sleep(poll)
 	}
+}
+
+// validatePrebuildCacheRepo refuses --devcontainer-prebuild without
+// --envbuilder-cache-repo: prebuilt images are pushed to and tagged in that
+// repo, and there is no default repo to guess (#1012).
+func validatePrebuildCacheRepo(prebuild bool, cacheRepo string) error {
+	if prebuild && cacheRepo == "" {
+		return errors.New("--devcontainer-prebuild needs --envbuilder-cache-repo, a registry repo (host/path) you own and can push to, where prebuilt devcontainer images are stored")
+	}
+	return nil
 }

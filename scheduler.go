@@ -99,7 +99,8 @@ type schedulerOpts struct {
 
 	// EnvbuilderCacheRepo and EnvbuilderCacheSecret are the registry repo for
 	// envbuilder's layer cache and prebuilt images and the dockerconfigjson
-	// Secret that may push to it. Empty keeps the dispatcher defaults.
+	// Secret that may push to it. An empty repo disables the layer cache and
+	// is refused with DevcontainerPrebuild; an empty Secret means ghcr-pull.
 	EnvbuilderCacheRepo   string
 	EnvbuilderCacheSecret string
 
@@ -255,6 +256,9 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			return nil, fmt.Errorf("scheduler: %w", err)
 		}
 		workspaces = k8s.NewWorkspaceTemplates(opts.WorkspaceStorage, owner)
+	}
+	if err := validatePrebuildCacheRepo(opts.DevcontainerPrebuild, opts.EnvbuilderCacheRepo); err != nil {
+		return nil, fmt.Errorf("scheduler: %w", err)
 	}
 	var prebuilds *k8s.Prebuilds
 	if opts.DevcontainerPrebuild {
