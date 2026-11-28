@@ -63,7 +63,7 @@ worker image and enforced by `agentloop doctor --profile worker`.
 These are the same systems the weekly `monitoring-report` reviews, but reachable
 live rather than only through a pre-generated report.
 
-## Debugging production (read this before theorising)
+## Debugging production (the maintainer's deployment; read this before theorising)
 
 - **Agent memory doesn't persist; put lessons in the repo.** If an error didn't tell you the cause, fix the error message first, then note the rest here or in `docs/`.
 - **Start from the error string, not from guesses.** Grep the exact text in the source, follow it to the call that failed, and find which credential and component it uses. Then read the prod logs. Never explain a prod error from tokens or config on your own box (a dashboard comment on guettli/sharedinbox#1201 failed with 401; a laptop's hourly `ghs_` token was blamed, but it was the user's revoked PAT).
