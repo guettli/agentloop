@@ -64,22 +64,6 @@
                 "value": "ghcr.io/acme/dev:1"
               },
               {
-                "name": "ENVBUILDER_CACHE_REPO",
-                "value": "ghcr.io/guettlibot/agentloop-devcontainer-cache"
-              },
-              {
-                "name": "ENVBUILDER_PUSH_IMAGE",
-                "value": "true"
-              },
-              {
-                "name": "ENVBUILDER_EXIT_ON_PUSH_FAILURE",
-                "value": "true"
-              },
-              {
-                "name": "DOCKER_CONFIG",
-                "value": "/data/.docker"
-              },
-              {
                 "name": "TRACEPARENT",
                 "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
               }
@@ -131,33 +115,6 @@
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "prep",
             "terminationMessagePolicy": "FallbackToLogsOnError"
-          },
-          {
-            "command": [
-              "sh",
-              "-c",
-              "mkdir -p '/data/.docker' \u0026\u0026 printf '%s' \"$DOCKERCONFIGJSON\" \u003e '/data/.docker'/config.json"
-            ],
-            "env": [
-              {
-                "name": "DOCKERCONFIGJSON",
-                "valueFrom": {
-                  "secretKeyRef": {
-                    "key": ".dockerconfigjson",
-                    "name": "ghcr-pull"
-                  }
-                }
-              }
-            ],
-            "image": "ghcr.io/guettli/agentloop:v0.0.1",
-            "name": "envbuilder-docker-config",
-            "terminationMessagePolicy": "FallbackToLogsOnError",
-            "volumeMounts": [
-              {
-                "mountPath": "/data",
-                "name": "data"
-              }
-            ]
           }
         ],
         "restartPolicy": "Never",

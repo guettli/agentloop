@@ -21,28 +21,14 @@ import (
 // devcontainer worker mode when the dispatcher's EnvbuilderImage is empty.
 const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 
-// DefaultEnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
-// devcontainer layers to when the dispatcher's EnvbuilderCacheRepo is empty.
-// Envbuilder's cache keys are content-addressed over the .devcontainer
-// definition, so a single shared repo is safe across source repos: identical
-// layers dedupe and differing definitions never collide. Caching is on
-// cluster-wide out of the box; bump the ref to force a fresh build. See issue
-// #1189.
-//
-// The namespace MUST be the one the ghcr-pull push credential owns. The token
-// is guettlibot's, and GHCR only lets an account create packages under its own
-// namespace: pushing to ghcr.io/guettli/… returned "DENIED: create_package" on
-// every build for weeks (the push is best-effort in envbuilder, so it was
-// swallowed as a warning — issue #1360), silently disabling the cache and
-// forcing a full ~2min rebuild per run. Keep this under guettlibot/.
-const DefaultEnvbuilderCacheRepo = "ghcr.io/guettlibot/agentloop-devcontainer-cache"
-
 // ghcrPullSecretName is the kubernetes.io/dockerconfigjson Secret the operator
 // creates for private-registry pulls (imagePullSecrets). Its .dockerconfigjson
 // key is reused as envbuilder's push/pull credential for the layer cache, so no
 // second credential exists to rotate — the token must carry write:packages AND
-// own the cache repo's namespace (see DefaultEnvbuilderCacheRepo). See issue
-// #1189.
+// own the cache repo's namespace: GHCR only lets an account create packages
+// under its own namespace, and envbuilder's push is best-effort by default, so
+// a push to a foreign namespace ("DENIED: create_package") silently disabled
+// the cache for weeks (issue #1360). See issue #1189.
 const ghcrPullSecretName = "ghcr-pull"
 
 // envbuilderDockerConfigDir is the directory on the writable /data volume where
@@ -189,9 +175,13 @@ type JobDispatcher struct {
 
 	// EnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
 	// devcontainer layers to, so warm runs reuse layers instead of rebuilding
-	// from scratch (issue #1189). Empty falls back to DefaultEnvbuilderCacheRepo,
-	// so the layer cache is on cluster-wide out of the box. Bump the ref to force
-	// a fresh build.
+	// from scratch (issue #1189). Envbuilder's cache keys are content-addressed
+	// over the .devcontainer definition, so one repo is safe across source
+	// repos. Empty disables the layer cache: envbuilder builds from scratch
+	// every run and needs no push credential. There is no default; a
+	// self-hoster sets a registry repo they own. Change the ref to force a
+	// fresh build. Prebuilds need it set (the daemon refuses
+	// --devcontainer-prebuild without it).
 	EnvbuilderCacheRepo string
 
 	// EnvbuilderCacheSecret is the kubernetes.io/dockerconfigjson Secret with
@@ -1555,15 +1545,6 @@ func (d *JobDispatcher) envbuilderImage() string {
 		return d.EnvbuilderImage
 	}
 	return DefaultEnvbuilderImage
-}
-
-// envbuilderCacheRepo returns the configured envbuilder layer-cache repo or the
-// shared default. Non-empty enables the layer cache in overlayDevcontainer.
-func (d *JobDispatcher) envbuilderCacheRepo() string {
-	if d.EnvbuilderCacheRepo != "" {
-		return d.EnvbuilderCacheRepo
-	}
-	return DefaultEnvbuilderCacheRepo
 }
 
 // runIssueArgs is the shared "run-issue" argument vector for both worker modes.

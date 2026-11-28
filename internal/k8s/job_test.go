@@ -259,7 +259,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
 	}
 	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "registry.example/acme/devcontainer-cache", "",
 		agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -272,7 +272,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 			env[m["name"].(string)] = v
 		}
 	}
-	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettlibot/agentloop-devcontainer-cache" {
+	if env["ENVBUILDER_CACHE_REPO"] != "registry.example/acme/devcontainer-cache" {
 		t.Errorf("ENVBUILDER_CACHE_REPO = %q, want the cache repo", env["ENVBUILDER_CACHE_REPO"])
 	}
 	if env["ENVBUILDER_PUSH_IMAGE"] != "true" {

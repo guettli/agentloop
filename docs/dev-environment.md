@@ -61,16 +61,17 @@ form. The dispatcher then swaps the worker for
 image **inside the worker** — daemonless. The agent then runs inside
 that just-built image.
 
-To avoid rebuilding the whole image on every run, envbuilder pushes the
-built layers to a shared registry cache (`ENVBUILDER_CACHE_REPO`,
-`ghcr.io/guettlibot/agentloop-devcontainer-cache` by default) and pulls them
-back on the next run. The cache key is content-addressed over the
-`.devcontainer` definition, so a repo whose devcontainer is unchanged
-reuses layers instead of building from scratch, and differing definitions
-never collide across repos. Caching is on cluster-wide; a fresh build is
-forced by bumping the cache-repo ref. Push/pull auth reuses the operator's
-`ghcr-pull` credential (see KUBERNETES.md), so that token must carry
-`write:packages` on the cache repo.
+To avoid rebuilding the whole image on every run, envbuilder can push the
+built layers to a registry cache (`ENVBUILDER_CACHE_REPO`) and pull them
+back on the next run. The cache is off by default; set
+`--envbuilder-cache-repo` to a registry repo you own to enable the cache.
+The cache key is content-addressed over the `.devcontainer` definition, so
+a repo whose devcontainer is unchanged reuses layers instead of building
+from scratch, and differing definitions never collide across repos. A
+fresh build is forced by changing the cache-repo ref. Push/pull auth uses
+the `--envbuilder-cache-secret` Secret (default: the operator's `ghcr-pull`
+credential, see KUBERNETES.md), so that token must be able to push to the
+cache repo.
 
 Shipping `.devcontainer/devcontainer.json` in git is **not** on its own
 enough: for security the worker is only built from a repo-supplied

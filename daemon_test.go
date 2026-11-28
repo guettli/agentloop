@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"log"
 	"strings"
 	"testing"
@@ -78,5 +79,24 @@ func TestNewRepoPushWakeRecordsHintAndQueuesTick(t *testing.T) {
 	e := drained["demo"]
 	if e == nil || !e.RepoTriggerOnly {
 		t.Errorf("hint = %v, want RepoTriggerOnly", e)
+	}
+}
+
+// TestDaemonPrebuildNeedsCacheRepo: --devcontainer-prebuild without
+// --envbuilder-cache-repo fails at startup; there is no default repo (#1012).
+func TestDaemonPrebuildNeedsCacheRepo(t *testing.T) {
+	cmd := newDaemonCmd()
+	cmd.SetArgs([]string{"--devcontainer-prebuild"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "--devcontainer-prebuild needs --envbuilder-cache-repo") {
+		t.Fatalf("err = %v, want the missing cache repo error", err)
+	}
+	if err := validatePrebuildCacheRepo(true, "registry.example:5000/agentloop-devcontainer"); err != nil {
+		t.Errorf("prebuild with a cache repo: %v", err)
+	}
+	if err := validatePrebuildCacheRepo(false, ""); err != nil {
+		t.Errorf("no prebuild, no cache repo: %v", err)
 	}
 }
