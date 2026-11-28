@@ -407,18 +407,22 @@ const reviewApprovedKey = "review-approved"
 // commit pushed while the review ran was never reviewed.
 const reviewTargetKey = "review-target"
 
-// reviewApprovalAdvanceKey records "<approved SHA> <RFC3339 armed-at>" after
-// the loop asked the forge to merge base into a reviewed PR's head
-// (updateBranchBehind, #970). That merge commit is the loop's own doing, not
-// new code, so the gate may carry the approval over to the new head instead of
-// stalling every BEHIND update on a human. The marker is deliberately narrow
-// (guettli/agentloop#1596):
-//   - single use: the first gate check that sees a different head consumes it,
-//     re-binding or not;
-//   - bounded: it expires after reviewApprovalAdvanceWindow, so an update that
-//     never moved the head cannot sit armed and later launder a foreign push;
-//   - checked: it only re-binds when the forge confirms the new head still
-//     contains the approved commit (tracker.AncestryChecker);
+// reviewApprovalAdvanceKey records "<approved SHA> <RFC3339 armed-at>
+// [<new head>]" after the loop asked the forge to merge base into a reviewed
+// PR's head (updateBranchBehind, #970). That merge commit is the loop's own
+// doing, not new code, so the gate may carry the approval over to the new head
+// instead of stalling every BEHIND update on a human. The marker is
+// deliberately narrow (guettli/agentloop#1596):
+//   - latched early: the first auto-merge tick that sees a different head
+//     (observeApprovalAdvance) records it, if that is within
+//     reviewApprovalAdvanceWindow of the update. The window measures how long
+//     the update took to land, not how long CI then takes on the new head —
+//     CI slower than the window must not void the approval;
+//   - bounded: an update whose head change is not seen within the window is
+//     dropped, so it cannot sit armed and later launder a foreign push;
+//   - exact: the gate only re-binds to the latched head, and only when the
+//     forge confirms it still contains the approved commit
+//     (tracker.AncestryChecker); any other head consumes the marker;
 //   - cleared by clearReviewState, so a new approval or an escalation drops it.
 //
 // Healing runs (relaunchSession) do not arm it: their result goes back through
@@ -426,9 +430,7 @@ const reviewTargetKey = "review-target"
 const reviewApprovalAdvanceKey = "review-approval-advance"
 
 // reviewApprovalAdvanceWindow bounds how long after a loop-driven branch
-// update the approval may still follow the head: long enough for the update to
-// land and CI to re-run on it, short enough that an update which never moved
-// the head does not leave the door open.
+// update its new head may first be seen and still inherit the approval.
 const reviewApprovalAdvanceWindow = time.Hour
 
 // reviewTarget renders the PR binding stored in reviewTargetKey.
@@ -490,22 +492,57 @@ func (r *Runner) noteLoopAdvancesReviewedHead(n int, pr *tracker.PR) {
 	}
 }
 
+// approvalAdvance is a parsed reviewApprovalAdvanceKey.
+type approvalAdvance struct {
+	sha   string    // the approved head the update started from
+	armed time.Time // when the loop asked for the update
+	seen  string    // the new head, once a tick within the window saw it
+}
+
 // readApprovalAdvance parses reviewApprovalAdvanceKey. ok is false when the
 // marker is absent or unparseable.
-func readApprovalAdvance(st *meta.Store) (sha string, armed time.Time, ok bool) {
+func readApprovalAdvance(st *meta.Store) (adv approvalAdvance, ok bool) {
 	v, present, err := st.Get(reviewApprovalAdvanceKey)
 	if err != nil || !present {
-		return "", time.Time{}, false
+		return approvalAdvance{}, false
 	}
 	f := strings.Fields(v)
-	if len(f) != 2 {
-		return "", time.Time{}, false
+	if len(f) != 2 && len(f) != 3 {
+		return approvalAdvance{}, false
 	}
 	t, err := time.Parse(time.RFC3339, f[1])
 	if err != nil {
-		return "", time.Time{}, false
+		return approvalAdvance{}, false
 	}
-	return f[0], t, true
+	adv = approvalAdvance{sha: f[0], armed: t}
+	if len(f) == 3 {
+		adv.seen = f[2]
+	}
+	return adv, true
+}
+
+// observeApprovalAdvance runs on every auto-merge tick that resolved the PR,
+// before CI is consulted. While the marker is armed and unlatched it either
+// latches the first different head seen within the window, or drops the marker
+// once the window has passed with the head unchanged (the update never landed)
+// or with a head first seen too late.
+func (r *Runner) observeApprovalAdvance(n int, pr *tracker.PR) {
+	st := r.store(n)
+	adv, ok := readApprovalAdvance(st)
+	if !ok || adv.seen != "" || pr.HeadSHA == "" {
+		return
+	}
+	inWindow := r.now().Sub(adv.armed) <= reviewApprovalAdvanceWindow
+	switch {
+	case pr.HeadSHA == adv.sha && inWindow:
+		return // the update has not landed yet
+	case pr.HeadSHA == adv.sha || !inWindow:
+		_ = st.Delete(reviewApprovalAdvanceKey)
+	default:
+		if err := st.Set(reviewApprovalAdvanceKey, adv.sha+" "+adv.armed.UTC().Format(time.RFC3339)+" "+pr.HeadSHA); err != nil {
+			slog.Error("latch loop-driven head advance failed", "component", "review", "issue", n, "err", err)
+		}
+	}
 }
 
 // isAncestor asks the forge whether ancestor is reachable from head. Any
@@ -592,14 +629,8 @@ func (r *Runner) reviewGateBlocks(ctx context.Context, p *config.Prompt, issue f
 	if pr.HeadSHA == "" {
 		return true, "the PR's head commit is unknown, so the approval cannot be checked against it", nil
 	}
-	advSHA, armed, advOK := readApprovalAdvance(st)
-	fresh := advOK && r.now().Sub(armed) <= reviewApprovalAdvanceWindow
+	adv, advOK := readApprovalAdvance(st)
 	if sha == pr.HeadSHA {
-		if advOK && !fresh {
-			// The loop's branch update never moved the head within the
-			// window: disarm so it cannot launder a later push.
-			_ = st.Delete(reviewApprovalAdvanceKey)
-		}
 		return false, "", nil
 	}
 	// The head moved. The marker is consumed whatever the outcome: it covers
@@ -607,7 +638,7 @@ func (r *Runner) reviewGateBlocks(ctx context.Context, p *config.Prompt, issue f
 	if advOK {
 		_ = st.Delete(reviewApprovalAdvanceKey)
 	}
-	if !fresh || advSHA != sha || !r.isAncestor(ctx, sha, pr.HeadSHA) {
+	if !advOK || adv.sha != sha || adv.seen != pr.HeadSHA || !r.isAncestor(ctx, sha, pr.HeadSHA) {
 		return true, fmt.Sprintf("commits were pushed after the reviewed head %s", shortSHA(sha)), nil
 	}
 	if err := st.Set(reviewApprovedKey, rebindReviewApproval(approved, pr.HeadSHA)); err != nil {

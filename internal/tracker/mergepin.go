@@ -81,7 +81,17 @@ func (c *Client) mergePRAtSHA(ctx context.Context, number int, method, sha strin
 	case http.StatusOK, http.StatusNoContent:
 		return nil
 	case http.StatusConflict:
-		return fmt.Errorf("merge PR #%d at %s: %w", number, sha, ErrMergeHeadMoved)
+		// 409 is also how Gitea/Forgejo answer a merge or rebase conflict,
+		// so a 409 alone does not prove the head moved: ask the forge. Only
+		// a head that really differs from sha is ErrMergeHeadMoved; anything
+		// else (including a failed lookup) surfaces the forge's error.
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		conflict := &forges.HTTPError{StatusCode: resp.StatusCode, URL: u, Body: strings.TrimSpace(string(msg))}
+		head, herr := c.prHeadSHA(ctx, number)
+		if herr == nil && head != "" && head != sha {
+			return fmt.Errorf("merge PR #%d at %s (head is now %s): %w", number, sha, head, ErrMergeHeadMoved)
+		}
+		return conflict
 	case http.StatusTooManyRequests:
 		return newHTTPRateLimitError(resp, fmt.Sprintf("merge PR #%d", number))
 	case http.StatusForbidden:
@@ -97,6 +107,43 @@ func (c *Client) mergePRAtSHA(ctx context.Context, number int, method, sha strin
 		URL:        u,
 		Body:       strings.TrimSpace(string(msg)),
 	}
+}
+
+// prHeadSHA reads PR number's current head commit from the PR itself
+// (head.sha, the same field on GitHub and Gitea/Forgejo). It deliberately does
+// not go through branchSHA: a fork PR's head branch does not live in the base
+// repository.
+func (c *Client) prHeadSHA(ctx context.Context, number int) (string, error) {
+	base, auth, accept := c.giteaAPIBase(), "token ", "application/json"
+	if c.forgeType == forges.GitHub {
+		base, auth, accept = c.githubAPIBase(), "Bearer ", "application/vnd.github+json"
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", base, url.PathEscape(c.owner), url.PathEscape(c.repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", fmt.Errorf("build PR request: %w", err)
+	}
+	req.Header.Set("Accept", accept)
+	if c.token != "" {
+		req.Header.Set("Authorization", auth+c.token)
+	}
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return "", fmt.Errorf("get PR #%d: %w", number, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get PR #%d: HTTP %d", number, resp.StatusCode)
+	}
+	var v struct {
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode PR #%d: %w", number, err)
+	}
+	return v.Head.SHA, nil
 }
 
 // giteaAPIBase is the Gitea/Forgejo REST root for the bound repository.

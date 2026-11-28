@@ -13,16 +13,44 @@ import (
 	"github.com/guettli/agentloop/internal/forgemirror"
 )
 
-// pinnedServer records the merge request and answers with status.
-func pinnedServer(t *testing.T, wantMethod, wantPath string, status int, got *map[string]string) *httptest.Server {
+// pinnedServer records the merge request and answers with status. A GET of
+// the PR (the 409 follow-up) reports head liveHead.
+func pinnedServer(t *testing.T, wantMethod, wantPath string, status int, got *map[string]string, liveHead ...string) *httptest.Server {
 	t.Helper()
+	head := "moved999"
+	if len(liveHead) > 0 {
+		head = liveHead[0]
+	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7" {
+			_, _ = w.Write([]byte(`{"number":7,"head":{"sha":"` + head + `"}}`))
+			return
+		}
 		if r.Method != wantMethod || r.URL.Path != wantPath {
 			t.Errorf("request %s %s, want %s %s", r.Method, r.URL.Path, wantMethod, wantPath)
 		}
 		_ = json.NewDecoder(r.Body).Decode(got)
 		w.WriteHeader(status)
 	}))
+}
+
+// TestMergePRConflict409IsNotHeadMoved: Gitea answers 409 for a merge
+// conflict too. When the PR head still is the pinned SHA, the 409 is the
+// forge's error, not ErrMergeHeadMoved — or a conflicted PR would stall
+// silently forever.
+func TestMergePRConflict409IsNotHeadMoved(t *testing.T) {
+	var body map[string]string
+	srv := pinnedServer(t, http.MethodPost, "/repos/o/r/pulls/7/merge", http.StatusConflict, &body, "abc123")
+	defer srv.Close()
+	cli := &Client{owner: "o", repo: "r", token: "t", domain: "git.example", forgeType: forges.Gitea, apiBase: srv.URL}
+	err := cli.MergePR(context.Background(), 7, "squash", "abc123")
+	if err == nil || errors.Is(err, ErrMergeHeadMoved) {
+		t.Fatalf("err = %v, want the forge's 409 error, not head-moved", err)
+	}
+	var httpErr *forges.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		t.Fatalf("err = %v, want *forges.HTTPError 409", err)
+	}
 }
 
 // TestMergePRPinnedGitHub: a pinned merge sends the expected head SHA; a 409

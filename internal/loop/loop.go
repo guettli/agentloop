@@ -4643,6 +4643,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
+	_ = r.store(n).Delete(mergeHeadMovedKey)
 	// A queued "answer & advance" handoff (issue #775) is consumed by
 	// finishOne's success path before cleanup runs; clearing it here covers the
 	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue

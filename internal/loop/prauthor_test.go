@@ -2,8 +2,11 @@ package loop
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/lock"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/tracker"
@@ -241,6 +244,83 @@ func TestReviewApprovalStaleAdvanceMarkerDoesNotLaunderLaterPush(t *testing.T) {
 	}
 }
 
+// CI on the branch update's merge commit can take longer than the window. The
+// window measures when the new head was first seen, not when CI turned green,
+// so slow CI keeps the approval (#970 must not come back).
+func TestReviewApprovalSurvivesCISlowerThanWindow(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	f.ancestors = map[string]bool{"old999..merge1": true}
+	r := reviewRunner(t, f)
+	seedReadyPR(f, "7", "merge1", tracker.CIStatusPending, tracker.MergeableYes, "automerge")
+	clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	r.Now = func() time.Time { return clock }
+	if err := r.store(1).Set(reviewApprovedKey, "review@2026-10-02T00:00:00Z pr=7 sha=old999"); err != nil {
+		t.Fatal(err)
+	}
+	armAdvance(t, r, "old999", 5*time.Minute) // the update was requested 5 min ago
+
+	// Tick 1: the update has landed (head merge1) but CI is still running.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+	if adv, ok := readApprovalAdvance(r.store(1)); !ok || adv.seen != "merge1" {
+		t.Fatalf("the first tick seeing the new head should latch it: %+v ok=%v", adv, ok)
+	}
+	if len(f.merged) != 0 {
+		t.Fatal("must not merge while CI is pending")
+	}
+
+	// Tick 2, two hours later: CI is finally green.
+	clock = clock.Add(2 * time.Hour)
+	f.ciStatus["merge1"] = tracker.CIStatusSuccess
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	if len(f.merged) != 1 || f.merged[0].SHA != "merge1" {
+		t.Fatalf("slow CI must not void the approval: merged=%+v", f.merged)
+	}
+}
+
+// A conflict-fix (healing) run after an approval does not carry the approval
+// over: no advance marker is armed, so the healed head is not merged on the old
+// approval — the run ends in the CI gate, and a CI pass on a review-wired repo
+// sends it back through review (TestCIPassRoutesToReview).
+func TestHealingRunAfterApprovalGoesBackThroughReview(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	r := reviewRunner(t, f)
+	seedReadyPR(f, "7", "abc123", tracker.CIStatusSuccess, tracker.MergeableNo, "automerge")
+	if err := r.store(1).Set(reviewApprovedKey, "review@2026-10-02T00:00:00Z pr=7 sha=abc123"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("the conflict should relaunch a healing run: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(reviewApprovalAdvanceKey); ok {
+		t.Fatal("a healing run must not arm the approval carry-over")
+	}
+
+	// The healed head lands back at loop/code-done (say, by hand): the old
+	// approval does not cover it.
+	f.issues[1].Labels = toLabels([]string{"loop/code-done", "automerge"})
+	seedReadyPR(f, "7", "healed1", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	_ = lock.Release(r.lockPath(1))
+	_ = r.store(1).Delete(mergeFixActiveKey)
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("a healed head merged on the pre-heal approval: %+v", f.merged)
+	}
+}
+
 // A new approval (via clearReviewState) drops a pending advance marker.
 func TestClearReviewStateDropsAdvanceMarker(t *testing.T) {
 	r := newRunner(t, newFake(), "")
@@ -263,8 +343,8 @@ func TestUpdateBranchBehindArmsApprovalAdvance(t *testing.T) {
 	if len(f.branchUpdates) != 1 {
 		t.Fatalf("branch updates = %v, want one", f.branchUpdates)
 	}
-	if sha, _, ok := readApprovalAdvance(r.store(1)); !ok || sha != "abc123" {
-		t.Fatalf("branch update did not arm the approval advance (sha=%q ok=%v)", sha, ok)
+	if adv, ok := readApprovalAdvance(r.store(1)); !ok || adv.sha != "abc123" || adv.seen != "" {
+		t.Fatalf("branch update did not arm the approval advance (%+v ok=%v)", adv, ok)
 	}
 }
 
@@ -314,7 +394,31 @@ func TestNoteLoopAdvancesReviewedHead(t *testing.T) {
 		t.Fatal("a different PR must not arm the re-bind")
 	}
 	r.noteLoopAdvancesReviewedHead(1, &tracker.PR{Number: 7, HeadSHA: "abc"})
-	if sha, _, ok := readApprovalAdvance(st); !ok || sha != "abc" {
-		t.Fatalf("advance marker sha = %q (ok=%v), want abc", sha, ok)
+	if adv, ok := readApprovalAdvance(st); !ok || adv.sha != "abc" {
+		t.Fatalf("advance marker = %+v (ok=%v), want sha abc", adv, ok)
+	}
+}
+
+// A head that keeps "moving" (the lookup's head is stale every time, e.g. a
+// Gitea fork PR whose SHA resolves from the wrong branch) must not stall the PR
+// silently: after maxMergeHeadMoved consecutive misses the issue escalates.
+func TestAutoMergeHeadMovedRepeatedlyEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "stale", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	f.liveHeadSHA = map[int]string{7: "real"}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	for i := 1; i <= maxMergeHeadMoved; i++ {
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run %d: %v", i, err)
+		}
+		escalated := contains(labelsOf(f, 1), SupervisorLabel)
+		if want := i == maxMergeHeadMoved; escalated != want {
+			t.Fatalf("after %d miss(es): escalated=%v, want %v", i, escalated, want)
+		}
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("merged = %+v, want none", f.merged)
 	}
 }

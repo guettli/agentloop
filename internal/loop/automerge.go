@@ -122,6 +122,9 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		}
 		return r.reconcileStrandedMergedPR(ctx, issue, prefix)
 	}
+	// Latch a loop-driven branch update's new head now, before CI on it is
+	// green, so slow CI does not void the review approval (#1596).
+	r.observeApprovalAdvance(issue.Number, found)
 	detail, err := r.getPRDetailPrefetched(ctx, found.Number)
 	if err != nil {
 		return err
@@ -339,13 +342,12 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// forge (mirror / cached listing), so without the pin a commit pushed
 	// after the decision would be merged unseen (#1596). A moved head is not
 	// an error: the next tick re-evaluates against the new head.
-	if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod, found.HeadSHA); err != nil {
-		if errors.Is(err, tracker.ErrMergeHeadMoved) {
-			slog.InfoContext(ctx, "auto-merge skipped: the PR head moved since this tick's decision; re-evaluating next tick",
-				"component", "automerge", "loop", r.Repo.Name, "issue", issue.Number,
-				"pr", detail.Number, "decided_sha", found.HeadSHA)
-			return nil
-		}
+	err = r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod, found.HeadSHA)
+	if errors.Is(err, tracker.ErrMergeHeadMoved) {
+		return r.noteMergeHeadMoved(ctx, issue, detail.Number, found.HeadSHA)
+	}
+	_ = st.Delete(mergeHeadMovedKey)
+	if err != nil {
 		if tracker.IsMergeRuleViolation(err) {
 			return r.handleMergeRuleViolation(ctx, p, issue, found, detail)
 		}
@@ -357,6 +359,40 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	return r.closeMergedIssue(ctx, issue, detail)
+}
+
+// mergeHeadMovedKey counts consecutive pinned merges the forge refused because
+// the PR head had moved past the SHA this tick decided on (#1596). One miss is
+// normal — a push raced the tick, and the next tick re-evaluates — but a
+// lookup that keeps reporting a stale head would otherwise stall the PR
+// silently forever.
+const mergeHeadMovedKey = "merge-head-moved-misses"
+
+// maxMergeHeadMoved is how many consecutive head-moved misses escalate.
+const maxMergeHeadMoved = 3
+
+// noteMergeHeadMoved books one head-moved miss and escalates once they reach
+// maxMergeHeadMoved in a row.
+func (r *Runner) noteMergeHeadMoved(ctx context.Context, issue forges.Issue, prNum int, decided string) error {
+	st := r.store(issue.Number)
+	misses, err := readCounter(st, mergeHeadMovedKey)
+	if err != nil {
+		return err
+	}
+	misses++
+	slog.InfoContext(ctx, "auto-merge skipped: the PR head moved since this tick's decision; re-evaluating next tick",
+		"component", "automerge", "loop", r.Repo.Name, "issue", issue.Number,
+		"pr", prNum, "decided_sha", decided, "consecutive", misses)
+	if misses < maxMergeHeadMoved {
+		return st.Set(mergeHeadMovedKey, strconv.Itoa(misses))
+	}
+	_ = st.Delete(mergeHeadMovedKey)
+	msg := fmt.Sprintf("auto-merge of PR #%d was refused %d times in a row because the PR head was not the commit agentloop checked (last: %s); "+
+		"agentloop's view of the PR head looks stale, so a human needs to look.", prNum, misses, shortSHA(decided))
+	if err := r.postRunStatus(issue.Number, "automerge-head-moved", msg); err != nil {
+		return err
+	}
+	return r.fail(ctx, issue, "agentloop: "+msg)
 }
 
 // updateBranchBehind heals a PR that is mergeable but behind its base (issue
