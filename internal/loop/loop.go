@@ -1957,7 +1957,7 @@ func (r *Runner) runOnDefaultBranch(run tracker.WorkflowRun) bool {
 // free on a tick that already listed PRs. An error is returned rather than
 // swallowed: the caller must not close the issue on a lookup it could not make.
 func (r *Runner) openLoopFixPRFor(ctx context.Context, issueNum int) (tracker.PR, bool, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return tracker.PR{}, false, fmt.Errorf("list open PRs: %w", err)
 	}
@@ -4460,7 +4460,7 @@ func (r *Runner) openCodePRNote(ctx context.Context, p *config.Prompt, n int) st
 	if p.CIGateLabel == "" || p.ReviewsPR {
 		return ""
 	}
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n))
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n), r.acceptPR)
 	if err != nil {
 		slog.ErrorContext(ctx, "look up the run's PR for an escalation note failed", "component", "loop", "issue", n, "err", err)
 		return ""
@@ -4643,6 +4643,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
+	_ = r.store(n).Delete(mergeHeadMovedKey)
 	// A queued "answer & advance" handoff (issue #775) is consumed by
 	// finishOne's success path before cleanup runs; clearing it here covers the
 	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
@@ -4862,7 +4863,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 		return nil
 	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -4968,6 +4969,11 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		// Forge hiccup (or the PR was deleted): do not escalate on a
 		// transient error — retry next tick.
 		return nil
+	}
+	if r.forgetStrangerCodePR(issue.Number, detail) {
+		// A record from before the author check named a stranger's PR; it
+		// was never this issue's PR, so this is the "no PR yet" shape.
+		return r.handleNoCodePRTick(ctx, p, issue)
 	}
 	if detail.Merged || detail.State == "merged" {
 		// The PR was merged out from under the gate (e.g. a human merged it
@@ -5118,7 +5124,7 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 // issue numbers; heads in notCodePRBranchPrefixes are never an agent's code PR.
 // Only called once the prefix lookup has come back empty (issue #1499).
 func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list open PRs for issue #%d: %w", n, err)
 	}
@@ -5719,7 +5725,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	var pr *tracker.PR
 	if !p.UpdateIssueBody {
 		prefix := fmt.Sprintf("issue-%d-", n)
-		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 		if err != nil {
 			return err
 		}
@@ -7068,6 +7074,11 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 				p.Name, err))
 		}
 		promptText += section
+		// Remember exactly what the reviewer is handed: an approval is bound
+		// to this PR and head, not to whatever the branch holds later (#1596).
+		if err := st.Set(reviewTargetKey, reviewTarget(pr)); err != nil {
+			return err
+		}
 		slog.InfoContext(ctx, "dispatching PR review", "component", "review",
 			"issue", n, "pr", pr.Number, "prompt", p.Name, "tool", p.Tool)
 	}
@@ -8140,18 +8151,11 @@ func (r *Runner) lockPath(n int) string {
 	return filepath.Join(r.metaDir(n), lockFile)
 }
 
+// loginAllowed reports whether login is on the loop's allowlist (Usernames ∪
+// BotUsernames), case-insensitively — see config.Config.AllowsLogin, which the
+// Web UI uses too.
 func (r *Runner) loginAllowed(login string) bool {
-	for _, u := range r.Repo.Config.Usernames {
-		if login == u {
-			return true
-		}
-	}
-	for _, u := range r.Repo.Config.BotUsernames {
-		if login == u {
-			return true
-		}
-	}
-	return false
+	return r.Repo.Config.AllowsLogin(login)
 }
 
 func (r *Runner) authorAllowed(issue forges.Issue) bool {

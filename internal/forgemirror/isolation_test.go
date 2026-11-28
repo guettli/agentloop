@@ -192,12 +192,12 @@ func TestLoopIsolationPRs(t *testing.T) {
 		if n, ok := m.PRNumberByHeadSHA("deadbeef"); !ok || n != want {
 			t.Errorf("PRNumberByHeadSHA(%s) = %d,%v; want %d", m.loop, n, ok, want)
 		}
-		pre, err := m.FindPRByBranchPrefix("shared-")
+		pre, err := m.ListOpenPRsByBranchPrefix("shared-")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pre.Number != want {
-			t.Errorf("FindPRByBranchPrefix(%s) = %d; want %d", m.loop, pre.Number, want)
+		if len(pre) != 1 || pre[0].Number != want {
+			t.Errorf("ListOpenPRsByBranchPrefix(%s) = %+v; want #%d", m.loop, pre, want)
 		}
 		byLabel, err := m.ListPRsByLabel(m.loop)
 		if err != nil {

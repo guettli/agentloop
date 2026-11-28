@@ -94,6 +94,18 @@ type fakeTracker struct {
 	// prsByPrefix maps a branch prefix (e.g. "issue-1-") to the PR the next
 	// FindPRByBranchPrefix call should return; nil means "no PR yet".
 	prsByPrefix map[string]*tracker.PR
+	// prsByPrefixCandidates are PRs on the same prefix the lookup tries
+	// before prsByPrefix, so a test can put a stranger's PR ahead of the
+	// allowlisted one (guettli/agentloop#1596).
+	prsByPrefixCandidates map[string][]*tracker.PR
+	// prAuthors overrides the author ListOpenPRs reports for a PR number
+	// (default fakePRAuthor).
+	prAuthors map[int]string
+	// liveHeadSHA, when set for a PR, is the forge's actual head: MergePR
+	// refuses a merge pinned to any other SHA with ErrMergeHeadMoved.
+	liveHeadSHA map[int]string
+	// ancestors answers IsAncestor: key "<ancestor>..<head>".
+	ancestors map[string]bool
 
 	// mergedPRsByPrefix maps a branch prefix to the merged PR the next
 	// FindMergedPRByBranchPrefix call should return; nil means "no merged
@@ -343,6 +355,7 @@ type fakePR struct {
 type mergeCall struct {
 	Number int
 	Method string
+	SHA    string
 }
 
 // baseUpdate captures one UpdatePRBase invocation: which PR was retargeted and
@@ -503,16 +516,44 @@ func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges
 	return append([]forges.Comment(nil), f.authoredComments[number]...), nil
 }
 
-func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+// fakePRAuthor is the author the fake reports for a fixture PR that names
+// none: the login newRunner allowlists, so fixtures written before the
+// author check (guettli/agentloop#1596) keep resolving.
+const fakePRAuthor = "guettli"
+
+func withFakeAuthor(pr *tracker.PR) *tracker.PR {
+	if pr == nil || pr.Author != "" {
+		return pr
+	}
+	cp := *pr
+	cp.Author = fakePRAuthor
+	return &cp
+}
+
+// FindPRByBranchPrefix mirrors the real lookup's filtering: candidates are
+// tried in order — prsByPrefixCandidates first (e.g. a stranger's lower-numbered
+// PR), then prsByPrefix — and the first one accept admits wins.
+func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string, accept tracker.PRAcceptFunc) (*tracker.PR, error) {
 	if err, ok := f.prefixErr[prefix]; ok && err != nil {
 		return nil, err
 	}
-	return f.prsByPrefix[prefix], nil
+	candidates := append(append([]*tracker.PR(nil), f.prsByPrefixCandidates[prefix]...), f.prsByPrefix[prefix])
+	for _, pr := range candidates {
+		pr = withFakeAuthor(pr)
+		if pr != nil && (accept == nil || accept(*pr)) {
+			return pr, nil
+		}
+	}
+	return nil, nil
 }
 
-func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string, accept tracker.PRAcceptFunc) (*tracker.PR, error) {
 	f.findMergedPRCalls++
-	return f.mergedPRsByPrefix[prefix], nil
+	pr := withFakeAuthor(f.mergedPRsByPrefix[prefix])
+	if pr != nil && accept != nil && !accept(*pr) {
+		return nil, nil
+	}
+	return pr, nil
 }
 
 func (f *fakeTracker) ListPRReviewFeedback(_ context.Context, prNumber int) ([]tracker.ReviewFeedback, error) {
@@ -881,16 +922,25 @@ func (f *fakeTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*tra
 	return out, nil
 }
 
-func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
+func (f *fakeTracker) MergePR(_ context.Context, number int, method, sha string) error {
 	if err, ok := f.mergeErr[number]; ok && err != nil {
 		return err
 	}
-	f.merged = append(f.merged, mergeCall{Number: number, Method: method})
+	// liveHeadSHA simulates the forge's real head running ahead of what the
+	// lookups report: a pinned merge of any other SHA is refused.
+	if live, ok := f.liveHeadSHA[number]; ok && sha != "" && sha != live {
+		return fmt.Errorf("fake: %w", tracker.ErrMergeHeadMoved)
+	}
+	f.merged = append(f.merged, mergeCall{Number: number, Method: method, SHA: sha})
 	if d, ok := f.prDetails[number]; ok {
 		d.Merged = true
 		d.State = "merged"
 	}
 	return nil
+}
+
+func (f *fakeTracker) IsAncestor(_ context.Context, ancestor, head string) (bool, error) {
+	return ancestor == head || f.ancestors[ancestor+".."+head], nil
 }
 
 func (f *fakeTracker) UpdatePRBranch(_ context.Context, number int) error {
@@ -963,10 +1013,15 @@ func (f *fakeTracker) ListOpenPRs(_ context.Context) ([]tracker.PR, error) {
 	out := make([]tracker.PR, 0, len(nums))
 	for _, n := range nums {
 		pr := f.prsByNumber[n]
+		author := f.prAuthors[n]
+		if author == "" {
+			author = fakePRAuthor
+		}
 		out = append(out, tracker.PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			HTMLURL: pr.HTMLURL,
+			Author:  author,
 			Labels:  append([]string(nil), pr.Labels...),
 		})
 	}

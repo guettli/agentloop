@@ -58,7 +58,7 @@ const codePRRecoveredSparedComment = "agentloop: the owning ci-failure issue was
 // Idempotent: ListOpenPRs only returns open PRs, so a previously-closed code
 // PR is naturally filtered out on the next tick.
 func (r *Runner) reconcileCodePRs(ctx context.Context) error {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return fmt.Errorf("list open PRs: %w", err)
 	}

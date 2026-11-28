@@ -106,7 +106,7 @@ func reviewFindingsSection(findings, branch string, cycle, budget int) string {
 // not match issue 10's branch) finds it — and records the result in per-issue
 // meta so the Web UI can link the PR without a forge round-trip.
 func (r *Runner) reviewPRFor(ctx context.Context, n int) (*tracker.PR, error) {
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n))
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n), r.acceptPR)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +148,9 @@ func (r *Runner) reviewPRAlreadyMerged(ctx context.Context, n int) bool {
 	detail, err := r.Tracker.GetPR(ctx, num)
 	if err != nil || detail == nil {
 		return false // transient forge error: treat as "not merged", retry next tick
+	}
+	if r.forgetStrangerCodePR(n, detail) {
+		return false
 	}
 	return detail.Merged || detail.State == "merged"
 }
@@ -220,6 +223,7 @@ func clearReviewState(st *meta.Store) {
 	for _, key := range []string{
 		reviewFindingsKey, reviewFindingsForKey, reviewFindingsBranchKey,
 		reviewFindingsBudgetKey, reviewCyclesKey, reviewVerdictRunKey,
+		reviewTargetKey, reviewApprovalAdvanceKey,
 	} {
 		_ = st.Delete(key)
 	}
@@ -357,7 +361,19 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 		// PR a human has to merge (issue #1411). clearReviewState deliberately
 		// leaves this key alone — it is the durable fact "this PR was reviewed",
 		// not per-round bookkeeping.
-		if err := st.Set(reviewApprovedKey, fmt.Sprintf("%s@%s", p.Name, r.now().UTC().Format(time.RFC3339))); err != nil {
+		// Bind the approval to the PR and head commit the reviewer was handed
+		// at dispatch (guettli/agentloop#1596), so it cannot carry over to a
+		// different PR on the same branch prefix or to commits pushed later.
+		approval := fmt.Sprintf("%s@%s", p.Name, r.now().UTC().Format(time.RFC3339))
+		if target, ok, err := st.Get(reviewTargetKey); err != nil {
+			return false, err
+		} else if ok && target != "" {
+			approval += " " + target
+		} else {
+			slog.WarnContext(ctx, "review approved, but which PR head it reviewed was not recorded; auto-merge will leave this PR to a human",
+				"component", "review", "issue", n)
+		}
+		if err := st.Set(reviewApprovedKey, approval); err != nil {
 			return false, err
 		}
 		clearReviewState(st)
@@ -368,7 +384,11 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 }
 
 // reviewApprovedKey records that a ReviewsPR prompt approved this issue's pull
-// request, as "<prompt name>@<RFC3339>". Unlike every other review key it
+// request, as "<prompt name>@<RFC3339> pr=<N> sha=<head SHA>" — the PR and
+// commit the reviewer was handed (reviewTargetKey). The gate only honours it
+// for that PR at that head (guettli/agentloop#1596); before that the approval
+// was per issue, so it carried over to any later PR on an "issue-<N>-" branch
+// and to any commit pushed after the review. Unlike every other review key it
 // SURVIVES clearReviewState: it is the durable fact "a reviewer approved this
 // PR", not per-round bookkeeping, and auto-merge now refuses to merge without it.
 //
@@ -380,6 +400,167 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 // added makes "unreviewed" an ordinary, expected state rather than an anomaly,
 // so the invariant is now checked rather than assumed.
 const reviewApprovedKey = "review-approved"
+
+// reviewTargetKey records, at review dispatch, the PR and head commit the
+// reviewer is about to review, as "pr=<N> sha=<head SHA>". An approval copies
+// it into reviewApprovedKey: the head at verdict time would be wrong, because a
+// commit pushed while the review ran was never reviewed.
+const reviewTargetKey = "review-target"
+
+// reviewApprovalAdvanceKey records "<approved SHA> <RFC3339 armed-at>
+// [<new head>]" after the loop asked the forge to merge base into a reviewed
+// PR's head (updateBranchBehind, #970). That merge commit is the loop's own
+// doing, not new code, so the gate may carry the approval over to the new head
+// instead of stalling every BEHIND update on a human. The marker is
+// deliberately narrow (guettli/agentloop#1596):
+//   - latched early: the first auto-merge tick that sees a different head
+//     (observeApprovalAdvance) records it, if that is within
+//     reviewApprovalAdvanceWindow of the update. The window measures how long
+//     the update took to land, not how long CI then takes on the new head —
+//     CI slower than the window must not void the approval;
+//   - bounded: an update whose head change is not seen within the window is
+//     dropped, so it cannot sit armed and later launder a foreign push;
+//   - exact: the gate only re-binds to the latched head, and only when the
+//     forge confirms it still contains the approved commit
+//     (tracker.AncestryChecker); any other head consumes the marker;
+//   - cleared by clearReviewState, so a new approval or an escalation drops it.
+//
+// Healing runs (relaunchSession) do not arm it: their result goes back through
+// the CI gate and, with a review wired, gets its own review and approval.
+const reviewApprovalAdvanceKey = "review-approval-advance"
+
+// reviewApprovalAdvanceWindow bounds how long after a loop-driven branch
+// update its new head may first be seen and still inherit the approval.
+const reviewApprovalAdvanceWindow = time.Hour
+
+// reviewTarget renders the PR binding stored in reviewTargetKey.
+func reviewTarget(pr *tracker.PR) string {
+	return fmt.Sprintf("pr=%d sha=%s", pr.Number, pr.HeadSHA)
+}
+
+// parseReviewApproval extracts the PR number and head SHA a reviewApprovedKey
+// value is bound to. ok is false for an unbound approval (one recorded before
+// #1596, or with no dispatch-time target).
+func parseReviewApproval(v string) (pr int, sha string, ok bool) {
+	for _, f := range strings.Fields(v) {
+		switch {
+		case strings.HasPrefix(f, "pr="):
+			pr, _ = strconv.Atoi(strings.TrimPrefix(f, "pr="))
+		case strings.HasPrefix(f, "sha="):
+			sha = strings.TrimPrefix(f, "sha=")
+		}
+	}
+	return pr, sha, pr > 0 && sha != ""
+}
+
+// shortSHA abbreviates a commit SHA for a human-facing message.
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// rebindReviewApproval rewrites the approval's sha= field to sha.
+func rebindReviewApproval(v, sha string) string {
+	fields := strings.Fields(v)
+	for i, f := range fields {
+		if strings.HasPrefix(f, "sha=") {
+			fields[i] = "sha=" + sha
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+// noteLoopAdvancesReviewedHead arms reviewApprovalAdvanceKey after the loop
+// asked the forge to update pr's branch. It only arms when the recorded
+// approval is bound to exactly this PR and head; otherwise there is nothing
+// reviewed to carry forward and the gate's normal rules apply.
+func (r *Runner) noteLoopAdvancesReviewedHead(n int, pr *tracker.PR) {
+	st := r.store(n)
+	v, ok, err := st.Get(reviewApprovedKey)
+	if err != nil || !ok {
+		return
+	}
+	num, sha, bound := parseReviewApproval(v)
+	if !bound || num != pr.Number || sha != pr.HeadSHA {
+		return
+	}
+	if err := st.Set(reviewApprovalAdvanceKey, sha+" "+r.now().UTC().Format(time.RFC3339)); err != nil {
+		slog.Error("record loop-driven head advance failed",
+			"component", "review", "issue", n, "pr", pr.Number, "err", err)
+	}
+}
+
+// approvalAdvance is a parsed reviewApprovalAdvanceKey.
+type approvalAdvance struct {
+	sha   string    // the approved head the update started from
+	armed time.Time // when the loop asked for the update
+	seen  string    // the new head, once a tick within the window saw it
+}
+
+// readApprovalAdvance parses reviewApprovalAdvanceKey. ok is false when the
+// marker is absent or unparseable.
+func readApprovalAdvance(st *meta.Store) (adv approvalAdvance, ok bool) {
+	v, present, err := st.Get(reviewApprovalAdvanceKey)
+	if err != nil || !present {
+		return approvalAdvance{}, false
+	}
+	f := strings.Fields(v)
+	if len(f) != 2 && len(f) != 3 {
+		return approvalAdvance{}, false
+	}
+	t, err := time.Parse(time.RFC3339, f[1])
+	if err != nil {
+		return approvalAdvance{}, false
+	}
+	adv = approvalAdvance{sha: f[0], armed: t}
+	if len(f) == 3 {
+		adv.seen = f[2]
+	}
+	return adv, true
+}
+
+// observeApprovalAdvance runs on every auto-merge tick that resolved the PR,
+// before CI is consulted. While the marker is armed and unlatched it either
+// latches the first different head seen within the window, or drops the marker
+// once the window has passed with the head unchanged (the update never landed)
+// or with a head first seen too late.
+func (r *Runner) observeApprovalAdvance(n int, pr *tracker.PR) {
+	st := r.store(n)
+	adv, ok := readApprovalAdvance(st)
+	if !ok || adv.seen != "" || pr.HeadSHA == "" {
+		return
+	}
+	inWindow := r.now().Sub(adv.armed) <= reviewApprovalAdvanceWindow
+	switch {
+	case pr.HeadSHA == adv.sha && inWindow:
+		return // the update has not landed yet
+	case pr.HeadSHA == adv.sha || !inWindow:
+		_ = st.Delete(reviewApprovalAdvanceKey)
+	default:
+		if err := st.Set(reviewApprovalAdvanceKey, adv.sha+" "+adv.armed.UTC().Format(time.RFC3339)+" "+pr.HeadSHA); err != nil {
+			slog.Error("latch loop-driven head advance failed", "component", "review", "issue", n, "err", err)
+		}
+	}
+}
+
+// isAncestor asks the forge whether ancestor is reachable from head. Any
+// failure, or a tracker without the capability, answers false: the caller
+// then holds the PR for a human, which is the safe side.
+func (r *Runner) isAncestor(ctx context.Context, ancestor, head string) bool {
+	ac, ok := r.Tracker.(tracker.AncestryChecker)
+	if !ok {
+		return false
+	}
+	yes, err := ac.IsAncestor(ctx, ancestor, head)
+	if err != nil {
+		slog.WarnContext(ctx, "cannot check whether the reviewed commit is in the new PR head; holding for a human",
+			"component", "review", "ancestor", shortSHA(ancestor), "head", shortSHA(head), "err", err)
+		return false
+	}
+	return yes
+}
 
 // reviewGateWired reports whether some ReviewsPR prompt in this repo routes into
 // label AND is fed by another prompt — i.e. whether label is supposed to be
@@ -418,20 +599,54 @@ func (r *Runner) reviewGateWired(label string) bool {
 // special case: the `code` prompt's `no-change` route leaves no PR at all (so
 // pollAutoMergeOne never reaches the gate), and a PR that merged while the CI
 // gate waited is handled by the merged-PR branch that returns before it.
-func (r *Runner) reviewGateBlocks(p *config.Prompt, issue forges.Issue) (bool, string, error) {
+//
+// The approval only counts for the PR and head commit it was recorded against
+// (guettli/agentloop#1596). A head produced by the loop's own branch update
+// re-binds it once, within a window and only if it still contains the reviewed
+// commit (reviewApprovalAdvanceKey); any other new commit voids it.
+func (r *Runner) reviewGateBlocks(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) (bool, string, error) {
 	if !r.reviewGateWired(p.OutputLabel) {
 		return false, "", nil
 	}
 	if hasLabel(issue, ReviewBlockedLabel) {
 		return true, "the review lane is parked (" + ReviewBlockedLabel + "), so this PR has not been reviewed", nil
 	}
-	approved, ok, err := r.store(issue.Number).Get(reviewApprovedKey)
+	st := r.store(issue.Number)
+	approved, ok, err := st.Get(reviewApprovedKey)
 	if err != nil {
 		return false, "", err
 	}
 	if !ok || strings.TrimSpace(approved) == "" {
 		return true, "no review approval is recorded for this issue", nil
 	}
+	num, sha, bound := parseReviewApproval(approved)
+	if !bound {
+		return true, "the recorded review approval does not say which PR and commit it covers", nil
+	}
+	if num != pr.Number {
+		return true, fmt.Sprintf("the review approved PR #%d, not this PR", num), nil
+	}
+	if pr.HeadSHA == "" {
+		return true, "the PR's head commit is unknown, so the approval cannot be checked against it", nil
+	}
+	adv, advOK := readApprovalAdvance(st)
+	if sha == pr.HeadSHA {
+		return false, "", nil
+	}
+	// The head moved. The marker is consumed whatever the outcome: it covers
+	// one loop-driven update, not every later push.
+	if advOK {
+		_ = st.Delete(reviewApprovalAdvanceKey)
+	}
+	if !advOK || adv.sha != sha || adv.seen != pr.HeadSHA || !r.isAncestor(ctx, sha, pr.HeadSHA) {
+		return true, fmt.Sprintf("commits were pushed after the reviewed head %s", shortSHA(sha)), nil
+	}
+	if err := st.Set(reviewApprovedKey, rebindReviewApproval(approved, pr.HeadSHA)); err != nil {
+		return false, "", err
+	}
+	slog.InfoContext(ctx, "review approval carried over to the head the loop's branch update produced",
+		"component", "review", "issue", issue.Number, "pr", pr.Number,
+		"from", shortSHA(sha), "to", shortSHA(pr.HeadSHA))
 	return false, "", nil
 }
 

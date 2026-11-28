@@ -236,7 +236,12 @@ func (c *Client) ListOpenPRsConditional(ctx context.Context, prevEtag string) ([
 			Ref string `json:"ref"`
 		} `json:"base"`
 		HTMLURL string `json:"html_url"`
-		Labels  []struct {
+		// User is the PR's author: the loop maps a PR to an issue only when
+		// this login is allowlisted (guettli/agentloop#1596).
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Labels []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
 	}
@@ -255,6 +260,7 @@ func (c *Client) ListOpenPRsConditional(ctx context.Context, prevEtag string) ([
 			Base:    p.Base.Ref,
 			HeadSHA: p.Head.SHA,
 			HTMLURL: p.HTMLURL,
+			Author:  p.User.Login,
 			Labels:  labels,
 		})
 	}

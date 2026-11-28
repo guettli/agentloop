@@ -103,7 +103,7 @@ func (h *apiHandler) TakeOverIssue(w http.ResponseWriter, r *http.Request, loopN
 		return
 	}
 	prNum, _ := readPRMeta(st, "code-pr-number", "code-pr-url")
-	pr, refused := h.takeoverPR(loopName, n, prNum)
+	pr, refused := h.takeoverPR(loopName, repo.Config, n, prNum)
 	if refused != "" {
 		writeJSONErrorCode(w, http.StatusConflict, refused, "no-open-pr")
 		return
@@ -229,7 +229,7 @@ func agentRunPresent(metaDir string) (bool, error) {
 }
 
 // takeoverPR returns the issue's open code PR, or why there is none.
-func (h *apiHandler) takeoverPR(loopName string, n, prNum int) (PRInfo, string) {
+func (h *apiHandler) takeoverPR(loopName string, cfg *config.Config, n, prNum int) (PRInfo, string) {
 	if prNum <= 0 {
 		return PRInfo{}, "the issue has no code PR yet"
 	}
@@ -245,6 +245,9 @@ func (h *apiHandler) takeoverPR(loopName string, n, prNum int) (PRInfo, string) 
 	}
 	if !strings.HasPrefix(pr.HeadBranch, fmt.Sprintf("issue-%d-", n)) {
 		return PRInfo{}, fmt.Sprintf("PR #%d's branch %q is not this issue's agent branch", prNum, pr.HeadBranch)
+	}
+	if why := strangerPR(h.s.cfg.Data.PRLookup, cfg, loopName, prNum); why != "" {
+		return PRInfo{}, why
 	}
 	return pr, ""
 }
