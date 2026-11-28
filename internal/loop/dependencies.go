@@ -208,6 +208,13 @@ func (r *Runner) detectStackCycle(ctx context.Context, self, start int) (bool, e
 		if err != nil {
 			return false, err
 		}
+		// A non-allowlisted author's "Depends on" lines are not trusted
+		// (#1596): a stranger could otherwise claim a cycle and keep an
+		// allowlisted issue from stacking. The loop never works on such an
+		// issue, so its PR can't be stacked on anything and the walk stops.
+		if !r.loginAllowed(issue.Author.Login) {
+			return false, nil
+		}
 		parents := parseDependencies(issue.Body, current)
 		if len(parents) == 0 {
 			return false, nil
