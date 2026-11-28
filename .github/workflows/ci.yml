@@ -27,7 +27,14 @@ jobs:
     # Plan PRs carry the do-not-merge label and only contain the plan markdown
     # (ISSUE-N.md). They are review-only and never merged, so running the full
     # check suite for them is wasted CI minutes. See #273.
-    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+    #
+    # A pull request from a fork never runs here: this runner sits inside the
+    # cluster's network, and fork code must not. Fork PRs get fork-pr.yml on a
+    # GitHub-hosted runner instead (#1012).
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !contains(github.event.pull_request.labels.*.name, 'do-not-merge'))
     name: check
     # Self-hosted ARC runner (k8s scale set `agentloop-arc`, defined in the
     # gitops repo: k8s/helm-values/arc-runner-set-agentloop.yaml). agentloop is

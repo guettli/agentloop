@@ -12,6 +12,9 @@ permissions:
 
 jobs:
   betterleaks:
+    # Self-hosted runner: never for a fork PR (see ci.yml); fork-pr.yml scans
+    # those on a GitHub-hosted runner.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: agentloop-arc
     steps:
       - uses: actions/checkout@v5
