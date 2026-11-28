@@ -50,17 +50,24 @@ add` / `POST /api/v1/repos` (see [API](docs/api.md)); the built-in
 issue and AgentLoop takes it from there. See [Running](docs/running.md)
 for the rest.
 
-AgentLoop is Kubernetes-only: `agentloop daemon` refuses to start
-outside a Pod. See [Deployment](KUBERNETES.md) for the deployment model.
+## Self-hosting
+
+AgentLoop runs in your own Kubernetes cluster. `agentloop daemon` refuses to
+start outside a Pod. A single-node k3s is enough:
+
+1. Edit [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) (tokens in
+   the Secret) and `kubectl apply` it.
+2. Add a repo through the Web UI and authenticate the agent.
+
+[KUBERNETES.md](KUBERNETES.md) has the walkthrough ("Quickstart on k3s") and
+the full deployment model.
 
 ## Contributing
 
-Guidelines for humans and agents are in [AGENTS.md](AGENTS.md). Build,
-test and lint run through [Task](https://taskfile.dev):
+See [CONTRIBUTING.md](CONTRIBUTING.md): no CLA, commits are signed off
+(DCO). Coding guidelines for humans and agents are in [AGENTS.md](AGENTS.md).
+Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
-```
-task check          # gofmt + go vet + golangci-lint + go test
-task build          # build ./...
-```
+## License
 
-Licensed under the terms in [LICENSE](LICENSE).
+[MIT](LICENSE).

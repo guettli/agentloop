@@ -2199,9 +2199,9 @@ observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
 
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
-  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
-  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
-  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
+  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=clickhouse.monitoring.internal \
   --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
   --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
   --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \

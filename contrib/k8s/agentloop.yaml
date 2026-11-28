@@ -17,10 +17,10 @@
 #     edits go through the Web UI. There is no git-sync sidecar and no
 #     `agentloop-loop` ConfigMap.
 #
-# Secrets and tokens are pulled from a single Secret by both leader and worker,
-# so there is no handover step (the worker Pod authenticates directly to the
-# tracker and to the agent CLI; the leader never copies tokens through env or
-# args).
+# The leader loads the whole agentloop-secrets Secret. Workers run as the
+# RBAC-less agentloop-worker ServiceAccount without a token and pick only
+# GITHUB_TOKEN and OTLP_JWT out of that Secret (issue #1541). Leader-only keys
+# never reach a worker.
 ---
 apiVersion: v1
 kind: Namespace
