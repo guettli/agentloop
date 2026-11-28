@@ -394,7 +394,9 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 	}
 
 	session := r.answerSessionName(n)
-	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
+	// The dispatcher puts the issue title into the worker environment
+	// (AGENTLOOP_ISSUE_TITLE), so pass the same withheld copy the prompt uses.
+	info, err := r.dispatch(ctx, issueToAgent(r.answerPromptIssue(surface, issue)), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.acpxFor(ctx, nil, issue),
 		CloneDir:    r.cloneDir(n),
@@ -491,8 +493,8 @@ func buildAnswerPrompt(asker, surface, htmlURL, question string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb,
 		"You have been mentioned by @%s on %s (%s). Read the question below, "+
-			"understand the context (the issue text and the state of this repository "+
-			"are available in your working directory), and produce a single Markdown "+
+			"understand the context (the issue text below and the state of this "+
+			"repository in your working directory), and produce a single Markdown "+
 			"answer suitable for direct posting as a reply comment.\n\n"+
 			"Requirements:\n"+
 			"- Address the asker directly: begin with `@%s`.\n"+
