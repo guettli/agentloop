@@ -286,8 +286,25 @@ func (c *CachedClient) listComments(ctx context.Context, kind string, n int, fet
 // stranger's PR on an "issue-<N>-" branch neither becomes the issue's PR nor
 // hides the real one.
 func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error) {
-	if pr, ok := c.findMirroredPR(prefix, accept); ok {
+	pr, ok, unknownAuthor := c.findMirroredPR(prefix, accept)
+	if ok {
 		return pr, nil
+	}
+	if unknownAuthor {
+		// A row from before schema v8 lacks its author. Fill in every
+		// matching row's author from the TTL-cached open-PR listing — the
+		// stranger's rows too, or they would force a live lookup on every
+		// probe forever — then ask the mirror again.
+		if prs, lerr := c.ListOpenPRs(ctx); lerr == nil {
+			for _, lp := range prs {
+				if strings.HasPrefix(lp.Head, prefix) {
+					_ = c.mirror.BackfillPRAuthor(lp.Number, lp.Author)
+				}
+			}
+			if pr, ok, _ := c.findMirroredPR(prefix, accept); ok {
+				return pr, nil
+			}
+		}
 	}
 	// On GitHub the shared open-PR listing is TTL-cached, conditional
 	// (304-friendly) and now carries the head SHA, so resolve the branch from it
@@ -339,21 +356,27 @@ func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string, 
 //   - an empty author: a row mirrored before schema v8, or by the GraphQL
 //     batch. Unknown is not allowed — the live path learns the login and
 //     backfills it.
-func (c *CachedClient) findMirroredPR(prefix string, accept PRAcceptFunc) (*PR, bool) {
+//
+// unknownAuthor reports that it gave up on an author-less row, which the
+// caller can repair from a listing.
+func (c *CachedClient) findMirroredPR(prefix string, accept PRAcceptFunc) (pr *PR, ok, unknownAuthor bool) {
 	rows, err := c.mirror.ListOpenPRsByBranchPrefix(prefix)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	for _, row := range rows {
-		if row.HeadSHA == "" || row.Author == "" {
-			return nil, false
+		if row.HeadSHA == "" {
+			return nil, false, false
+		}
+		if row.Author == "" {
+			return nil, false, true
 		}
 		pr := PR{Number: row.Number, Head: row.HeadBranch, HeadSHA: row.HeadSHA, HTMLURL: row.HTMLURL, Author: row.Author}
 		if accept.accepts(pr) {
-			return &pr, true
+			return &pr, true, false
 		}
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // mirrorFoundPR records a PR the live path resolved, head SHA and author
@@ -916,8 +939,13 @@ func (c *CachedClient) UpdatePRBranch(ctx context.Context, number int) error {
 	return nil
 }
 
-func (c *CachedClient) MergePR(ctx context.Context, number int, method string) error {
-	if err := c.under.MergePR(ctx, number, method); err != nil {
+func (c *CachedClient) MergePR(ctx context.Context, number int, method, sha string) error {
+	if err := c.under.MergePR(ctx, number, method, sha); err != nil {
+		if errors.Is(err, ErrMergeHeadMoved) {
+			// The mirrored head is stale: refetch before the next decision.
+			_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+			c.invalidateOpenPRs()
+		}
 		return err
 	}
 	_ = c.mirror.SetPRState(number, "merged", true)

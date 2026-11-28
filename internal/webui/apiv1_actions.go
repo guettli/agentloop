@@ -38,7 +38,7 @@ type ForgeActor interface {
 	SetLabels(ctx context.Context, number int, labels []string) error
 	CreateComment(ctx context.Context, number int, body string) error
 	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
-	MergePR(ctx context.Context, number int, method string) error
+	MergePR(ctx context.Context, number int, method, sha string) error
 	CloseIssue(ctx context.Context, number int) error
 	ClosePR(ctx context.Context, number int) error
 	ReopenIssue(ctx context.Context, number int) error
@@ -141,6 +141,24 @@ func (fc *forgeContext) forgeError(action string, err error) string {
 // authorizedLogin reports whether login is allowed to drive actions on the
 // loop. It checks the human usernames allowlist — the same trust boundary the
 // loop applies to actionable feedback authors.
+// strangerPR returns why PR prNum must not be acted on as the issue's code PR,
+// or "" when it may: its mirrored author is known and not on the loop's
+// allowlist (guettli/agentloop#1596). The recorded code-PR number may predate
+// the author check, so the Web UI re-checks rather than trusting it. An
+// unknown author (no mirror, or a row not yet backfilled) is let through: the
+// loop no longer records a stranger's PR, and the human pressing the button
+// sees the PR it links to.
+func strangerPR(lookup func(string, int) (PRInfo, bool), cfg *config.Config, loopName string, prNum int) string {
+	if lookup == nil {
+		return ""
+	}
+	pr, ok := lookup(loopName, prNum)
+	if !ok || pr.Author == "" || cfg.AllowsLogin(pr.Author) {
+		return ""
+	}
+	return fmt.Sprintf("PR #%d was opened by %s, who is not on this loop's allowlist, so it is not this issue's code PR", prNum, pr.Author)
+}
+
 func authorizedLogin(cfg *config.Config, login string) bool {
 	for _, u := range cfg.Usernames {
 		if strings.EqualFold(u, login) {
@@ -399,8 +417,13 @@ func (h *apiHandler) MergeIssuePR(w http.ResponseWriter, r *http.Request, loopNa
 			fmt.Sprintf("issue %d has no known code PR to merge", number))
 		return
 	}
+	if why := strangerPR(h.s.cfg.Data.PRLookup, fc.repo.Config, loopName, view.CodePRNumber); why != "" {
+		writeJSONErrorCode(w, http.StatusConflict, why, "pr-author-not-allowed")
+		return
+	}
 	method := mergeMethodFor(fc.repo, view.Labels)
-	if err := fc.client.MergePR(r.Context(), view.CodePRNumber, method); err != nil {
+	// Unpinned (sha ""): a human pressing Merge merges what the forge shows.
+	if err := fc.client.MergePR(r.Context(), view.CodePRNumber, method, ""); err != nil {
 		writeJSONError(w, http.StatusBadGateway, fc.forgeError("merge PR", err))
 		return
 	}

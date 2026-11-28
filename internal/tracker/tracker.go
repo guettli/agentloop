@@ -341,7 +341,13 @@ type Tracker interface {
 	// "merge" or "rebase"). Implementations forward to the forge's native
 	// merge so branch-protection rules, required checks and squash-commit
 	// conventions are honoured.
-	MergePR(ctx context.Context, number int, method string) error
+	//
+	// A non-empty sha pins the merge to that head commit: the forge refuses
+	// it if the PR head has moved on, and MergePR returns ErrMergeHeadMoved.
+	// The auto-merge flow pins to the commit that was reviewed and CI-checked,
+	// so a commit pushed after the decision is never merged unseen
+	// (guettli/agentloop#1596). An empty sha merges whatever the head is.
+	MergePR(ctx context.Context, number int, method, sha string) error
 
 	// UpdatePRBranch updates the PR's head branch with the latest base
 	// branch (the forge-side "Update branch" button). The auto-merge flow
@@ -1126,12 +1132,8 @@ func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, erro
 // giteaBranchSHA fetches a single branch via the Gitea/Forgejo REST API.
 // Codeberg is Forgejo and shares the same endpoint shape.
 func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://" + c.domain + "/api/v1"
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+		c.giteaAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", fmt.Errorf("build branch request: %w", err)
@@ -1470,7 +1472,15 @@ func (c *Client) githubMergeInfo(ctx context.Context, number int) (Mergeability,
 	return MergeableNo, state, true
 }
 
-func (c *Client) MergePR(ctx context.Context, number int, method string) error {
+func (c *Client) MergePR(ctx context.Context, number int, method, sha string) error {
+	if sha != "" {
+		switch c.forgeType {
+		case forges.GitHub, forges.Gitea, forges.Forgejo:
+			return c.mergePRAtSHA(ctx, number, method, sha)
+		}
+		// Other forges have no pinned merge we drive; fall back to the
+		// unpinned merge (agentloop supports GitHub, Gitea and Forgejo).
+	}
 	return c.forge.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
 		Method: method,
 	})

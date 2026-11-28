@@ -101,6 +101,11 @@ type fakeTracker struct {
 	// prAuthors overrides the author ListOpenPRs reports for a PR number
 	// (default fakePRAuthor).
 	prAuthors map[int]string
+	// liveHeadSHA, when set for a PR, is the forge's actual head: MergePR
+	// refuses a merge pinned to any other SHA with ErrMergeHeadMoved.
+	liveHeadSHA map[int]string
+	// ancestors answers IsAncestor: key "<ancestor>..<head>".
+	ancestors map[string]bool
 
 	// mergedPRsByPrefix maps a branch prefix to the merged PR the next
 	// FindMergedPRByBranchPrefix call should return; nil means "no merged
@@ -350,6 +355,7 @@ type fakePR struct {
 type mergeCall struct {
 	Number int
 	Method string
+	SHA    string
 }
 
 // baseUpdate captures one UpdatePRBase invocation: which PR was retargeted and
@@ -916,16 +922,25 @@ func (f *fakeTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*tra
 	return out, nil
 }
 
-func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
+func (f *fakeTracker) MergePR(_ context.Context, number int, method, sha string) error {
 	if err, ok := f.mergeErr[number]; ok && err != nil {
 		return err
 	}
-	f.merged = append(f.merged, mergeCall{Number: number, Method: method})
+	// liveHeadSHA simulates the forge's real head running ahead of what the
+	// lookups report: a pinned merge of any other SHA is refused.
+	if live, ok := f.liveHeadSHA[number]; ok && sha != "" && sha != live {
+		return fmt.Errorf("fake: %w", tracker.ErrMergeHeadMoved)
+	}
+	f.merged = append(f.merged, mergeCall{Number: number, Method: method, SHA: sha})
 	if d, ok := f.prDetails[number]; ok {
 		d.Merged = true
 		d.State = "merged"
 	}
 	return nil
+}
+
+func (f *fakeTracker) IsAncestor(_ context.Context, ancestor, head string) (bool, error) {
+	return ancestor == head || f.ancestors[ancestor+".."+head], nil
 }
 
 func (f *fakeTracker) UpdatePRBranch(_ context.Context, number int) error {

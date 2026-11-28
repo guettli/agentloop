@@ -174,7 +174,7 @@ func (c *countingTracker) RerunFailedJobs(_ context.Context, runID int64) error 
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
 	return forges.Issue{}, nil
 }
-func (c *countingTracker) MergePR(context.Context, int, string) error           { return nil }
+func (c *countingTracker) MergePR(context.Context, int, string, string) error   { return nil }
 func (c *countingTracker) UpdatePRBranch(context.Context, int) error            { return nil }
 func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
 func (c *countingTracker) ReopenIssue(context.Context, int) error               { return nil }

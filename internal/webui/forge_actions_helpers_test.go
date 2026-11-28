@@ -99,7 +99,7 @@ func (f *fakeForge) CreateIssue(_ context.Context, title, body string, labels []
 	return f.issue, nil
 }
 
-func (f *fakeForge) MergePR(_ context.Context, number int, method string) error {
+func (f *fakeForge) MergePR(_ context.Context, number int, method, _ string) error {
 	if f.mergeErr != nil {
 		return f.mergeErr
 	}

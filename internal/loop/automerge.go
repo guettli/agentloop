@@ -294,7 +294,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// cost of being wrong in the other direction is only that a human merges it.
 	// Placed after the CI and conflict handling above so a PR still gets healed
 	// while it waits — only the merge itself is withheld.
-	if blocked, why, err := r.reviewGateBlocks(p, issue, found); err != nil {
+	if blocked, why, err := r.reviewGateBlocks(ctx, p, issue, found); err != nil {
 		return err
 	} else if blocked {
 		slog.WarnContext(ctx, "auto-merge declined: the pull request has no recorded review approval",
@@ -334,7 +334,18 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return r.setWaitingForReview(ctx, p, detail)
 	}
 
-	if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
+	// Pin the merge to the head this tick decided on — the commit whose CI
+	// is green and that the review gate checked. found.HeadSHA can lag the
+	// forge (mirror / cached listing), so without the pin a commit pushed
+	// after the decision would be merged unseen (#1596). A moved head is not
+	// an error: the next tick re-evaluates against the new head.
+	if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod, found.HeadSHA); err != nil {
+		if errors.Is(err, tracker.ErrMergeHeadMoved) {
+			slog.InfoContext(ctx, "auto-merge skipped: the PR head moved since this tick's decision; re-evaluating next tick",
+				"component", "automerge", "loop", r.Repo.Name, "issue", issue.Number,
+				"pr", detail.Number, "decided_sha", found.HeadSHA)
+			return nil
+		}
 		if tracker.IsMergeRuleViolation(err) {
 			return r.handleMergeRuleViolation(ctx, p, issue, found, detail)
 		}
@@ -716,9 +727,6 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err := st.Set(sessionKey, session); err != nil {
 		return err
 	}
-	// The healing run pushes on the loop's behalf; let a review approval
-	// bound to the head it starts from carry over to what it pushes (#1596).
-	r.noteLoopAdvancesReviewedHead(n, pr)
 	next := count + 1
 	if err := st.Set(spec.counterKey, strconv.Itoa(next)); err != nil {
 		return err

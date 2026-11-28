@@ -37,14 +37,13 @@ func (m *Mirror) UpsertPR(row PRRow) (written bool, err error) {
 		return false, fmt.Errorf("forgemirror: upsert pr %d: %w", row.Number, err)
 	}
 	n, _ := res.RowsAffected()
-	if n == 0 && row.Author != "" {
+	if n == 0 {
 		// The updated_at guard rejected the row, but a PR's author never
 		// changes, so a known login is always safe to fill in. Without this a
 		// row mirrored before schema v8 would stay author-less (and so be
 		// re-resolved live on every lookup) until the PR itself next changed.
-		if _, err := m.db.Exec(`UPDATE prs SET author=? WHERE loop=? AND number=? AND author=''`,
-			row.Author, m.loop, row.Number); err != nil {
-			return false, fmt.Errorf("forgemirror: backfill pr %d author: %w", row.Number, err)
+		if err := m.BackfillPRAuthor(row.Number, row.Author); err != nil {
+			return false, err
 		}
 	}
 	return n > 0, nil
@@ -125,6 +124,20 @@ func (m *Mirror) ListOpenPRsByBranchPrefix(prefix string) ([]PRRow, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// BackfillPRAuthor records author on PR n's row when the row exists and does
+// not know its author yet. A PR's author never changes, so this needs no
+// updated_at guard; it lets a listing that already carries authors fix up rows
+// mirrored before schema v8 without inserting rows for PRs nobody looked up.
+func (m *Mirror) BackfillPRAuthor(n int, author string) error {
+	if author == "" {
+		return nil
+	}
+	if _, err := m.db.Exec(`UPDATE prs SET author=? WHERE loop=? AND number=? AND author=''`, author, m.loop, n); err != nil {
+		return fmt.Errorf("forgemirror: backfill pr %d author: %w", n, err)
+	}
+	return nil
 }
 
 // DeletePR removes the PR and all its associated comments, etags, and dirty queue

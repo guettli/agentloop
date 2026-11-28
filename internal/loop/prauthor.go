@@ -46,6 +46,23 @@ func (r *Runner) allowedOpenPRs(ctx context.Context) ([]tracker.PR, error) {
 	return out, nil
 }
 
+// forgetStrangerCodePR drops the issue's recorded code PR (codePRNumberKey /
+// codePRURLKey) when detail shows it was opened by an account that is not
+// allowlisted, and reports whether it did. Lookups only record accepted PRs
+// now, but a record written before the author check (#1596) may still name a
+// stranger's PR; every reader that acts on the record checks it here. An
+// unknown author (a mirror row not yet backfilled) keeps the record.
+func (r *Runner) forgetStrangerCodePR(n int, detail *tracker.PRDetail) bool {
+	if detail == nil || detail.Author == "" || r.loginAllowed(detail.Author) {
+		return false
+	}
+	st := r.store(n)
+	_ = st.Delete(codePRNumberKey)
+	_ = st.Delete(codePRURLKey)
+	r.noteSkippedPR(tracker.PR{Number: detail.Number, Head: detail.Head, Author: detail.Author})
+	return true
+}
+
 // skippedPRsLogged remembers which (repo, PR, author) skips were already
 // logged. It is package-level because a fresh Runner is built every tick, and
 // the lookups run several times per tick: without it a stranger's open PR would

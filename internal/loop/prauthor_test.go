@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/tracker"
@@ -117,9 +118,9 @@ func TestCIGateMisnamedStrangerPRDoesNotEscalate(t *testing.T) {
 }
 
 // reviewGateCase runs one auto-merge tick on a review-wired repo with the given
-// recorded approval (and optional loop-advance marker) against PR #7 at head
-// abc123, and reports whether it merged.
-func reviewGateCase(t *testing.T, approval, advance string) (*Runner, bool) {
+// recorded approval against PR #7 at head abc123, and reports whether it
+// merged. setup, when non-nil, adjusts the fake and runner before the tick.
+func reviewGateCase(t *testing.T, approval string, setup func(*fakeTracker, *Runner)) (*Runner, *fakeTracker, bool) {
 	t.Helper()
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done", "automerge")
@@ -128,15 +129,21 @@ func reviewGateCase(t *testing.T, approval, advance string) (*Runner, bool) {
 	if err := r.store(1).Set(reviewApprovedKey, approval); err != nil {
 		t.Fatal(err)
 	}
-	if advance != "" {
-		if err := r.store(1).Set(reviewApprovalAdvanceKey, advance); err != nil {
-			t.Fatal(err)
-		}
+	if setup != nil {
+		setup(f, r)
 	}
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	return r, len(f.merged) == 1 && f.merged[0].Number == 7
+	return r, f, len(f.merged) == 1 && f.merged[0].Number == 7
+}
+
+// armAdvance sets the loop-advance marker for sha, armed age ago.
+func armAdvance(t *testing.T, r *Runner, sha string, age time.Duration) {
+	t.Helper()
+	if err := r.store(1).Set(reviewApprovalAdvanceKey, sha+" "+r.now().Add(-age).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The approval is bound to a PR and head: it does not carry over to another PR
@@ -155,19 +162,27 @@ func TestReviewApprovalBoundToPRAndHead(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if _, merged := reviewGateCase(t, c.approval, ""); merged != c.want {
+			_, f, merged := reviewGateCase(t, c.approval, nil)
+			if merged != c.want {
 				t.Errorf("merged = %v, want %v", merged, c.want)
+			}
+			if merged && f.merged[0].SHA != "abc123" {
+				t.Errorf("merge pinned to %q, want abc123", f.merged[0].SHA)
 			}
 		})
 	}
 }
 
-// A head the loop advanced itself (forge-side branch update, healing run)
-// re-binds the approval once instead of holding the PR for a human.
+// A head the loop's own branch update produced re-binds the approval once —
+// only within the window and only when it still contains the reviewed commit.
 func TestReviewApprovalFollowsLoopAdvancedHead(t *testing.T) {
-	r, merged := reviewGateCase(t, "review@2026-10-02T00:00:00Z pr=7 sha=old999", "old999")
+	const approval = "review@2026-10-02T00:00:00Z pr=7 sha=old999"
+	r, _, merged := reviewGateCase(t, approval, func(f *fakeTracker, r *Runner) {
+		f.ancestors = map[string]bool{"old999..abc123": true}
+		armAdvance(t, r, "old999", time.Minute)
+	})
 	if !merged {
-		t.Fatal("a head the loop advanced itself should keep the approval")
+		t.Fatal("a head the loop's branch update produced should keep the approval")
 	}
 	got, _, _ := r.store(1).Get(reviewApprovedKey)
 	if pr, sha, ok := parseReviewApproval(got); !ok || pr != 7 || sha != "abc123" {
@@ -176,9 +191,114 @@ func TestReviewApprovalFollowsLoopAdvancedHead(t *testing.T) {
 	if _, ok, _ := r.store(1).Get(reviewApprovalAdvanceKey); ok {
 		t.Error("the advance marker is single-use and should be cleared")
 	}
-	// A marker for some other head does not launder an unrelated push.
-	if _, merged := reviewGateCase(t, "review@2026-10-02T00:00:00Z pr=7 sha=old999", "other"); merged {
-		t.Error("an advance marker for a different head must not re-bind the approval")
+
+	for name, setup := range map[string]func(*fakeTracker, *Runner){
+		"marker for another head": func(f *fakeTracker, r *Runner) {
+			f.ancestors = map[string]bool{"old999..abc123": true}
+			armAdvance(t, r, "other", time.Minute)
+		},
+		"reviewed commit not in new head": func(_ *fakeTracker, r *Runner) {
+			armAdvance(t, r, "old999", time.Minute)
+		},
+		"marker expired": func(f *fakeTracker, r *Runner) {
+			f.ancestors = map[string]bool{"old999..abc123": true}
+			armAdvance(t, r, "old999", 2*reviewApprovalAdvanceWindow)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, merged := reviewGateCase(t, approval, setup)
+			if merged {
+				t.Fatal("the approval must not follow this head")
+			}
+			if _, ok, _ := r.store(1).Get(reviewApprovalAdvanceKey); ok {
+				t.Error("a head change consumes the marker even when it does not re-bind")
+			}
+		})
+	}
+}
+
+// A marker left armed by a branch update that never moved the head is dropped
+// once it expires, so a later foreign push cannot ride on it.
+func TestReviewApprovalStaleAdvanceMarkerDoesNotLaunderLaterPush(t *testing.T) {
+	const approval = "review@2026-10-02T00:00:00Z pr=7 sha=abc123"
+	r, _, merged := reviewGateCase(t, approval, func(_ *fakeTracker, r *Runner) {
+		armAdvance(t, r, "abc123", 2*reviewApprovalAdvanceWindow)
+	})
+	if !merged {
+		t.Fatal("the unchanged, approved head should merge")
+	}
+	if _, ok, _ := r.store(1).Get(reviewApprovalAdvanceKey); ok {
+		t.Fatal("an expired marker on an unchanged head should be dropped")
+	}
+	// The same expired marker, but someone pushed on top of the reviewed
+	// commit: held for a human even though the new head contains it.
+	_, _, merged = reviewGateCase(t, "review@2026-10-02T00:00:00Z pr=7 sha=old999", func(f *fakeTracker, r *Runner) {
+		f.ancestors = map[string]bool{"old999..abc123": true}
+		armAdvance(t, r, "old999", 2*reviewApprovalAdvanceWindow)
+	})
+	if merged {
+		t.Fatal("a push after an expired loop update must not inherit the approval")
+	}
+}
+
+// A new approval (via clearReviewState) drops a pending advance marker.
+func TestClearReviewStateDropsAdvanceMarker(t *testing.T) {
+	r := newRunner(t, newFake(), "")
+	armAdvance(t, r, "abc", time.Minute)
+	clearReviewState(r.store(1))
+	if _, ok, _ := r.store(1).Get(reviewApprovalAdvanceKey); ok {
+		t.Fatal("clearReviewState must drop the advance marker")
+	}
+}
+
+// The BEHIND flow's forge-side branch update arms the marker for the approved
+// head.
+func TestUpdateBranchBehindArmsApprovalAdvance(t *testing.T) {
+	r, f, merged := reviewGateCase(t, "review@2026-10-02T00:00:00Z pr=7 sha=abc123", func(f *fakeTracker, _ *Runner) {
+		f.prDetails[7].MergeStateStatus = tracker.MergeStateBehind
+	})
+	if merged {
+		t.Fatal("a BEHIND PR is updated, not merged")
+	}
+	if len(f.branchUpdates) != 1 {
+		t.Fatalf("branch updates = %v, want one", f.branchUpdates)
+	}
+	if sha, _, ok := readApprovalAdvance(r.store(1)); !ok || sha != "abc123" {
+		t.Fatalf("branch update did not arm the approval advance (sha=%q ok=%v)", sha, ok)
+	}
+}
+
+// The merge is pinned to the head the tick decided on: when the forge's real
+// head has moved on (the lookups lag), the merge is refused, nothing merges,
+// and the issue is neither escalated nor errored — the next tick re-evaluates.
+func TestAutoMergePinnedToDecidedHead(t *testing.T) {
+	_, f, merged := reviewGateCase(t, "review@2026-10-02T00:00:00Z pr=7 sha=abc123", func(f *fakeTracker, _ *Runner) {
+		f.liveHeadSHA = map[int]string{7: "unreviewed"}
+	})
+	if merged {
+		t.Fatal("an unreviewed newer head must not be merged")
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("a moved head must not escalate: %v", got)
+	}
+}
+
+// A code-PR record from before the author check that names a stranger's PR is
+// dropped instead of driving the CI gate.
+func TestStrangerRecordedCodePRIsForgotten(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prDetails[9] = &tracker.PRDetail{Number: 9, State: "open", Head: "issue-1-evil", Author: "mallory"}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := recordCodePR(r.store(1), 9, "https://fake.example/pr/9"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(codePRNumberKey); ok && v != "" {
+		t.Fatalf("stranger's PR record kept: %q", v)
 	}
 }
 
@@ -194,7 +314,7 @@ func TestNoteLoopAdvancesReviewedHead(t *testing.T) {
 		t.Fatal("a different PR must not arm the re-bind")
 	}
 	r.noteLoopAdvancesReviewedHead(1, &tracker.PR{Number: 7, HeadSHA: "abc"})
-	if v, _, _ := st.Get(reviewApprovalAdvanceKey); v != "abc" {
-		t.Fatalf("advance marker = %q, want abc", v)
+	if sha, _, ok := readApprovalAdvance(st); !ok || sha != "abc" {
+		t.Fatalf("advance marker sha = %q (ok=%v), want abc", sha, ok)
 	}
 }

@@ -4969,6 +4969,11 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		// transient error — retry next tick.
 		return nil
 	}
+	if r.forgetStrangerCodePR(issue.Number, detail) {
+		// A record from before the author check named a stranger's PR; it
+		// was never this issue's PR, so this is the "no PR yet" shape.
+		return r.handleNoCodePRTick(ctx, p, issue)
+	}
 	if detail.Merged || detail.State == "merged" {
 		// The PR was merged out from under the gate (e.g. a human merged it
 		// directly). Advance through the normal CI-pass path rather than
@@ -8146,24 +8151,10 @@ func (r *Runner) lockPath(n int) string {
 }
 
 // loginAllowed reports whether login is on the loop's allowlist (Usernames ∪
-// BotUsernames). Forge logins are case-insensitive, so the match is too —
-// consistent with the Web UI's authorizedLogin (guettli/agentloop#1596). An
-// empty login (the forge did not say who) is never allowed.
+// BotUsernames), case-insensitively — see config.Config.AllowsLogin, which the
+// Web UI uses too.
 func (r *Runner) loginAllowed(login string) bool {
-	if login == "" {
-		return false
-	}
-	for _, u := range r.Repo.Config.Usernames {
-		if strings.EqualFold(login, u) {
-			return true
-		}
-	}
-	for _, u := range r.Repo.Config.BotUsernames {
-		if strings.EqualFold(login, u) {
-			return true
-		}
-	}
-	return false
+	return r.Repo.Config.AllowsLogin(login)
 }
 
 func (r *Runner) authorAllowed(issue forges.Issue) bool {

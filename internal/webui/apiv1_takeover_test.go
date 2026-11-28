@@ -165,6 +165,11 @@ func TestAPIv1TakeoverRefusals(t *testing.T) {
 		{"foreign branch", func(_ *testing.T, s *Server, _ *meta.Store, _ *[]string, _ *fakeWorkspaces) {
 			s.cfg.Data.PRLookup = func(string, int) (PRInfo, bool) { return PRInfo{Number: 9, HeadBranch: "main"}, true }
 		}, http.StatusConflict, "not this issue's agent branch"},
+		{"stranger's PR", func(_ *testing.T, s *Server, _ *meta.Store, _ *[]string, _ *fakeWorkspaces) {
+			s.cfg.Data.PRLookup = func(string, int) (PRInfo, bool) {
+				return PRInfo{Number: 9, HeadBranch: "issue-5-fix", Author: "mallory"}, true
+			}
+		}, http.StatusConflict, "not on this loop's allowlist"},
 		{"pool missing", func(_ *testing.T, _ *Server, _ *meta.Store, _ *[]string, fake *fakeWorkspaces) {
 			fake.err = k8s.ErrWorkspacesNotReady
 		}, http.StatusConflict, "pool"},
