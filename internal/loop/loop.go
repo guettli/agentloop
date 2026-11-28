@@ -1957,7 +1957,7 @@ func (r *Runner) runOnDefaultBranch(run tracker.WorkflowRun) bool {
 // free on a tick that already listed PRs. An error is returned rather than
 // swallowed: the caller must not close the issue on a lookup it could not make.
 func (r *Runner) openLoopFixPRFor(ctx context.Context, issueNum int) (tracker.PR, bool, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return tracker.PR{}, false, fmt.Errorf("list open PRs: %w", err)
 	}
@@ -4460,7 +4460,7 @@ func (r *Runner) openCodePRNote(ctx context.Context, p *config.Prompt, n int) st
 	if p.CIGateLabel == "" || p.ReviewsPR {
 		return ""
 	}
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n))
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n), r.acceptPR)
 	if err != nil {
 		slog.ErrorContext(ctx, "look up the run's PR for an escalation note failed", "component", "loop", "issue", n, "err", err)
 		return ""
@@ -4862,7 +4862,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 		return nil
 	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -5118,7 +5118,7 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 // issue numbers; heads in notCodePRBranchPrefixes are never an agent's code PR.
 // Only called once the prefix lookup has come back empty (issue #1499).
 func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list open PRs for issue #%d: %w", n, err)
 	}
@@ -5719,7 +5719,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	var pr *tracker.PR
 	if !p.UpdateIssueBody {
 		prefix := fmt.Sprintf("issue-%d-", n)
-		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 		if err != nil {
 			return err
 		}
@@ -7068,6 +7068,11 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 				p.Name, err))
 		}
 		promptText += section
+		// Remember exactly what the reviewer is handed: an approval is bound
+		// to this PR and head, not to whatever the branch holds later (#1596).
+		if err := st.Set(reviewTargetKey, reviewTarget(pr)); err != nil {
+			return err
+		}
 		slog.InfoContext(ctx, "dispatching PR review", "component", "review",
 			"issue", n, "pr", pr.Number, "prompt", p.Name, "tool", p.Tool)
 	}
@@ -8140,14 +8145,21 @@ func (r *Runner) lockPath(n int) string {
 	return filepath.Join(r.metaDir(n), lockFile)
 }
 
+// loginAllowed reports whether login is on the loop's allowlist (Usernames ∪
+// BotUsernames). Forge logins are case-insensitive, so the match is too —
+// consistent with the Web UI's authorizedLogin (guettli/agentloop#1596). An
+// empty login (the forge did not say who) is never allowed.
 func (r *Runner) loginAllowed(login string) bool {
+	if login == "" {
+		return false
+	}
 	for _, u := range r.Repo.Config.Usernames {
-		if login == u {
+		if strings.EqualFold(login, u) {
 			return true
 		}
 	}
 	for _, u := range r.Repo.Config.BotUsernames {
-		if login == u {
+		if strings.EqualFold(login, u) {
 			return true
 		}
 	}

@@ -103,7 +103,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return nil
 	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
-	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// cost of being wrong in the other direction is only that a human merges it.
 	// Placed after the CI and conflict handling above so a PR still gets healed
 	// while it waits — only the merge itself is withheld.
-	if blocked, why, err := r.reviewGateBlocks(p, issue); err != nil {
+	if blocked, why, err := r.reviewGateBlocks(p, issue, found); err != nil {
 		return err
 	} else if blocked {
 		slog.WarnContext(ctx, "auto-merge declined: the pull request has no recorded review approval",
@@ -362,6 +362,9 @@ func (r *Runner) updateBranchBehind(ctx context.Context, p *config.Prompt, issue
 	}
 	err := r.Tracker.UpdatePRBranch(ctx, detail.Number)
 	if err == nil {
+		// The forge merged base into the head on the loop's request, so a
+		// review approval bound to the old head carries over (#1596).
+		r.noteLoopAdvancesReviewedHead(issue.Number, found)
 		slog.InfoContext(ctx, "updated PR branch behind base",
 			"component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "pr", detail.Number)
 		note := fmt.Sprintf(
@@ -442,7 +445,7 @@ func (r *Runner) stackedPRParentIsOpen(ctx context.Context, detail *tracker.PRDe
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
-	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base, r.acceptPR)
 	if err != nil {
 		return false, err
 	}
@@ -471,7 +474,7 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
-	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base, r.acceptPR)
 	if err != nil {
 		return false, err
 	}
@@ -539,7 +542,7 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 // returned from GetPR whose Merged flag is false is defensively skipped to
 // tolerate a forge that reports a State=merged filter loosely.
 func (r *Runner) reconcileStrandedMergedPR(ctx context.Context, issue forges.Issue, prefix string) error {
-	merged, err := r.Tracker.FindMergedPRByBranchPrefix(ctx, prefix)
+	merged, err := r.Tracker.FindMergedPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -713,6 +716,9 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err := st.Set(sessionKey, session); err != nil {
 		return err
 	}
+	// The healing run pushes on the loop's behalf; let a review approval
+	// bound to the head it starts from carry over to what it pushes (#1596).
+	r.noteLoopAdvancesReviewedHead(n, pr)
 	next := count + 1
 	if err := st.Set(spec.counterKey, strconv.Itoa(next)); err != nil {
 		return err

@@ -91,13 +91,31 @@ const MergeStateBehind = "BEHIND"
 // on labels (e.g. skip plan PRs while reaping orphan code PRs) without a
 // per-PR GetPR round-trip. FindPRByBranchPrefix leaves it empty — that caller
 // already has the issue-side label state.
+//
+// Author is the login that opened the PR. The loop only maps a PR to an issue
+// when its author is allowlisted (guettli/agentloop#1596), so every source that
+// can carry it does; "" means the source did not say.
 type PR struct {
 	Number  int
 	Head    string
 	Base    string
 	HeadSHA string
 	HTMLURL string
+	Author  string
 	Labels  []string
+}
+
+// PRAcceptFunc decides whether a PR found by its head branch may be treated as
+// the issue's PR. The branch name alone is not proof: anyone can open a fork PR
+// from a branch named "issue-42-x", so the loop passes a predicate that checks
+// the author against its allowlist (guettli/agentloop#1596). The branch-prefix
+// lookups skip a rejected PR and keep scanning, so a stranger's PR cannot hide
+// the real one. A nil PRAcceptFunc accepts every PR.
+type PRAcceptFunc func(PR) bool
+
+// accepts reports whether pr passes f; a nil f accepts everything.
+func (f PRAcceptFunc) accepts(pr PR) bool {
+	return f == nil || f(pr)
 }
 
 // PRDetail carries the per-PR fields the auto-merge flow consults: state,
@@ -125,7 +143,9 @@ type PRDetail struct {
 	Head             string
 	Base             string
 	HTMLURL          string
-	Labels           []string
+	// Author is the login that opened the PR ("" when the forge did not say).
+	Author string
+	Labels []string
 	// UpdatedAt is the forge's last-updated timestamp. The forge mirror needs
 	// it as the monotonic key for UpsertPR: without a real timestamp every PR
 	// reconcile is rejected by the updated_at guard and mergeability never
@@ -199,11 +219,13 @@ type Tracker interface {
 	ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error)
 
 	// FindPRByBranchPrefix returns the first open PR whose head branch
-	// starts with prefix, with HeadSHA resolved. It returns (nil, nil) when
-	// no such PR exists yet (the agent may still be opening it). The prefix
-	// match accommodates the agent's "issue-<N>-<slug>" naming convention,
-	// where only the issue-N- part is known to the caller.
-	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+	// starts with prefix and that accept admits, with HeadSHA resolved. It
+	// returns (nil, nil) when no such PR exists yet (the agent may still be
+	// opening it). The prefix match accommodates the agent's
+	// "issue-<N>-<slug>" naming convention, where only the issue-N- part is
+	// known to the caller. A PR accept rejects is skipped, not a stop: the
+	// scan continues to the next match (see PRAcceptFunc).
+	FindPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error)
 
 	// FindMergedPRByBranchPrefix returns the most recent merged PR whose
 	// head branch started with prefix. HeadSHA is left empty — the head
@@ -212,8 +234,9 @@ type Tracker interface {
 	// not need it. Returns (nil, nil) when no merged PR matches. Used as a
 	// safety net when an issue is still open but its code PR merged
 	// out-of-band and the forge's "Closes #N" auto-close did not fire
-	// (cross-repo linkage, Forgejo/Gitea, edited PR body, ...).
-	FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+	// (cross-repo linkage, Forgejo/Gitea, edited PR body, ...). PRs accept
+	// rejects are skipped, as in FindPRByBranchPrefix.
+	FindMergedPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error)
 
 	// GetCIStatus returns the combined CI conclusion for the head commit sha
 	// on branch: CIStatusSuccess, CIStatusFailure or CIStatusPending. It folds
@@ -956,7 +979,7 @@ func (c *Client) ListIssueComments(ctx context.Context, number int) ([]forges.Co
 // FindPRByBranchPrefix walks open PRs and returns the first one whose head
 // branch starts with prefix. HeadSHA is resolved via Branches().List because
 // the forge's PullRequest abstraction does not carry the head SHA.
-func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error) {
 	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "open",
 	})
@@ -967,17 +990,24 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
+		out := PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			Base:    pr.Base,
+			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
+		}
+		// Filter before resolving the SHA: a rejected PR must not cost a
+		// branch lookup.
+		if !accept.accepts(out) {
+			continue
+		}
 		sha, err := c.branchSHA(ctx, pr.Head)
 		if err != nil {
 			return nil, err
 		}
-		return &PR{
-			Number:  pr.Number,
-			Head:    pr.Head,
-			Base:    pr.Base,
-			HeadSHA: sha,
-			HTMLURL: pr.HTMLURL,
-		}, nil
+		out.HeadSHA = sha
+		return &out, nil
 	}
 	return nil, nil
 }
@@ -988,7 +1018,7 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 // lookup is issued — the safety-net caller (pollAutoMerge, issue #893) only
 // needs the PR number and HTML URL to close the stranded issue and leave a
 // linking comment.
-func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error) {
 	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "merged",
 		Sort:  "updated",
@@ -1001,12 +1031,17 @@ func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) 
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
-		return &PR{
+		out := PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
-		}, nil
+			Author:  pr.Author.Login,
+		}
+		if !accept.accepts(out) {
+			continue
+		}
+		return &out, nil
 	}
 	return nil, nil
 }
@@ -1363,6 +1398,7 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 		Head:             pr.Head,
 		Base:             pr.Base,
 		HTMLURL:          pr.HTMLURL,
+		Author:           pr.Author.Login,
 		Labels:           labels,
 		UpdatedAt:        pr.UpdatedAt,
 	}, nil
@@ -1470,6 +1506,7 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
 			Labels:  labelNames(pr.Labels),
 		})
 	}
@@ -1493,6 +1530,7 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
 			Labels:  labelNames(pr.Labels),
 		})
 	}
