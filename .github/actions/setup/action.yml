@@ -1,0 +1,35 @@
+# Shared toolchain setup for the CI jobs: Go from go.mod, the other tools from
+# mise.toml (the same pins `task check` uses locally), and a Go build cache
+# restored per job. The cache is only written on pushes to main (see the save
+# step in each job), so a PR, a fork's included, can read main's cache but
+# never write one that main would pick up.
+name: setup
+description: Install the toolchain and restore the Go caches
+inputs:
+  cache:
+    description: Cache name; one per job, because each job compiles with different flags
+    required: true
+  tools:
+    description: mise tools to install (space-separated, as named in mise.toml)
+    required: false
+    default: "aqua:go-task/task"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - uses: jdx/mise-action@v5
+      with:
+        install_args: ${{ inputs.tools }}
+    - uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+          ~/.cache/golangci-lint
+        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+        restore-keys: |
+          go-${{ inputs.cache }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+          go-${{ inputs.cache }}-${{ runner.os }}-

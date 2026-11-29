@@ -1,7 +1,11 @@
-# Runs every check through Dagger (.dagger/main.go) so the same pipeline
-# executes locally (`task ci`) and in GitHub Actions. The toolchain image
-# comes from .devcontainer/Dockerfile; tool versions live in
-# .devcontainer/versions.env.
+# PR and main CI as native jobs on GitHub-hosted runners. Each job calls the
+# same Taskfile targets `task check` runs locally, with tools from mise.toml
+# and Go from go.mod (.github/actions/setup). Jobs run in parallel, each on
+# its own runner with its own warm Go cache; the full Dagger pipeline (`task
+# ci`) runs separately in dagger.yml.
+#
+# Fork-safe: no job uses a secret, and caches are written only on pushes to
+# main.
 name: CI
 
 on:
@@ -19,43 +23,160 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=^v(?<version>.+)$
-  DAGGER_VERSION: "1.0.0-beta.27"
+  # Plan PRs carry the do-not-merge label and only contain the plan markdown
+  # (ISSUE-N.md). They are review-only and never merged, so the checks skip
+  # them (#273). The `check` job still reports, so the PR shows a status.
+  SKIP: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'do-not-merge') }}
 
 jobs:
-  check:
-    # Plan PRs carry the do-not-merge label and only contain the plan markdown
-    # (ISSUE-N.md). They are review-only and never merged, so running the full
-    # check suite for them is wasted CI minutes. See #273.
+  lint:
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
-    name: check
-    # GitHub-hosted runner (free once the repo is public). A fork PR must
-    # never reach a self-hosted runner or a secret: this job
-    # uses no secrets, and the Dagger CLI provisions its own engine on the
-    # runner. (The self-hosted `agentloop-arc` scale set and the remote engine
-    # on the private network were retired for the open-source flip, #1012.)
     runs-on: ubuntu-latest
-    # Without this the job inherits GitHub's 6h default, and a `dagger check`
-    # that wedges instead of failing burns six hours.
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-
-      # `args:` (not `call:`) carries the function and its flags through to
-      # the dagger CLI. The action silently ignores unknown inputs, so using
-      # `call:` here produced a no-op `dagger call -m .dagger` that just
-      # listed functions while CI reported success.
-      #
-      # The CLI provisions an engine of its own version, so DAGGER_VERSION
-      # pins both.
-      - name: dagger check
-        uses: dagger/dagger-for-github@v6
+      - uses: ./.github/actions/setup
         with:
-          # Single source of truth for the CLI version: the DAGGER_VERSION env
-          # at the top of this file. Hardcoding the literal here let a bump edit
-          # the env var alone and silently no-op into a CLI/engine mismatch.
-          version: ${{ env.DAGGER_VERSION }}
-          module: .dagger
-          args: check --source=.
+          cache: lint
+          tools: aqua:go-task/task aqua:golangci/golangci-lint aqua:koalaman/shellcheck
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "::error::not gofmt-clean:"; echo "$out"; exit 1; fi
+      - run: task lint
+      - run: task lint-shell
+      - run: task deadcode
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  web:
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: web
+          tools: aqua:go-task/task node aqua:pnpm/pnpm
+      - run: task lint-openapi
+      - run: task svelte-check
+      - run: task generate-check
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  test:
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      # Throwaway server for the rundb tests; same image as withPostgres in
+      # .dagger/main.go. Trust auth, so no credential is in the DSN.
+      postgres:
+        image: docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      AGENTLOOP_TEST_PG_DSN: postgres://postgres@localhost:5432/postgres?sslmode=disable
+      # Fail instead of skipping when the server is missing.
+      AGENTLOOP_REQUIRE_PG: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+          tools: aqua:go-task/task node aqua:pnpm/pnpm
+      # The embed test needs a real Web UI bundle.
+      - run: task build:spa
+      # -race runs every test the plain run does; there is no separate one.
+      - run: task test:race
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  doctor:
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: doctor
+          tools: aqua:go-task/task node aqua:pnpm/pnpm
+      - run: task build:spa
+      - run: task doctor
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  devcontainer:
+    # The repo's dev container is what AgentLoop's own workers build. The
+    # Dagger pipeline builds it implicitly; here it gets its own job, with
+    # layers cached in the GitHub Actions cache.
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .devcontainer
+          push: false
+          cache-from: type=gha,scope=devcontainer
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=devcontainer,mode=max' || '' }}
+
+  # One stable status name for the forge and AgentLoop's merge gate, however
+  # the jobs above are split.
+  check:
+    if: always()
+    needs: [lint, web, test, doctor, devcontainer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: all jobs passed (or were skipped for a plan PR)
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          if [ "$SKIP" = "true" ]; then exit 0; fi
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::a CI job did not succeed ($r)"; exit 1; }
+          done
