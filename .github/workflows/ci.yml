@@ -6,6 +6,9 @@
 #
 # Fork-safe: no job uses a secret, and caches are written only on pushes to
 # main.
+#
+# Not mirrored from the Dagger Check: echo-dummy-secret, which only proves
+# span redaction when spans are exported, and GitHub CI exports none.
 name: CI
 
 on:
@@ -37,7 +40,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - id: setup
+        uses: ./.github/actions/setup
         with:
           cache: lint
           tools: aqua:go-task/task aqua:golangci/golangci-lint aqua:koalaman/shellcheck
@@ -48,14 +52,14 @@ jobs:
       - run: task lint
       - run: task lint-shell
       - run: task deadcode
-      - if: github.event_name == 'push'
-        uses: actions/cache/save@v4
+      - if: github.event_name == 'push' && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
             ~/.cache/golangci-lint
-          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: ${{ steps.setup.outputs.cache-key }}
 
   web:
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
@@ -65,21 +69,22 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - id: setup
+        uses: ./.github/actions/setup
         with:
           cache: web
           tools: aqua:go-task/task node aqua:pnpm/pnpm
       - run: task lint-openapi
       - run: task svelte-check
       - run: task generate-check
-      - if: github.event_name == 'push'
-        uses: actions/cache/save@v4
+      - if: github.event_name == 'push' && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
             ~/.cache/golangci-lint
-          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: ${{ steps.setup.outputs.cache-key }}
 
   test:
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
@@ -104,7 +109,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - id: setup
+        uses: ./.github/actions/setup
         with:
           cache: test
           tools: aqua:go-task/task node aqua:pnpm/pnpm
@@ -112,14 +118,14 @@ jobs:
       - run: task build:spa
       # -race runs every test the plain run does; there is no separate one.
       - run: task test:race
-      - if: github.event_name == 'push'
-        uses: actions/cache/save@v4
+      - if: github.event_name == 'push' && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
             ~/.cache/golangci-lint
-          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: ${{ steps.setup.outputs.cache-key }}
 
   doctor:
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
@@ -129,20 +135,21 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - id: setup
+        uses: ./.github/actions/setup
         with:
           cache: doctor
           tools: aqua:go-task/task node aqua:pnpm/pnpm
       - run: task build:spa
       - run: task doctor
-      - if: github.event_name == 'push'
-        uses: actions/cache/save@v4
+      - if: github.event_name == 'push' && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
             ~/.cache/golangci-lint
-          key: go-${{ github.job }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: ${{ steps.setup.outputs.cache-key }}
 
   devcontainer:
     # The repo's dev container is what AgentLoop's own workers build. The

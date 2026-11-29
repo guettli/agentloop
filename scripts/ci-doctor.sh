@@ -8,7 +8,12 @@
 # CI ships.
 set -euo pipefail
 
-BIN_DIR="${BIN_DIR:-$(mktemp -d)}"
+cleanup=()
+trap 'rm -rf "${cleanup[@]}"' EXIT
+if [ -z "${BIN_DIR:-}" ]; then
+  BIN_DIR="$(mktemp -d)"
+  cleanup+=("$BIN_DIR")
+fi
 
 # Build every package with the binary's flags first; it shares the build cache
 # and covers the other main packages, e.g. cmd/agentloop-client.
@@ -32,6 +37,7 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 # points at an empty dir so the no-shadow check passes while still exercising
 # the code path.
 shadow="$(mktemp -d)"
+cleanup+=("$shadow")
 agentloop doctor \
   --profile ci \
   --host github.com \

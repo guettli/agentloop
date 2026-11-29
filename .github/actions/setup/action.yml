@@ -1,8 +1,9 @@
 # Shared toolchain setup for the CI jobs: Go from go.mod, the other tools from
 # mise.toml (the same pins `task check` uses locally), and a Go build cache
-# restored per job. The cache is only written on pushes to main (see the save
-# step in each job), so a PR, a fork's included, can read main's cache but
-# never write one that main would pick up.
+# restored per job. The cache is written only on pushes to main, once per
+# week (the key's last part), so it can't grow without bound; PRs only read it.
+# (GitHub scopes caches to the branch, so a PR could never write one main
+# reads anyway; the push-only save is about the 10 GB quota.)
 name: setup
 description: Install the toolchain and restore the Go caches
 inputs:
@@ -13,6 +14,13 @@ inputs:
     description: mise tools to install (space-separated, as named in mise.toml)
     required: false
     default: "aqua:go-task/task"
+outputs:
+  cache-key:
+    description: Key to save the Go caches under at the end of the job
+    value: ${{ steps.key.outputs.key }}
+  cache-hit:
+    description: "'true' if the restore hit the exact key, so there is nothing new to save"
+    value: ${{ steps.restore.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -23,13 +31,30 @@ runs:
     - uses: jdx/mise-action@v5
       with:
         install_args: ${{ inputs.tools }}
-    - uses: actions/cache/restore@v4
+        cache_save: ${{ github.event_name == 'push' }}
+    - id: key
+      shell: bash
+      run: echo "key=go-${{ inputs.cache }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v5
       with:
         path: |
           ~/.cache/go-build
           ~/go/pkg/mod
           ~/.cache/golangci-lint
-        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+        key: ${{ steps.key.outputs.key }}
         restore-keys: |
           go-${{ inputs.cache }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
           go-${{ inputs.cache }}-${{ runner.os }}-
+    # proxy.golang.org intermittently drops HTTP/2 streams mid-download
+    # (#742, #827, #828); the next attempt succeeds. Same loop as
+    # goModDownloadWithRetry in .dagger/main.go.
+    - name: go mod download (with retry)
+      shell: bash
+      run: |
+        for attempt in 1 2 3 4 5; do
+          if go mod download; then exit 0; fi
+          [ "$attempt" -eq 5 ] && { echo "go mod download failed after 5 attempts" >&2; exit 1; }
+          echo "go mod download attempt $attempt failed (module proxy flake?); retrying in $((attempt * 5))s" >&2
+          sleep $((attempt * 5))
+        done

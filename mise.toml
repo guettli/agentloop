@@ -19,10 +19,12 @@ go = "1.26"
 # the environment. (The worker image already ships gh via apt; this is for the
 # dev box / devcontainer, which mise provisions.)
 gh = "latest"
-"aqua:go-task/task" = "latest"
+# Same as TASK_VERSION in .devcontainer/versions.env (CI installs it from here).
+"aqua:go-task/task" = "3.53.1"
 "aqua:golangci/golangci-lint" = "2.12.2"
 "aqua:j178/prek" = "latest"
-"aqua:koalaman/shellcheck" = "latest"
+# Pinned so CI (installed from here) does not drift from local runs.
+"aqua:koalaman/shellcheck" = "0.11.0"
 # The SPA build and svelte-check (package.json at the repo root) need these;
 # without them a fresh box has no pnpm on PATH.
 node = "22"
