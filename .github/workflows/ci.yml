@@ -29,63 +29,27 @@ jobs:
     # check suite for them is wasted CI minutes. See #273.
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     name: check
-    # Self-hosted ARC runner (k8s scale set `agentloop-arc`, defined in the
-    # gitops repo: k8s/helm-values/arc-runner-set-agentloop.yaml). agentloop is
-    # a private repo, so GitHub-hosted minutes are metered and CI kept
-    # exhausting the free quota; self-hosted runners consume zero minutes.
-    # The runner has a Docker-in-Docker sidecar, so the docker steps below work
-    # as they did on ubuntu-latest.
-    runs-on: agentloop-arc
-    # Without this the job inherits GitHub's 6h default. A `dagger check` that
-    # wedges instead of failing then burns six hours and holds one of the four
-    # agentloop-arc runner slots the whole time -- which is exactly what
-    # happened on the first runs after the move to self-hosted runners.
+    # GitHub-hosted runner (free once the repo is public). A fork PR must
+    # never reach a self-hosted runner or a secret: this job
+    # uses no secrets, and the Dagger CLI provisions its own engine on the
+    # runner. (The self-hosted `agentloop-arc` scale set and the remote engine
+    # on the private network were retired for the open-source flip, #1012.)
+    runs-on: ubuntu-latest
+    # Without this the job inherits GitHub's 6h default, and a `dagger check`
+    # that wedges instead of failing burns six hours.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-
-      # Mint the OTel trace id for this CI run up front, so the deep-link in
-      # the summary below is known before `dagger check` runs (and is therefore
-      # posted even when the run fails). The TRACEPARENT env var is the W3C
-      # wire format Dagger's exporter reads as the parent context, which is
-      # what makes every span it emits land under this trace id.
-      - name: generate trace id
-        id: traceid
-        run: |
-          TRACE_ID=$(openssl rand -hex 16)
-          SPAN_ID=$(openssl rand -hex 8)
-          echo "TRACE_ID=${TRACE_ID}" >> "$GITHUB_ENV"
-          echo "TRACEPARENT=00-${TRACE_ID}-${SPAN_ID}-01" >> "$GITHUB_ENV"
-
-      # Connect to the remote Dagger engine (SSH tunnel -> tcp://localhost:8080,
-      # exported as DAGGER_ENGINE) instead of letting the CLI
-      # provision an engine locally.
-      #
-      # Letting it provision its own engine inside the Docker-in-Docker sidecar
-      # wedges most of the time on these runners: the engine container comes up
-      # but the CLI's `docker` attach never returns, so `dagger check` sits at
-      # ~0% CPU until the job times out (3 of 4 runs; the engine reports
-      # session-count=0 throughout and the node is idle, so it is not resource
-      # pressure). The root cause is unknown -- this sidesteps it by not
-      # provisioning an engine on the runner at all, which is what sharedinbox
-      # already does on this same scale set.
-      #
-      # It also means no engine image is pulled or cached here any more, which
-      # retires the registry.dagger.io outage workarounds (#474, #462).
-      - name: setup dagger remote engine
-        env:
-          DAGGER_ENGINE_HOST: ${{ secrets.DAGGER_ENGINE_HOST }}
-          DAGGER_SSH_KEY: ${{ secrets.DAGGER_SSH_KEY }}
-        run: scripts/setup_dagger_remote.sh
+        with:
+          persist-credentials: false
 
       # `args:` (not `call:`) carries the function and its flags through to
       # the dagger CLI. The action silently ignores unknown inputs, so using
       # `call:` here produced a no-op `dagger call -m .dagger` that just
       # listed functions while CI reported success.
       #
-      # DAGGER_VERSION must equal the shared engine on tc, pinned in gitops:
-      # k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml. Renovate
-      # bumps it in a "dagger lock-step" PR; merge the gitops one first.
+      # The CLI provisions an engine of its own version, so DAGGER_VERSION
+      # pins both.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         with:
@@ -95,47 +59,3 @@ jobs:
           version: ${{ env.DAGGER_VERSION }}
           module: .dagger
           args: check --source=.
-        env:
-          TRACEPARENT: ${{ env.TRACEPARENT }}
-          # Where the spans go (#1062). Without this the CLI exports nothing
-          # and the trace link posted below is a dead link -- which is what it
-          # was until this was wired.
-          #
-          # Target the in-cluster buffering collector, not tc's gateway
-          # directly: otelhouse lives on tc (gitops k8s/plain/tc/otelhouse) and
-          # is reachable only over the WireGuard tunnel. The collector holds
-          # the tenant JWT, queues to disk and retries, so a tunnel blip during
-          # a CI run costs nothing. The runners are Pods in the same cluster
-          # (ns arc-runners), so the .svc name resolves for them. sharedinbox
-          # CI exports the same way.
-          #
-          # No Authorization header: the collector's OTLP receiver is
-          # unauthenticated by design (it is cluster-internal); the credential
-          # that matters is the JWT the collector presents to the gateway.
-          OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.agentloop.svc.cluster.local:4318
-          OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-          # Commit attribution, so a slow run can be tied to the commit that
-          # made it slow -- the whole point of #1062. Dagger stamps its own
-          # `dagger.io/git.*` attributes already; these are the stable `ci.*`
-          # keys the analysis queries use, and they are set for PR runs too so
-          # a regression is visible before it reaches main (filter on
-          # ci.branch).
-          #
-          # ci.commit is the HEAD commit, not github.sha: on pull_request
-          # github.sha is the ephemeral merge commit, which no analysis can be
-          # keyed on.
-          #
-          # Kept on ONE line on purpose: the value is a comma-separated
-          # W3C-Baggage list, and a YAML folded block would join the lines with
-          # spaces, leaving whitespace inside the list that parsers are not
-          # required to strip.
-          OTEL_RESOURCE_ATTRIBUTES: "ci.repo=${{ github.repository }},ci.commit=${{ github.event.pull_request.head.sha || github.sha }},ci.branch=${{ github.head_ref || github.ref_name }},ci.event=${{ github.event_name }},ci.run_id=${{ github.run_id }},ci.run_attempt=${{ github.run_attempt }},ci.actor=${{ github.actor }}"
-
-      # Always post the viewer link so reviewers can inspect the CI trace,
-      # even when `dagger check` failed and the link is the fastest way to
-      # see why. Spans are exported at the end of the run, so the page can lag
-      # this step by a few seconds.
-      - name: post trace link
-        if: always()
-        run: |
-          echo "[AgentLoop CI Trace](https://agentloop.thomas-guettler.de/ci/${{ env.TRACE_ID }})" >> "$GITHUB_STEP_SUMMARY"

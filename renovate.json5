@@ -120,9 +120,10 @@
       matchUpdateTypes: ["lockFileMaintenance"],
       automerge: true,
     },
-    // Dagger: the CLI must equal the shared engine on tc, which gitops bumps
-    // (its own "dagger lock-step" PR, merged FIRST, restarts the engine). This
-    // PR is never automerged: merge it after the gitops one, then re-run CI.
+    // Dagger: CI provisions an engine of the CLI's version on the hosted
+    // runner, so CI needs no engine bump. A shared engine elsewhere (e.g. the
+    // one `task ci` talks to through DAGGER_ENGINE) must still match, and a
+    // beta bump can break the module, so this PR is never automerged.
     // allowedVersions drops the registry-only -gpu variants, which semver
     // ranks above plain betas. Keep this rule LAST so no later rule overrides
     // it (repoconfig_test.go).
