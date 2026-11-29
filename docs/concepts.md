@@ -28,8 +28,10 @@
   approval covers the PR and head commit it reviewed, not later pushes.
   The agent can still read other comments itself (with `gh` or a
   browser), so every prompt ends with an "Untrusted input" section: it
-  names the allowlist as the only accounts that may give instructions
-  and tells the agent to treat everything else as data. This is defence
+  names the allowlist as the only accounts that may give tasks, and
+  tells the agent that text from anyone else is data. Repo files, CI
+  logs and tool output stay information to act on, but cannot override
+  the prompt. Repo chat also trusts the human in the chat. This is defence
   in depth against prompt injection. The real limit is what the worker's
   credentials allow, see [worker secrets](worker-secrets.md).
 - **Prompt** — a record in the config DB carrying a YAML front-matter

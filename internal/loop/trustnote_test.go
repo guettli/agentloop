@@ -8,7 +8,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 )
 
-// Every run prompt names the allowlist as the only source of instructions
+// Every run prompt names the allowlist as the only source of tasks
 // (issue #1604).
 func TestWriteRunPromptCarriesTrustNote(t *testing.T) {
 	path, err := writeRunPrompt(t.TempDir(), "do it", forges.Issue{Number: 3, Title: "T", Body: "b"}, []string{"guettli", "guettlibot"})

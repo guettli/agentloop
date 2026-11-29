@@ -7036,7 +7036,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	} else {
 		slog.ErrorContext(ctx, "capture snapshot failed", "component", "loop", "issue", n, "err", err)
 	}
-	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue)) + agent.TrustNote(r.Repo.Config.AllowedAuthors())
+	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue))
 	// When this issue is starting stacked on an open parent PR (issue #293),
 	// append the stack advisory so the agent knows to base its branch on the
 	// parent's head and to open its PR against the parent's branch. The
@@ -7113,6 +7113,8 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			chatPendingSeq = seq
 		}
 	}
+	// Last, so it is the final word after every appended section.
+	promptText += agent.TrustNote(r.Repo.Config.AllowedAuthors())
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return err

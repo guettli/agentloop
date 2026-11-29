@@ -172,6 +172,10 @@ func TestChatResumeRestoresInputLabel(t *testing.T) {
 	if !strings.Contains(prompt, "Use postgres.") {
 		t.Fatalf("prompt.md missing human reply text:\n%s", prompt[:min(400, len(prompt))])
 	}
+	// The trust note is the final section, after every appended one (#1604).
+	if i := strings.LastIndex(prompt, "## Untrusted input"); i < strings.LastIndex(prompt, "## Chat context") {
+		t.Fatalf("trust note missing or not last:\n%s", prompt)
+	}
 }
 
 // TestChatDisabledFallsThrough proves that when Chat.Enabled is false the
