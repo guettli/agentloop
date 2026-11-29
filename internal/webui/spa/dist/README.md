@@ -9,7 +9,7 @@ binary embeds and serves at `/` (see [`../embed.go`](../embed.go), which does
 new set of files and churned the diff of every unrelated PR. It is now treated
 as the build artifact it is — produced fresh where it is needed:
 
-- **CI:** `.dagger` builds it (`withSPA`) before the Build/Test/Doctor checks.
+- **CI:** `.dagger` builds it (`withSPA`) before the TestRace/Doctor checks.
 - **Docker image:** the `spa` stage in [`docker/Dockerfile`](../../../../docker/Dockerfile)
   builds it and hands it to the Go build stage.
 - **Locally:** run `task build:spa` (or `pnpm run build:spa`).

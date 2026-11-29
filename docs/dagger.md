@@ -1,9 +1,13 @@
 # Running CI locally with Dagger
 
-The agentloop CI pipeline lives in [`.dagger/main.go`](../.dagger/main.go) as a
-[Dagger](https://dagger.io) Go module. The GitHub Actions workflow
-(`.github/workflows/ci.yml`) and your laptop both run the exact same code in
-the exact same container so a green local run implies a green CI run.
+The full agentloop CI pipeline lives in [`.dagger/main.go`](../.dagger/main.go)
+as a [Dagger](https://dagger.io) Go module; `task ci` runs it in the dev
+container image. On GitHub, PR CI (`.github/workflows/ci.yml`) runs the same
+checks as native parallel jobs calling the Taskfile targets, because a cold
+Dagger engine on a hosted runner took about 20 minutes. The Dagger pipeline
+itself runs on main and weekly (`.github/workflows/dagger.yml`) so it keeps
+working. When you add a check, add it to both: a `Check` step here and a job
+step in `ci.yml`.
 
 ## One-time setup
 

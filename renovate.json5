@@ -92,13 +92,13 @@
       depNameTemplate: "clickhouse/clickhouse-server",
       datasourceTemplate: "docker",
     },
-    // Dagger CLI pin (.github/workflows/ci.yml DAGGER_VERSION). Picked up via
+    // Dagger CLI pin (.github/workflows/dagger.yml DAGGER_VERSION). Picked up via
     // the `# renovate:` comment above it. Betas are git tags, not GitHub
     // releases, hence github-tags; versioning=semver keeps the -beta.N suffix
     // (the regex default, semver-coerced, drops it).
     {
       customType: "regex",
-      fileMatch: ["^\\.github/workflows/ci\\.yml$"],
+      fileMatch: ["^\\.github/workflows/dagger\\.yml$"],
       matchStrings: [
         "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s+versioning=(?<versioning>\\S+)\\s+extractVersion=(?<extractVersion>\\S+)\\s*\\n\\s*[A-Z_]+:\\s*\"(?<currentValue>[^\"]+)\"",
       ],

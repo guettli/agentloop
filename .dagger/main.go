@@ -122,7 +122,7 @@ func (m *Agentloop) golangciLint() *dagger.File {
 // agentloop binary must build it first — otherwise `//go:embed all:dist`
 // embeds only the tracked README.md placeholder and the binary ships no UI.
 //
-// The command is identical across the Build/Test/Doctor call sites, so Dagger's
+// The command is identical across the TestRace/Doctor (and Build/Test) call sites, so Dagger's
 // content-addressed cache runs it once and reuses the layer for the others.
 func (m *Agentloop) withSPA(source *dagger.Directory) *dagger.Container {
 	const script = `
@@ -207,6 +207,7 @@ func (m *Agentloop) Shellcheck(ctx context.Context, source *dagger.Directory) (s
 			"scripts/deadcode.sh",
 			"scripts/ensure-env.sh",
 			"scripts/dump-changelog.sh",
+			"scripts/ci-doctor.sh",
 			"contrib/devcontainer-feature/src/agentloop/install.sh",
 		}).
 		Stdout(ctx)
@@ -317,47 +318,12 @@ func (m *Agentloop) EchoDummySecret(ctx context.Context, source *dagger.Director
 // credential helper fails this step instead of failing production runs — the
 // class of incident described in #604.
 func (m *Agentloop) Doctor(ctx context.Context, source *dagger.Directory) (string, error) {
-	const script = `
-set -eu
-# Build the agentloop binary the doctor will probe. Match the runtime image's
-# install path so /agentloop-bin overrides do not confuse a reader. Building
-# ./... first (same flags, so it shares the build cache) also covers the other
-# main packages, e.g. cmd/agentloop-client; Check has no separate build step.
-CGO_ENABLED=0 go build ./...
-CGO_ENABLED=0 go build -o /usr/local/bin/agentloop ./
-
-# Install acpx from pnpm-lock.yaml so bin.acpx resolves, mirroring the worker
-# image's install step.
-pnpm install --frozen-lockfile
-export PATH="/workspace/node_modules/.bin:$PATH"
-
-# The env.required check asserts XDG_CACHE_HOME is set the way the shipped
-# worker manifest sets it. The devcontainer image does not set it — the
-# runtime one does — so mirror that here.
-export XDG_CACHE_HOME=/root/.cache
-
-# Doctor gets the profile=ci contract: everything worker asserts, but the
-# credential helper accepts an injected marker token so this runs without a
-# real forge secret. Agent CLIs and the basic tools contract (rg/fd/gh/…)
-# live in the worker image, not this CI image; doctor's job here is to guard
-# the agentloop-owned pieces (agentloop, acpx, git, credential helper), so
-# --agent "" and --tool "" disable both bin.agent and bin.tools while every
-# other check still runs. --shadow-root points at an empty dir so the
-# no-shadow check reports pass while still exercising the code path.
-mkdir -p /workspace/ci-shadow-probe
-agentloop doctor \
-  --profile ci \
-  --host github.com \
-  --agent "" \
-  --tool "" \
-  --shadow-root /workspace/ci-shadow-probe \
-  --home /root \
-  --format text
-`
 	// withSPA so the doctor probes the same binary CI ships — one with the Web
-	// UI embedded. Its own pnpm install below is then a cache no-op.
+	// UI embedded. The script is shared with the doctor job in ci.yml.
 	return m.withSPA(source).
-		WithExec([]string{"bash", "-c", script}).
+		WithEnvVariable("BIN_DIR", "/usr/local/bin").
+		WithEnvVariable("XDG_CACHE_HOME", "/root/.cache").
+		WithExec([]string{"bash", "scripts/ci-doctor.sh"}).
 		Stdout(ctx)
 }
 
