@@ -282,9 +282,9 @@ func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string,
 // TestRace runs `go test -race ./...`. Nothing else in the pipeline exercises
 // the race detector, yet the codebase leans heavily on goroutines / errgroup /
 // mutexes / channels (runstore, workers, ci-gate), which is exactly the class
-// of concurrency bug -race catches. It runs as its own Check step so it
-// parallelises with the plain Test rather than serialising after it, and reuses
-// withSPA for the same reason Test does (the embed test needs a real bundle).
+// of concurrency bug -race catches. It is Check's only test step (it runs every
+// test the plain Test runs), and reuses withSPA for the same reason Test does
+// (the embed test needs a real bundle).
 //
 // The golang:*-bookworm base ships gcc with CGO on by default, so -race links
 // cleanly without a Dockerfile change.
@@ -320,7 +320,10 @@ func (m *Agentloop) Doctor(ctx context.Context, source *dagger.Directory) (strin
 	const script = `
 set -eu
 # Build the agentloop binary the doctor will probe. Match the runtime image's
-# install path so /agentloop-bin overrides do not confuse a reader.
+# install path so /agentloop-bin overrides do not confuse a reader. Building
+# ./... first (same flags, so it shares the build cache) also covers the other
+# main packages, e.g. cmd/agentloop-client; Check has no separate build step.
+CGO_ENABLED=0 go build ./...
 CGO_ENABLED=0 go build -o /usr/local/bin/agentloop ./
 
 # Install acpx from pnpm-lock.yaml so bin.acpx resolves, mirroring the worker
@@ -368,16 +371,17 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		name string
 		run  func(context.Context, *dagger.Directory) (string, error)
 	}{
+		// vet, build and the plain test run are callable on their own but not
+		// part of Check: golangci-lint runs govet, test-race runs every test
+		// plain test runs, and doctor builds every package. Each of them was a
+		// full extra compile of the tree on a cold-cache hosted runner.
 		{"fmt", m.Fmt},
-		{"vet", m.Vet},
 		{"lint", m.Lint},
 		{"deadcode", m.Deadcode},
 		{"openapi-lint", m.OpenAPILint},
 		{"shellcheck", m.Shellcheck},
 		{"svelte-check", m.SvelteCheck},
 		{"codegen-drift", m.CodegenDrift},
-		{"build", m.Build},
-		{"test", m.Test},
 		{"test-race", m.TestRace},
 		{"echo-dummy-secret", m.EchoDummySecret},
 		{"doctor", m.Doctor},
