@@ -31,7 +31,12 @@ dagger -m .dagger call openapi-lint  --source=.
 dagger -m .dagger call codegen-drift --source=.
 dagger -m .dagger call build         --source=.
 dagger -m .dagger call test          --source=.
+dagger -m .dagger call test-race     --source=.
 ```
+
+`check` skips `vet`, `build` and `test`: golangci-lint runs govet, `test-race`
+runs the same tests, and `doctor` builds every package. They stay callable for
+a quick local run.
 
 The first call builds the dev container image
 (`.devcontainer/Dockerfile`); subsequent calls hit Dagger's layer cache, and
