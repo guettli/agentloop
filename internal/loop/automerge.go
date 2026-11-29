@@ -731,7 +731,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 		return err
 	}
 	currRun := filepath.Base(runDir)
-	promptPath, err := writeRunPrompt(runDir, spec.body, issue)
+	promptPath, err := writeRunPrompt(runDir, spec.body, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return err
 	}

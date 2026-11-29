@@ -3618,7 +3618,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	currRun := filepath.Base(runDir)
 	resumeBody := "Your previous run did not complete (it was interrupted or hit a transient error). " +
 		"Continue from where you left off — any prior context is still loaded in this session."
-	promptPath, err := writeRunPrompt(runDir, resumeBody, issue)
+	promptPath, err := writeRunPrompt(runDir, resumeBody, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return false, err
 	}
@@ -3738,7 +3738,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		"(or the changes you have already made) needs to be adjusted. If yes, adapt and emit a new " +
 		"final message; if not, re-emit your previous final answer as-is so the run can finish.\n\n" +
 		"Diff between the issue state when you started and now:\n\n" + diff
-	promptPath, err := writeRunPrompt(runDir, body, issue)
+	promptPath, err := writeRunPrompt(runDir, body, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return false, err
 	}
@@ -4249,7 +4249,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		"Your previous run was cut short by the worker timeout (%s) before it finished. "+
 			"Your prior context is still loaded in this session — continue from where you "+
 			"left off and finish the task.", p.Timeout)
-	promptPath, err := writeRunPrompt(newRunDir, resumeBody, issue)
+	promptPath, err := writeRunPrompt(newRunDir, resumeBody, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return err
 	}
@@ -5566,7 +5566,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	currRun := filepath.Base(runDir)
-	promptPath, err := writeRunPrompt(runDir, ciFixBody(pr), issue)
+	promptPath, err := writeRunPrompt(runDir, ciFixBody(pr), issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return err
 	}
@@ -5881,7 +5881,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			body = devHandbackSection(handback) + "\n" + body
 		}
 	}
-	promptPath, err := writeRunPrompt(runDir, body, issue)
+	promptPath, err := writeRunPrompt(runDir, body, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return err
 	}
@@ -7036,7 +7036,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	} else {
 		slog.ErrorContext(ctx, "capture snapshot failed", "component", "loop", "issue", n, "err", err)
 	}
-	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue))
+	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue)) + agent.TrustNote(r.Repo.Config.AllowedAuthors())
 	// When this issue is starting stacked on an open parent PR (issue #293),
 	// append the stack advisory so the agent knows to base its branch on the
 	// parent's head and to open its PR against the parent's branch. The
@@ -7340,8 +7340,11 @@ func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
 // and returns its absolute path. acpx runs with cwd set to the clone, so the
 // prompt path must be absolute — both for argv (the lock Match below uses the
 // same string) and so it resolves outside the clone.
-func writeRunPrompt(runDir, body string, issue forges.Issue) (string, error) {
-	promptText := agent.RenderPrompt(body, issueToAgent(issue))
+//
+// allowed is the loop's allowlist (Config.AllowedAuthors); it is named in the
+// prompt's trust note (agent.TrustNote).
+func writeRunPrompt(runDir, body string, issue forges.Issue, allowed []string) (string, error) {
+	promptText := agent.RenderPrompt(body, issueToAgent(issue)) + agent.TrustNote(allowed)
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return "", err

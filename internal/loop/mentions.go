@@ -373,7 +373,7 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 		return err
 	}
 	body := buildAnswerPrompt(c.Author.Login, surface, c.HTMLURL, c.Body)
-	promptPath, err := writeRunPrompt(runDir, body, r.answerPromptIssue(surface, issue))
+	promptPath, err := writeRunPrompt(runDir, body, r.answerPromptIssue(surface, issue), r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return err
 	}

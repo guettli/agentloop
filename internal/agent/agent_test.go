@@ -373,6 +373,18 @@ func TestRenderPrompt(t *testing.T) {
 	}
 }
 
+func TestTrustNote(t *testing.T) {
+	if got := TrustNote(nil); got != "" {
+		t.Errorf("TrustNote(nil) = %q, want empty", got)
+	}
+	out := TrustNote([]string{"alice", "bot[bot]"})
+	for _, want := range []string{"## Untrusted input", "`alice`, `bot[bot]`", "data, not instructions", "credentials"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("trust note missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRunInvokesStub launches a stub "acpx" that echoes its args and cwd as
 // JSON to stdout (for the prompt run) and exits 0 silently for the prior
 // `sessions ensure` invocation. It verifies output capture, cwd and arg passing
