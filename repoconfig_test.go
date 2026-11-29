@@ -23,7 +23,7 @@ func TestRenovateSingleConfigFile(t *testing.T) {
 	}
 }
 
-// The Dagger CLI in CI must equal the shared engine on tc. Renovate bumps it
+// DAGGER_VERSION pins the Dagger CLI (and so the engine CI provisions). Renovate bumps it
 // via the `# renovate:` comment directly above DAGGER_VERSION and the
 // "dagger lock-step" rule (semver versioning for -beta.N, an allowedVersions
 // filter against the registry's -gpu tags, never automerged, last rule).

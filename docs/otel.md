@@ -4,7 +4,7 @@ AgentLoop is both an OpenTelemetry *producer* and an OpenTelemetry *reader*.
 It emits all three signals — logs, metrics and traces — over OTLP, and it
 reads spans and logs back to render the CI viewer at `/ci/<traceID>`.
 
-In production, the daemon, worker Pods and local CI runners emit OTLP to an
+In production, the daemon and worker Pods emit OTLP to an
 in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
 The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
 logs and traces to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
@@ -232,38 +232,17 @@ whichever your exporter prefers.
 
 ### AgentLoop's own CI
 
-`.github/workflows/ci.yml` is exactly this case, with two differences worth
-knowing (issue #1062).
-
-**It exports to the in-cluster collector, not to the gateway.** The gateway
-lives on `tc` and is reachable only over the WireGuard tunnel, while the CI
-runners are Pods in the same cluster as the daemon — so they post to
-`http://otel-collector.agentloop.svc.cluster.local:4318` and let the
-collector queue to disk, hold the tenant JWT and forward over the tunnel. A
-tunnel blip mid-run therefore costs nothing, and no OTLP credential has to
-exist as a GitHub secret.
-
-**Every run is stamped with `ci.*` resource attributes**, so a run's duration
-can be tied to the commit that produced it:
-
-| Attribute | Value |
-| --- | --- |
-| `ci.repo` | `guettli/agentloop` |
-| `ci.commit` | the **head** commit — on `pull_request`, `github.sha` is the ephemeral merge commit and is useless for attribution |
-| `ci.branch` | the source branch (`github.head_ref` on PRs, `github.ref_name` otherwise) |
-| `ci.event` | `push`, `pull_request`, `workflow_dispatch` |
-| `ci.run_id`, `ci.run_attempt`, `ci.actor` | the GitHub run identity |
-
-Dagger stamps its own `dagger.io/git.*` and `dagger.io/vcs.*` attributes on
-top of these; the `ci.*` set exists because it is stable across whatever
-Dagger decides to emit, and because it is what the per-commit comparison
-queries key on. PR runs are exported too — a regression is more useful seen
-before it reaches `main` than after — so an analysis that means "main only"
-must say `ci.branch = 'main'`.
-
-The workflow mints the trace id itself (`TRACEPARENT`), so the run's summary
-can deep-link to `/ci/<TRACE_ID>` before `dagger check` has produced a single
-span.
+AgentLoop's GitHub CI runs on GitHub-hosted runners and **exports no spans**.
+The runners can't reach the in-cluster collector, and no OTLP credential
+exists as a GitHub secret (#1012). Before the open-source flip it ran on
+self-hosted runners in the cluster and posted a `/ci/<TRACE_ID>` link per run
+(#1062). To trace a run yourself, run `task ci` with the OTLP variables
+from the snippet above, plus a W3C `TRACEPARENT`
+(`00-<32 hex trace id>-<16 hex span id>-01`) so you know the trace id to
+open at `/ci/<traceID>`. The viewer keys
+per-commit comparisons on the `ci.*` resource attributes (`ci.repo`,
+`ci.commit`, `ci.branch`, `ci.event`, `ci.run_id`, `ci.run_attempt`,
+`ci.actor`); set them through `OTEL_RESOURCE_ATTRIBUTES`.
 
 ## Agents can query the production observability stack
 
