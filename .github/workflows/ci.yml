@@ -29,8 +29,8 @@ jobs:
     # check suite for them is wasted CI minutes. See #273.
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     name: check
-    # GitHub-hosted runner. The repo is public, so these minutes are free, and
-    # a fork PR must never reach a self-hosted runner or a secret: this job
+    # GitHub-hosted runner (free once the repo is public). A fork PR must
+    # never reach a self-hosted runner or a secret: this job
     # uses no secrets, and the Dagger CLI provisions its own engine on the
     # runner. (The self-hosted `agentloop-arc` scale set and the remote engine
     # on the private network were retired for the open-source flip, #1012.)
@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       # `args:` (not `call:`) carries the function and its flags through to
       # the dagger CLI. The action silently ignores unknown inputs, so using

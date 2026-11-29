@@ -298,10 +298,9 @@ func (m *Agentloop) TestRace(ctx context.Context, source *dagger.Directory) (str
 // integration-test dummy secret. The daemon's OTLP receiver always rewrites
 // "super-secret-dummy-value-12345" to [REDACTED] before persisting spans /
 // logs, so once this step has run the trace produced by `dagger check` must
-// not contain the raw value anywhere — and the viewer link posted on the PR
-// summary is the place where that contract is most visible.
-//
-// Keep this step in Check so every CI run exercises the redactor end-to-end.
+// not contain the raw value anywhere. GitHub CI exports no spans (hosted
+// runners can't reach the collector), so the contract is exercised end to end
+// only when `task ci` runs with an OTLP endpoint pointing at a daemon.
 func (m *Agentloop) EchoDummySecret(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
 		WithExec([]string{"bash", "-c", "set -x; echo 'super-secret-dummy-value-12345'"}).
@@ -388,7 +387,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 	// cancels the shared context the instant the first step fails, which aborts
 	// every sibling still running and leaves them with empty output. A run that
 	// had both a fmt error and a test failure would then report only one, and a
-	// re-run burns another self-hosted runner slot to surface the second. Here
+	// re-run costs another CI run to surface the second. Here
 	// each step gets the original ctx and runs to completion, so joinResults
 	// reports every failure in one pass; g.Wait() still returns non-nil so the
 	// overall check stays red.
