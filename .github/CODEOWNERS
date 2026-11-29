@@ -1,0 +1,5 @@
+# Changes here can alter what CI runs or what the release workflow publishes.
+# Together with a ruleset on main that requires code-owner review, a PR that
+# touches them needs the owner's approval (#1012).
+/.github/  @guettli
+/scripts/  @guettli
