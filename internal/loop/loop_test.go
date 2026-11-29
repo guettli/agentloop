@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -93,6 +94,18 @@ type fakeTracker struct {
 	// prsByPrefix maps a branch prefix (e.g. "issue-1-") to the PR the next
 	// FindPRByBranchPrefix call should return; nil means "no PR yet".
 	prsByPrefix map[string]*tracker.PR
+	// prsByPrefixCandidates are PRs on the same prefix the lookup tries
+	// before prsByPrefix, so a test can put a stranger's PR ahead of the
+	// allowlisted one (guettli/agentloop#1596).
+	prsByPrefixCandidates map[string][]*tracker.PR
+	// prAuthors overrides the author ListOpenPRs reports for a PR number
+	// (default fakePRAuthor).
+	prAuthors map[int]string
+	// liveHeadSHA, when set for a PR, is the forge's actual head: MergePR
+	// refuses a merge pinned to any other SHA with ErrMergeHeadMoved.
+	liveHeadSHA map[int]string
+	// ancestors answers IsAncestor: key "<ancestor>..<head>".
+	ancestors map[string]bool
 
 	// mergedPRsByPrefix maps a branch prefix to the merged PR the next
 	// FindMergedPRByBranchPrefix call should return; nil means "no merged
@@ -113,6 +126,12 @@ type fakeTracker struct {
 	// ciStatus maps a head SHA to the CI conclusion GetCIStatus should
 	// return. A missing entry is treated as pending.
 	ciStatus map[string]string
+
+	// ciRunning maps a head SHA to whether IsCIRunning reports a workflow
+	// run executing (issue #1574). A missing entry means not running.
+	ciRunning map[string]bool
+	// ciRunningErr, when set, is returned by IsCIRunning.
+	ciRunningErr error
 
 	// prComments maps a PR number to the list of comments on that PR.
 	// Tests populate this to simulate new review feedback.
@@ -336,6 +355,7 @@ type fakePR struct {
 type mergeCall struct {
 	Number int
 	Method string
+	SHA    string
 }
 
 // baseUpdate captures one UpdatePRBase invocation: which PR was retargeted and
@@ -496,16 +516,44 @@ func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges
 	return append([]forges.Comment(nil), f.authoredComments[number]...), nil
 }
 
-func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+// fakePRAuthor is the author the fake reports for a fixture PR that names
+// none: the login newRunner allowlists, so fixtures written before the
+// author check (guettli/agentloop#1596) keep resolving.
+const fakePRAuthor = "guettli"
+
+func withFakeAuthor(pr *tracker.PR) *tracker.PR {
+	if pr == nil || pr.Author != "" {
+		return pr
+	}
+	cp := *pr
+	cp.Author = fakePRAuthor
+	return &cp
+}
+
+// FindPRByBranchPrefix mirrors the real lookup's filtering: candidates are
+// tried in order — prsByPrefixCandidates first (e.g. a stranger's lower-numbered
+// PR), then prsByPrefix — and the first one accept admits wins.
+func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string, accept tracker.PRAcceptFunc) (*tracker.PR, error) {
 	if err, ok := f.prefixErr[prefix]; ok && err != nil {
 		return nil, err
 	}
-	return f.prsByPrefix[prefix], nil
+	candidates := append(append([]*tracker.PR(nil), f.prsByPrefixCandidates[prefix]...), f.prsByPrefix[prefix])
+	for _, pr := range candidates {
+		pr = withFakeAuthor(pr)
+		if pr != nil && (accept == nil || accept(*pr)) {
+			return pr, nil
+		}
+	}
+	return nil, nil
 }
 
-func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string, accept tracker.PRAcceptFunc) (*tracker.PR, error) {
 	f.findMergedPRCalls++
-	return f.mergedPRsByPrefix[prefix], nil
+	pr := withFakeAuthor(f.mergedPRsByPrefix[prefix])
+	if pr != nil && accept != nil && !accept(*pr) {
+		return nil, nil
+	}
+	return pr, nil
 }
 
 func (f *fakeTracker) ListPRReviewFeedback(_ context.Context, prNumber int) ([]tracker.ReviewFeedback, error) {
@@ -607,6 +655,13 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 		return tracker.CIStatusPending, nil
 	}
 	return s, nil
+}
+
+func (f *fakeTracker) IsCIRunning(_ context.Context, _ string, sha string) (bool, error) {
+	if f.ciRunningErr != nil {
+		return false, f.ciRunningErr
+	}
+	return f.ciRunning[sha], nil
 }
 
 func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
@@ -867,16 +922,25 @@ func (f *fakeTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*tra
 	return out, nil
 }
 
-func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
+func (f *fakeTracker) MergePR(_ context.Context, number int, method, sha string) error {
 	if err, ok := f.mergeErr[number]; ok && err != nil {
 		return err
 	}
-	f.merged = append(f.merged, mergeCall{Number: number, Method: method})
+	// liveHeadSHA simulates the forge's real head running ahead of what the
+	// lookups report: a pinned merge of any other SHA is refused.
+	if live, ok := f.liveHeadSHA[number]; ok && sha != "" && sha != live {
+		return fmt.Errorf("fake: %w", tracker.ErrMergeHeadMoved)
+	}
+	f.merged = append(f.merged, mergeCall{Number: number, Method: method, SHA: sha})
 	if d, ok := f.prDetails[number]; ok {
 		d.Merged = true
 		d.State = "merged"
 	}
 	return nil
+}
+
+func (f *fakeTracker) IsAncestor(_ context.Context, ancestor, head string) (bool, error) {
+	return ancestor == head || f.ancestors[ancestor+".."+head], nil
 }
 
 func (f *fakeTracker) UpdatePRBranch(_ context.Context, number int) error {
@@ -949,10 +1013,15 @@ func (f *fakeTracker) ListOpenPRs(_ context.Context) ([]tracker.PR, error) {
 	out := make([]tracker.PR, 0, len(nums))
 	for _, n := range nums {
 		pr := f.prsByNumber[n]
+		author := f.prAuthors[n]
+		if author == "" {
+			author = fakePRAuthor
+		}
 		out = append(out, tracker.PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			HTMLURL: pr.HTMLURL,
+			Author:  author,
 			Labels:  append([]string(nil), pr.Labels...),
 		})
 	}
@@ -1342,6 +1411,35 @@ func TestRunRespectsConcurrency(t *testing.T) {
 	}
 	if got := labelsOf(f, 2); !contains(got, "loop/plan") {
 		t.Fatalf("issue 2 should not start while concurrency is full: %v", got)
+	}
+}
+
+// TestRunPreDispatchFailureHoldsNoSlot verifies that an issue whose start fails
+// before it leaves the input label does not use the Concurrency=1 slot, so the
+// next queued issue still starts. Before the fix one broken issue (a prek.toml
+// repo on an image without prek) stalled the whole konmon loop (issue #1576).
+func TestRunPreDispatchFailureHoldsNoSlot(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	f.add(2, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	// A non-git, non-empty clone dir makes SeedFromCache fail for #1 only.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.cloneDir(1), "junk"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := r.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "issue 1:") {
+		t.Fatalf("Run should report issue 1's start failure, got %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") {
+		t.Fatalf("issue 1 should stay queued at the input label: %v", got)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue 2 should start despite issue 1 failing before dispatch: %v", got)
 	}
 }
 
@@ -3710,6 +3808,132 @@ func TestCIGatePendingWatchdogEscalates(t *testing.T) {
 	}
 	if !strings.Contains(f.comments[1][0], "stayed pending") || !strings.Contains(f.comments[1][0], "PR #7") {
 		t.Fatalf("comment should explain the timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningCIWaits (issue #1574): CI pending past
+// CIPendingTimeout but with a workflow run actively executing is healthy and
+// must not escalate until ciRunningTimeout.
+func TestCIGatePendingWatchdogRunningCIWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// 72 min, as observed in guettli/sharedinbox#1365: past the 30m default,
+	// well within the running-CI limit.
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-72*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("running CI must keep the issue in the gate: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no escalation comment expected while CI runs, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningCIEscalatesAfterLimit (issue #1574): a
+// workflow that keeps running past ciRunningTimeout is treated as hung.
+func TestCIGatePendingWatchdogRunningCIEscalatesAfterLimit(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-ciRunningTimeout-time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("CI running past ciRunningTimeout must escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "has been running for") {
+		t.Fatalf("comment should say CI has been running too long, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogNotRunningEscalates (issue #1574): the tracker can
+// tell, and no workflow is running, so the short deadline applies as before.
+func TestCIGatePendingWatchdogNotRunningEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": false}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-45*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("pending CI with nothing running must escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "stayed pending") {
+		t.Fatalf("expected the not-started message, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningLookupErrorEscalates (issue #1574): when the
+// running check fails, the gate falls back to the old behaviour.
+func TestCIGatePendingWatchdogRunningLookupErrorEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunningErr = errors.New("boom")
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-45*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("lookup error must fall back to escalation: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "stayed pending") {
+		t.Fatalf("expected the not-started message, got %v", f.comments[1])
+	}
+}
+
+// TestCIGatePendingWatchdogRunningUsesLongerPromptTimeout (issue #1574): a
+// prompt timeout above ciRunningTimeout also bounds running CI.
+func TestCIGatePendingWatchdogRunningUsesLongerPromptTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	f.ciRunning = map[string]bool{"abc123": true}
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 8 * time.Hour
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-7*time.Hour).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("running CI within the longer prompt timeout must wait: %v", got)
 	}
 }
 
@@ -8803,5 +9027,42 @@ func TestWatchdogEscalatesWoundDownWorkerThatCannotBeStopped(t *testing.T) {
 	}
 	if !strings.Contains(note, "could not be stopped within") {
 		t.Fatalf("the hung note must say the stop failed, comments = %q", f.comments[1])
+	}
+}
+
+// TestSweepDeadLocks: a lock whose worker is gone and whose issue finish will
+// never visit (closed, deleted, in-process label gone) is removed (#1537);
+// one on an in-process, NeedSupervisor or recent lock is left alone.
+func TestSweepDeadLocks(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed")
+	// 2: deleted (absent from the fake)
+	f.add(3, "guettli", "open")                         // in-process label removed
+	f.add(4, "guettli", "open", "loop/plan-in-process") // finish's job
+	f.add(5, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
+	f.add(6, "guettli", "open") // dead but recent
+	r := newRunner(t, f, "")
+	old := r.now().Add(-deadLockGrace - time.Minute)
+	for n := 1; n <= 6; n++ {
+		if err := lock.Write(r.lockPath(n), lock.Info{PID: 999999999, Match: "gone"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = r.store(n).Set(promptKey, "plan")
+		if n != 6 {
+			if err := os.Chtimes(r.lockPath(n), old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := r.sweepDeadLocks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for n, wantLock := range map[int]bool{1: false, 2: false, 3: false, 4: true, 5: true, 6: true} {
+		if _, ok, _ := lock.Read(r.lockPath(n)); ok != wantLock {
+			t.Errorf("issue %d: lock present=%v, want %v", n, ok, wantLock)
+		}
+	}
+	if v, ok, _ := r.store(1).Get(promptKey); ok {
+		t.Errorf("issue 1: prompt meta kept: %q", v)
 	}
 }

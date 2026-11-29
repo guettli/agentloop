@@ -244,6 +244,11 @@ func (r *Runner) applyParkedQueues(ctx context.Context) error {
 // no longer belongs to a configured prompt.
 func (r *Runner) applyParkedQueueOne(ctx context.Context, issue forges.Issue) error {
 	n := issue.Number
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(n) {
+		return nil
+	}
 	st := r.store(n)
 	queued, ok, err := st.Get(queuedNextLabelKey)
 	if err != nil {

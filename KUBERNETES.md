@@ -48,7 +48,7 @@ bare process did not:
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
 | `repo-data` `PersistentVolumeClaim` | The daemon's only durable store (`ReadWriteOnce`, mounted by the leader Pod alone): per-issue meta, locks, rate-limit state, the config DB and the run output workers stream in over the RunStore. |
 | `agentloop-runstore` `Service` | The `:8090` gRPC endpoint PV-free workers dial to reach the leader's RunStore. |
-| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token) and `RUNSTORE_TOKEN`. The agent CLI's own credentials live on the leader's PVC, **not** here — see "Agent authentication" below. |
+| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the leader's PVC, **not** here — see "Agent authentication" below. |
 | The config DB (`/data/config.db`) | The SQLite store on the same PVC that holds every repo's config, prompts and `acpx-config`. Populate it through the Web UI's **Add repo** flow; the file-based `repo/*/config.yaml` layout was removed in issue #839. See "Delivering the repo config" below. |
 | `Deployment` | `agentloop daemon`, a single Pod (`replicas: 1`, `strategy: Recreate`). |
 
@@ -92,10 +92,11 @@ it, adjust:
 - the image reference (if you build your own),
 - the `storageClassName` on the PVC (any `ReadWriteOnce` class; blank uses the
   cluster default, e.g. `local-path` on k3s),
-- the tokens in the `Secret` — the forge token, the per-tenant `OTLP_JWT` and
-  the `CLICKHOUSE_DSN` (see "Observability" below), and
-- populate the config DB with `agentloop config import <dir>` — see
-  "Delivering the repo config" below.
+- the tokens in the `Secret`: the forge token, plus the optional per-tenant
+  `OTLP_JWT` and `CLICKHOUSE_DSN` (see "Observability" below). Keep the
+  `OTLP_JWT` key even without a telemetry gateway, because the worker
+  PodSpec references it; a placeholder value is fine.
+- add repos through the Web UI — see "Delivering the repo config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
@@ -110,13 +111,12 @@ and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both. The worker Pod gets the
 same env so the `TRACEPARENT` the dispatcher injects actually produces **one**
 trace across the Pod boundary rather than two unrelated ones.
 
-Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
+Read-back (the `/ci/<traceID>` viewer and `/explore`) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
 read-only `agentloop_ro` user. There is no private database: which rows that
 user sees is decided in ClickHouse. Row policies on the tenant resource
-attribute can scope it to its tenant; the reference deployment has none, so the
-CI viewer and `/explore` show every tenant's rows to anyone logged into the Web
-UI. The full picture is in
+attribute can scope it to its tenant; without them, the CI viewer and
+`/explore` show every tenant's rows to anyone logged into the Web UI. The full picture is in
 [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
@@ -130,6 +130,18 @@ the `agentloop-runstore` Service. Two things it needs:
 - `CLICKHOUSE_DSN` in the `Secret` must be real: `daemon` **requires** it and
   exits non-zero at startup when it is empty or cannot be opened (issue #646
   removed the fallback).
+- `AGENTLOOP_PG_DSN` (optional) turns on the run database (agentloop#1516 C2):
+  a Postgres that keeps a durable copy of every run's RunStore files (prompt,
+  acpx-config, output.json, stderr, session snapshot). The files on the volume
+  stay the working copy every reader uses; at startup the daemon restores the
+  ones missing from the volume, so a new Pod on an empty volume continues with
+  them, and once copies the files that predate the database into it. A
+  configured but unreachable database is a startup failure only on a fresh
+  volume (no run trees yet), where the restore is the point; on a volume in use
+  the daemon starts without the copy, logs that at error level, and the next
+  start with the database copies what it wrote meanwhile. The reference
+  deployment points it at a CloudNativePG cluster that archives its WAL to S3
+  (the `uri` key of the operator's `<cluster>-app` Secret).
 - The HTTP port is wired to liveness/readiness probes:
 
   ```yaml
@@ -202,9 +214,9 @@ export KUBECONFIG=~/.kube/agentloop.yaml
 #    pulls ghcr.io/guettli/agentloop:latest from the registry automatically.
 kubectl apply -f contrib/k8s/agentloop.yaml
 
-# 3a. Populate the config DB with `agentloop config import` (see
-#     "Delivering the repo config"). The Deployment CrashLoops with an
-#     empty DB until at least one repo lands.
+# 3a. Open the Web UI and add a repo (see "Delivering the repo config").
+#     The daemon starts with an empty config DB and ticks nothing until
+#     the first repo lands.
 
 # 4. Watch the tick log.
 kubectl -n agentloop logs -f deploy/agentloop
@@ -246,6 +258,64 @@ dispatcher overlays `container[0].command` with `agentloop run-issue …` and
 injects the `AGENTLOOP_ISSUE_*` and `RUNSTORE_*` env vars plus the clone
 flags, while everything else (image, securityContext, envFrom, volumes,
 imagePullSecrets, resource requests) is passed through verbatim.
+
+### RunStore authentication
+
+Every RunStore RPC carries a bearer token, and the server accepts one kind:
+a **Pod-bound ServiceAccount token** with audience `agentloop-runstore`
+(issue #1540). The shared `RUNSTORE_TOKEN` it used to accept is gone; a
+daemon that still has it set logs a warning at startup and ignores it.
+
+- Every PV-free worker gets one: the Job requests it as a projected volume for
+  the Job's whole lifetime, an init container (`runstore-token`) copies it to
+  `/run/agentloop/runstore/token` in a small in-memory `emptyDir`, and the
+  worker reads it from `RUNSTORE_TOKEN_FILE` on every call. The copy is needed
+  because envbuilder fails on read-only mounts, and projected volumes are
+  always read-only. The Job spec itself holds no secret. The leader checks it with a `TokenReview`, looks up the Pod it is bound to,
+  and reads the run from the Pod's `agentloop.io/loop` and `agentloop.io/issue`
+  labels and its `agentloop.io/run-ts` and `agentloop.io/session`
+  annotations, which the dispatcher sets. Such a caller may only:
+  - read its prompt and acpx-config, write its output and stderr, read its
+    output back, and record the agent that finally ran in its acpx-config, all
+    for its own run;
+  - save and restore the session snapshot of its own acpx session;
+  - pull and push the agent credential, unless every worker uses the model
+    proxy (`--model-proxy-worker-url`, #1585).
+
+  It may not stage a prompt, or touch another run, even of the same issue,
+  another session's snapshot, or another issue's or loop's run. Every message
+  of a stream is checked, not only the first. A Pod without the two
+  annotations was dispatched by an older leader; it is limited to its loop and
+  issue, and the leader logs a warning for it.
+  Workers on Liqo virtual nodes get the same token: Liqo requests it from the
+  local API server for the local Pod.
+
+Two consequences of the copy:
+
+- The token is never refreshed, so it is requested for the Job's deadline plus
+  the termination grace and a 30 minute margin. If the API server caps token
+  lifetimes (`--service-account-max-token-expiration`) below the longest run,
+  long runs fail when the token expires. Neither kube-apiserver nor k3s sets a
+  cap by default.
+- The worker binary must be at least as new as the leader. A worker binary
+  from before #1540 ignores `RUNSTORE_TOKEN_FILE`, sends no token, and fails on
+  its first RPC. The shipped job template sets no image, so workers run the
+  leader's image; only a template that pins an older image is affected.
+
+The `TokenReview` needs the leader's ServiceAccount bound to the built-in
+`system:auth-delegator` ClusterRole (`contrib/k8s/agentloop.yaml`,
+`agentloop-auth-delegator`). Without it every worker token is rejected, so no
+worker can reach the RunStore.
+
+Every RunStore request must name exactly one run directory: the loop and the
+run timestamp have to be plain path segments (letters, digits, `.`, `_`, `-`)
+and the issue a positive number. Anything else is refused for every caller,
+so a crafted run timestamp can neither reach another run nor leave the data
+directory.
+
+The leader itself never calls the RunStore: it stages prompts and config and
+reads results directly on its PVC. So no gRPC caller at all may stage a
+prompt (`PutPrompt`).
 
 ### Repo-triggered jobs
 
@@ -327,15 +397,27 @@ For the repo-side story — how a repo declares its toolchain via
 
 ### Auth handover
 
-The leader does not pass tokens through Job env or args (anyone with
-`get jobs` would then read them). Instead both leader and worker pull from
-the same `Secret` via `envFrom`:
+The leader does not pass forge tokens through Job env or args (anyone with
+`get jobs` would then read them). The leader loads `agentloop-secrets` with
+`envFrom`; the worker PodSpec template does **not** (issue #1541). It picks
+the few keys a worker needs out of the same Secret with `secretKeyRef`, so
+everything else in it stays leader-only:
 
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
-  referenced from the leader Deployment **and** from the worker PodSpec
-  template. Rotating is one `kubectl apply`.
-* `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, referenced from the
-  leader Deployment only (workers never touch it). A base64-encoded 32-byte
+  loaded by the leader Deployment and referenced **by key** from the worker
+  PodSpec template. Rotating is one `kubectl apply`.
+* **Never `envFrom: agentloop-secrets` in the worker template.** A worker runs
+  an untrusted agent; `envFrom` would hand it `AGENTLOOP_TOKEN_ENC_KEY`,
+  `AGENTLOOP_WEBHOOK_SECRET`, `CLICKHOUSE_DSN`, any `*_ADMIN_TOKEN` and
+  whatever else the leader's Secret holds. `agentloop doctor --profile worker`
+  (check `isolation.worker`) fails when one of those reaches a worker, or when
+  a ServiceAccount token is mounted.
+* Workers run as their own `agentloop-worker` ServiceAccount with no RBAC, and
+  the dispatcher sets `automountServiceAccountToken: false` on every worker Pod
+  regardless of the template: the leader's `agentloop` ServiceAccount can read
+  Secrets and create Jobs.
+* `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, loaded by the leader
+  Deployment only; workers must not receive it (see above). A base64-encoded 32-byte
   AES-256 key that seals each Web UI user's personal forge token at rest on
   the `repo-data` PVC (see the "Web UI" note in README.md). Generate one
   with `openssl rand -base64 32`. Leaving it unset disables the interactive
@@ -357,7 +439,12 @@ the same `Secret` via `envFrom`:
   leader's `repo-data` PVC, not in a `Secret`: each PV-free worker pulls the
   fleet-global credential (`runstore.CredentialEntries` = `.claude`,
   `.claude.json`) from the leader's RunStore at startup and pushes any in-run
-  refresh back, so every worker uses the same login as the leader. Claude in
+  refresh back, so every worker uses the same login as the leader. The push
+  is restricted to `.claude/.credentials.json` (`runstore.CredentialPushEntries`):
+  the leader drops every other entry and refuses symlinks and hardlinks, so an
+  untrusted worker cannot write anywhere else in the leader's `$HOME`
+  (issue #1542). `.claude.json` and the setup-token file flow leader → worker
+  only. A worker on the model proxy (#1585) pulls and pushes none of this. Claude in
   particular uses an OAuth token the CLI refreshes in place, which a static
   `Secret` value cannot represent. **Gemini is different**: it authenticates
   from a `GEMINI_API_KEY` env var delivered by the `agentloop-worker-env`
@@ -388,7 +475,7 @@ Trade-offs vs the token path:
 | Least-privilege scope    | Fine-grained PAT can be repo-scoped                       | Per-repo by construction (write access is a checkbox at upload)       |
 | Multi-repo support       | One token covers many repos                               | One key per repo — fleet with N repos needs N keys and N mounts       |
 | Rotation                 | `kubectl apply` the new Secret; agentloop picks it up     | Generate new key, upload, remove old; no expiry to force cadence      |
-| Delivery                 | env var via `envFrom.secretRef`                           | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
+| Delivery                 | env var via `secretKeyRef` (one key, not the whole Secret) | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
 | Host-key verification    | N/A (TLS w/ system CA bundle)                             | Preseed `known_hosts` from a ConfigMap                                |
 | Coupling to agentloop    | git push calls back into `agentloop git-credential`       | git shells out to `ssh` directly — agentloop is not in the auth path  |
 | Blast radius on leak     | Fleet-wide token → every repo it can reach                | One repo                                                              |
@@ -477,17 +564,16 @@ ConfigMap — is often private, in which case the kubelet returns
 Pod.
 
 Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
-or the registry's equivalent read-only role. If any repo runs in devcontainer
-mode (`devcontainer: true`), the same `ghcr-pull` token is reused as
-envbuilder's push/pull credential for the devcontainer layer cache
-(`ghcr.io/guettlibot/agentloop-devcontainer-cache`), so extend the PAT with
-`write:packages` — a fresh, pull-only token would let the build read the cache
-but fail to push new layers. The cache repo's **namespace must belong to the
-token's own account**: GHCR only lets an account create packages under its own
-namespace, so a `guettlibot` token cannot push to `ghcr.io/guettli/…` (it fails
-`DENIED: create_package`, even with `write:packages`). Keep the cache repo under
-the same account as the `ghcr-pull` token. See **Devcontainer layer cache**
-below.
+or the registry's equivalent read-only role. If you enable the devcontainer
+layer cache (`--envbuilder-cache-repo`) and set no `--envbuilder-cache-secret`,
+the same `ghcr-pull` token is reused as envbuilder's push/pull credential for
+the cache repo, so extend the PAT with `write:packages` — a pull-only token
+would let the build read the cache but fail to push new layers. The cache
+repo's **namespace must belong to the token's own account**: GHCR only lets an
+account create packages under its own namespace, so a token of account `alice`
+cannot push to `ghcr.io/bob/…` (it fails `DENIED: create_package`, even with
+`write:packages`). Without a cache repo the token stays read-only. See
+**Devcontainer layer cache** below.
 
 ```bash
 kubectl -n agentloop create secret docker-registry ghcr-pull \
@@ -503,7 +589,7 @@ Then attach it at one of two scopes:
   worker Pods — the leader image stays unaffected:
 
   ```jsonc
-  "serviceAccountName": "agentloop",
+  "serviceAccountName": "agentloop-worker",
   "imagePullSecrets": [{ "name": "ghcr-pull" }],
   "containers": [ /* ... */ ]
   ```
@@ -512,9 +598,10 @@ Then attach it at one of two scopes:
   `internal/k8s/dispatcher.go`), so the field is forwarded onto every Job it
   creates without further code changes.
 
-* **ServiceAccount** (cluster-wide). Add `imagePullSecrets` to the `agentloop`
-  ServiceAccount instead. Kubernetes then propagates the field onto every Pod
-  the SA backs, which covers both the daemon Deployment and the worker
+* **ServiceAccount**. Add `imagePullSecrets` to the ServiceAccounts instead.
+  Kubernetes then propagates the field onto every Pod the SA backs. The
+  daemon runs as `agentloop` and the workers as `agentloop-worker` (issue
+  #1541), so set it on **both** to cover the daemon Deployment and the worker
   Jobs:
 
   ```yaml
@@ -522,6 +609,14 @@ Then attach it at one of two scopes:
   kind: ServiceAccount
   metadata:
     name: agentloop
+    namespace: agentloop
+  imagePullSecrets:
+    - name: ghcr-pull
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: agentloop-worker
     namespace: agentloop
   imagePullSecrets:
     - name: ghcr-pull
@@ -556,6 +651,18 @@ attach points as commented-out fields; uncomment the one you want.
   Before issue #1327 the watchdog compared against the bare `timeout` while the
   deadline carried these margins, so on a devcontainer repo it escalated
   healthy runs to `NeedSupervisor` minutes before their own wind-down.
+* **No background commands for Claude.** A `claude` run gets
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`. Its Bash timeouts are sized to the
+  run's budget: `BASH_MAX_TIMEOUT_MS` is half of it, and
+  `BASH_DEFAULT_TIMEOUT_MS` is 10 minutes or that half, whichever is lower.
+  A command that never ends on its own therefore still stops with time left.
+  The config's `env` or the worker's environment can set any of these
+  instead. By default Claude Code moves a command that hits its
+  2-minute timeout to the background. A one-prompt run that then ends its turn
+  "waiting" for that command ends the run, and the command dies with the Pod.
+  sharedinbox#1348 lost a commit that way, because its pre-commit hook ran a
+  long check. With these settings, a command that times out stops, and the
+  agent sees the result in the same turn.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
@@ -565,20 +672,25 @@ attach points as commented-out fields; uncomment the one you want.
 
 Repos in devcontainer mode (`devcontainer: true`) build their image inside the
 worker with `coder/envbuilder`. Without a cache every run rebuilds from scratch
-(~8 min observed), so the dispatcher points envbuilder at a shared registry
-cache: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
-`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The default cache repo is
-`ghcr.io/guettlibot/agentloop-devcontainer-cache`; the cache key is
-content-addressed over the `.devcontainer` definition, so unchanged devcontainers
-reuse layers and differing ones never collide across source repos.
+(~8 min observed). The cache is **off by default**: there is no default cache
+repo. To enable it, set `--envbuilder-cache-repo` to a registry repo
+(`host/path`, no tag) you own and can push to. The dispatcher then points
+envbuilder at it: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
+`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The cache key is
+content-addressed over the `.devcontainer` definition, so unchanged
+devcontainers reuse layers and differing ones never collide across source
+repos. Use a repo only you can write to: every devcontainer worker runs the
+layers it pulls from there.
 
-* **Auth.** Push/pull reuses the `ghcr-pull` credential (above), fed to
-  envbuilder via `DOCKER_CONFIG` on the writable `/data` volume rather than a
-  read-only Secret mount (which envbuilder's temp-remount of `/` breaks on,
-  issue \#1187). The token must carry `write:packages` on the cache repo.
-* **Forcing a fresh build.** Bump/change the cache-repo ref
-  (`JobDispatcher.EnvbuilderCacheRepo`, default `DefaultEnvbuilderCacheRepo` in
-  `internal/k8s/dispatcher.go`); clearing it disables the cache cluster-wide.
+* **Auth.** Push/pull uses the `--envbuilder-cache-secret` dockerconfigjson
+  Secret (default `ghcr-pull`, above), fed to envbuilder via `DOCKER_CONFIG` on
+  the writable `/data` volume rather than a read-only Secret mount (which
+  envbuilder's temp-remount of `/` breaks on, issue \#1187). The token must be
+  able to push to the cache repo. A failed push fails the run
+  (`ENVBUILDER_EXIT_ON_PUSH_FAILURE`). Without a cache repo no credential is
+  handed to the worker.
+* **Forcing a fresh build.** Change the `--envbuilder-cache-repo` ref; leaving
+  it empty disables the cache cluster-wide.
 
 ### Wind-down and environment-snapshot resume
 
@@ -728,8 +840,8 @@ three that bite most often:
 * **Agent runs but is unauthenticated.** A PV-free worker seeds `$HOME`
   (e.g. `/home/agentloop/.claude` for Claude) from the leader's fleet-global
   credential over the RunStore at startup. If that credential is missing — the
-  leader itself is signed out, or `RUNSTORE_ENDPOINT`/`RUNSTORE_TOKEN` are wrong
-  so the worker cannot reach the RunStore — the agent starts cleanly but acts as
+  leader itself is signed out, or the worker cannot reach the RunStore
+  (`RUNSTORE_ENDPOINT` is wrong, or the leader logs `rejected worker token`) — the agent starts cleanly but acts as
   an anonymous user. Confirm the leader is signed in with the "Inspecting which
   account is logged in" one-liner under "Agent authentication" below; every
   worker inherits that account.
@@ -744,6 +856,21 @@ Pods, from the same Job-template ConfigMap, images, devcontainer setting and
 the loop's `-env` / `-files` Secrets. A developer workspace claimed from it
 therefore runs in the same environment as the agents working on that repo's
 issues (#1516).
+
+Each template is owned by the daemon's own Deployment, named by
+`--workspace-owner-deployment` (env `AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT`,
+required with `--workspace-templates`), and each loop's `SandboxWarmPool` by
+its template. Uninstalling agentloop therefore garbage-collects both, and tools
+that look for unmanaged objects (konmon, korphan) see them as managed (#1553).
+The daemon reads the Deployment's UID at start and does not start if it
+cannot; grant `get` on it in the daemon's Role:
+
+```yaml
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  resourceNames: ["agentloop"]
+  verbs: ["get"]
+```
 
 The workspace Pod differs from a worker Pod in exactly these fields, and a test
 (`TestWorkspacePodDiffersFromWorkerOnlyAsIntended`) enforces that list:
@@ -801,8 +928,29 @@ Limits of this first step:
 
 - **No checkout in plain mode.** `/data/workspace` exists but is empty, and
   a workspace cannot pick a branch.
-- **Public repos only in devcontainer mode.** The `clone-repo` init container
-  has no RunStore token, so its credential helper cannot authenticate.
+- **Private repos clone through the daemon.** The `clone-repo` init container
+  has no RunStore token and none of the agents' forge tokens (it gets only
+  the workspace's own `-env` Secrets). A workspace created through the
+  API therefore clones through the daemon's read-only git proxy (#1516 B3):
+  the claim gives `clone-repo` `AGENTLOOP_WORKSPACE_GIT_URL`
+  (`https://<agentloop>/workspace-git/<repo>`) and
+  `AGENTLOOP_WORKSPACE_GIT_TOKEN` (the host is the daemon's first `https://`
+  entry in `--origins`; without one there is no proxy). The token is an HMAC (derived from
+  `AGENTLOOP_TOKEN_ENC_KEY`) over the repo name and an expiry one hour ahead;
+  it lets the Pod fetch that one repo and nothing else. The proxy forwards
+  only git's two fetch requests (`info/refs?service=git-upload-pack`,
+  `git-upload-pack`) to the repo's forge URL with the daemon's forge token,
+  which never leaves the daemon; pushes get 404. After the clone, `origin`
+  points at the forge again: the developer pushes with their own credentials
+  (VS Code Remote-SSH forwards git credentials; with plain ssh use
+  `ForwardAgent` and switch `origin` to the SSH URL). Forge redirects and
+  401/403 answers become 502, so git neither follows the forge nor prompts.
+  The token stays in the claim and the Pod spec until the workspace is
+  deleted, but expires after the hour; a Pod recreated later (node drain)
+  falls back to the direct clone, which works for public repos only. Without
+  `AGENTLOOP_TOKEN_ENC_KEY` there is no proxy, and only public repos clone.
+  Every user of the web UI can create workspaces, so every user can read
+  every managed repo this way.
 - **Template init containers run without the template's Secrets.** An init
   container that needs them, like the `doctor` check in
   `contrib/k8s/agentloop.yaml`, fails in a workspace, and the workspace does
@@ -826,7 +974,10 @@ template is written once more.
 Requirements: the agent-sandbox CRDs in the daemon's cluster, and RBAC in its
 namespace for `extensions.agents.x-k8s.io` `sandboxtemplates` (get, create,
 update), `sandboxwarmpools` (get, create, update) and `sandboxclaims` (get,
-list, create, delete).
+list, create, delete, patch: `agentloop.io/last-active` for the idle timer),
+and for `agents.x-k8s.io` `sandboxes` (get, patch: pause and resume, #1551),
+and for `apps` `deployments` (get, on the daemon's own Deployment: the
+templates' owner, #1553).
 
 #### Workspaces in the web UI and API
 
@@ -862,6 +1013,186 @@ owner. Listing and deleting only ever touch claims with agentloop's labels.
   the details are in the daemon log. 503 means workspaces are not enabled.
 - Any signed-in user may create and stop workspaces; an API token needs the
   `act` scope (listing: `read`).
+
+- **State survives the Pod (#1551).** The workspace template turns the
+  worker template's `emptyDir` volume `data` into a `volumeClaimTemplate`:
+  each workspace Sandbox gets its own PVC `data-<workspace>`, owned by the
+  Sandbox and deleted with it, i.e. with the workspace. `/data` holds the
+  checkout (`/data/workspace`) and, as the worker template sets
+  `HOME=/data/home`, the home with the sshd host key, shell history and
+  `~/.ssh`. `bin`, `cache` and the `home` volume (mounted at
+  `/home/agentloop`, not `$HOME`) stay `emptyDir`. A new Pod of the same
+  workspace (an eviction, which `failedPodPolicy: Recreate` now replaces,
+  also with `--workspace-ephemeral`; or a later suspend/resume) finds all of
+  it again: `clone-repo` writes `.git/agentloop-workspace-cloned` after a
+  complete clone and skips cloning when it is there, so it never removes a
+  checkout (a clone killed halfway has no marker and is redone). Flags:
+  `--workspace-storage-class` (default: the cluster's default class; on the
+  guettli fleet `liqo`, required for Pods on Liqo virtual nodes, which the
+  template prefers), `--workspace-data-size` (10Gi, checked at start),
+  `--workspace-ephemeral` (back to `emptyDir`). A PV binds the workspace to
+  the node it first ran on. Workspaces created before this keep their
+  `emptyDir`; the template's `volumeClaimTemplatesPolicy` stays
+  `Disallowed`, which only concerns templates a claim adds.
+
+- **Pause and resume (#1551).** *Pause* (`POST …/workspaces/<ws>/suspend`)
+  sets the workspace's Sandbox to `operatingMode: Suspended`: agent-sandbox
+  deletes the Pod and keeps the PVC; the claim then reports
+  `Ready=False SandboxSuspended`, shown as *paused*. Only workspaces with a
+  PVC are paused (409 otherwise). *Resume* (`…/resume`) patches the owner's
+  current SSH keys and a fresh clone token into the Sandbox's Pod template
+  (its env is otherwise frozen at creation, so a removed key would work
+  again) and sets it `Running`: a new Pod on the PVC's node, usually ready
+  within seconds. Connecting through the tunnel resumes a paused workspace
+  by itself (owner only; 409 `workspace-starting`), and `agentloop
+  ssh-proxy` retries for up to 3 minutes, printing *workspace is starting*;
+  VS Code needs `remote.SSH.connectTimeout` 180 for that. The daemon needs
+  `get`/`patch` on `sandboxes.agents.x-k8s.io`.
+- **Idle timer (#1551).** Every minute the daemon pauses a ready workspace
+  with no open SSH tunnel whose last activity is older than
+  `--workspace-idle-timeout` (default 2h; 0 never pauses). Activity is the
+  daemon's count of open tunnels plus the time the last one closed, written
+  to the claim as `agentloop.io/last-active` so a restart does not reset it;
+  after a restart nothing is paused before a full timeout has passed. An
+  open tunnel counts however quiet it is (a VS Code window left open keeps
+  its workspace running); the daemon pings each tunnel every 30 s and ends
+  one whose client stops answering (a laptop gone to sleep). The decision
+  and the start of a new tunnel share a lock, so a connect never lands on a
+  workspace being paused; it finds it paused and resumes it. Workspaces
+  without a PVC are never paused.
+
+#### SSH into a workspace
+
+`ssh` reaches a workspace through the daemon over HTTPS (#1516, B2); there is
+no SSH port on the cluster's edge and no gateway service:
+
+```
+ssh ─ProxyCommand: agentloop ssh-proxy─▶ wss://<daemon>/api/v1/repos/<repo>/workspaces/<ws>/ssh
+    ─▶ daemon (token, owner) ─TCP─▶ <workspace Pod IP>:2222 (sshd)
+```
+
+- **Keys.** Users store public keys in the Workspaces tab (`/api/v1/ssh-keys`;
+  files under `<webui dir>/ssh-keys/`). A new workspace gets its owner's keys:
+  the claim sets `AGENTLOOP_SSHD_AUTHORIZED_KEYS` on the template's first
+  container, and `agentloop-sshd` writes them to
+  `$HOME/.agentloop-sshd/authorized_keys`, next to `$HOME/.ssh/authorized_keys`.
+  A running workspace keeps the keys it started with.
+- **Tunnel.** The endpoint upgrades to a WebSocket and copies bytes to the Pod's
+  sshd. SSH runs end to end between the client and that sshd; the daemon sees
+  only ciphertext. It takes only a bearer token with the `ssh` (or `act`) scope
+  of the workspace's owner; browser cookies are refused. The daemon dials the
+  Pod IP directly, so it needs network access to the nodes the workspaces run
+  on (on the guettli fleet the Liqo node p16 is reachable from vps).
+- **Login name.** sshd without root only lets its own user log in. The
+  launcher adds `agentloop-user=<login>` to the version banner
+  (`VersionAddendum`); the daemon reads it once per Pod and the Web UI puts it
+  into the ssh target and link it shows for each ready workspace, or into the
+  per-workspace block for repo names that do not fit a host alias:
+
+  ```
+  Host ws-acme-1a2b3c
+    User vscode
+    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com acme ws-acme-1a2b3c
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile ~/.ssh/known_hosts_agentloop
+    ServerAliveInterval 30
+  ```
+- **One block per daemon (B4, #1546).** With `--host-alias %n` the proxy
+  reads repo and workspace from the host alias `<prefix>--<repo>--<ws>`
+  (`%n` is the host as given to ssh; workspace names never contain `--`, so
+  the repo is everything up to the last `--`). One wildcard block per daemon
+  then covers every workspace, including ones created later; *SSH access*
+  and `agentloop login` show it:
+
+  ```
+  Host agentloop.example.com--*
+    ProxyCommand agentloop ssh-proxy --server https://agentloop.example.com --alias-prefix agentloop.example.com --host-alias %n
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile ~/.ssh/known_hosts_agentloop
+    ServerAliveInterval 30
+  ```
+
+  A workspace's *Connect* button then shows `ssh <login>@<prefix>--<repo>--<ws>`
+  and an *Open in VS Code* link,
+  `vscode://vscode-remote/ssh-remote+<login>@<prefix>--<repo>--<ws>/data/workspace`,
+  which Microsoft's Remote-SSH opens without any per-workspace config. The
+  link only names a host; it carries no token and changes no file.
+  - **Prefix.** By default the host of the daemon's public origin (the first
+    https `--origins` entry), lowercase, with a non-default port as
+    `-<port>` (`localhost-8080`), so several daemons get distinct prefixes
+    without configuration. `--ssh-alias-prefix` (`AGENTLOOP_SSH_ALIAS_PREFIX`)
+    sets a shorter one (`acme`); long aliases can push a `ControlPath` with
+    `%h` past the 104-byte socket limit. Allowed: `a-z 0-9 . -`, no `--`
+    (else prefix `acme` would be a prefix of `acme--foo`, and `Host acme--*`
+    would catch the other daemon's aliases); an origin host with `--`
+    (punycode) needs the flag. The SPA reads it from
+    `GET /api/v1/server-info` (public); `agentloop login` gets it with the
+    login and warns when `~/.ssh/config` already sends the prefix elsewhere
+    (`ssh -G`). Blocks name `--alias-prefix` explicitly; the flag's default
+    stays `agentloop`, so blocks from before #1546 keep working.
+  - Only lowercase repo names get an alias: VS Code lowercases the host of a
+    `vscode-remote` URI, and repo names are case-sensitive. Other names of
+    letters, digits, `.`, `_` and `-` get the per-workspace block below (its
+    host is the workspace name) and a link to that host. Names with other
+    characters get no SSH instructions: nothing quotes a `ProxyCommand` the
+    same way for `/bin/sh` and Windows OpenSSH.
+- **Client download.** The image carries a small `agentloop` (only `login`,
+  `ssh-proxy`, `version`; about 7 MB, `cmd/agentloop-client`) for linux,
+  darwin and windows on amd64 and arm64, built in the Dockerfile's `clients`
+  stage into `/agentloop/clients`. The daemon serves it, unauthenticated, at
+  `/downloads/agentloop/<os>/<arch>` as `agentloop` (`agentloop.exe`), so a
+  developer gets a client of the daemon's own version without access to the
+  private repo. *SSH access* shows the `curl` and PowerShell commands; they
+  download next to the old binary and rename over it, since rewriting a
+  running or signed binary in place fails. `agentloop login` prints the
+  block with its own absolute path, because an IDE started from the desktop
+  often lacks `~/.local/bin` in its `PATH`. A
+  file fetched with `curl` carries no macOS quarantine flag; one downloaded
+  with a browser needs `xattr -d com.apple.quarantine agentloop`.
+- **Login.** `agentloop login --server https://agentloop.example.com` sets up
+  a machine in one step, also over ssh (no local browser needed). It shows a
+  code; the user opens `/cli-login` in the Web UI, types the code and
+  approves. The daemon then mints a token with only the `ssh` scope (90 days)
+  for that user, adds the machine's public key (the first of
+  `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, `id_rsa.pub`, or `--ssh-key`) to the
+  user's keys, and hands the token to the CLI, which writes
+  `~/.config/agentloop/tokens/<server>` (0600) and prints the daemon's block.
+  - The code is typed, never part of a link: a prefilled link would let
+    whoever started a login get it approved by sending the link to a
+    signed-in user. The page shows the computer's name, where the login was
+    started from and the key fingerprint, and warns before approving.
+  - Approval needs a browser session (a token cannot approve logins) and a
+    same-origin JSON request: `lookup` and `decide` refuse other content
+    types and cross-origin requests (`http.CrossOriginProtection`), since
+    SameSite=Lax alone lets sibling subdomains post with the cookie.
+  - `start` and `poll` (`/api/v1/cli-login/…`) are unauthenticated; the
+    device code (32 random bytes, kept only as a hash) is the poller's
+    secret, and the token is handed out once. Pending logins live in memory
+    for 10 minutes, at most 5 per client address and 200 in all (more get
+    429); a daemon restart drops them. A token approved but never collected
+    is revoked when its login is cleaned up.
+  - Revoking the token does not remove the key it added; remove it under
+    *SSH access*.
+  - The CLI talks https only (plain http to localhost), sends only a parsed
+    OpenSSH public key, and gives up on a server that does not answer within
+    30 seconds.
+- **Client.** `agentloop ssh-proxy` reads the token for `--server` and never
+  one of another server (#1546): `--token-file`, else
+  `~/.config/agentloop/tokens/<host>[_<port>]` (what `agentloop login`
+  writes; an IDE often starts `ssh` without the shell's environment), else
+  `$AGENTLOOP_TOKEN` only when `$AGENTLOOP_SERVER` is the same server. The
+  old single file `~/.config/agentloop/token` is no longer read; run
+  `agentloop login` once. The file is named after the host in `--server`;
+  the hand-made-token command in *SSH access* uses the browser's host, so
+  log in with the same URL the browser uses (an internal URL or a
+  non-ASCII host spelled differently gives another file name). The Web UI can also mint a 90-day `ssh` token by
+  hand.
+- **Network.** Nothing limits port 2222 to the daemon yet: anything that can
+  reach a workspace Pod (other Pods, agent workers included) can reach its
+  sshd, which accepts only the owner's keys. A NetworkPolicy in the daemon's
+  namespace would not help on the guettli fleet: workspaces run on Liqo
+  virtual nodes, and Liqo 1.2 does not reflect NetworkPolicies to the remote
+  cluster. It needs a policy in each remote cluster's offloaded namespace.
 
 ### Prebuilt devcontainer images
 
@@ -922,11 +1253,59 @@ result (#1516, A3):
 The prebuild Pod is the loop's devcontainer Pod with the same credential
 removal as an IDE workspace: no template Secrets, no convention Secrets, no
 host access, no ServiceAccount token. It keeps the layer-cache credential,
-since pushing is its job, and only its `clone-repo` init container gets the
-RunStore token, to clone private repos. Repo code runs in it (Dockerfile `RUN`
+since pushing is its job. No container of it gets a RunStore token: it never
+calls the RunStore. Repo code runs in it (Dockerfile `RUN`
 steps, lifecycle scripts) as in any devcontainer worker; a lifecycle script
 that needs a Secret fails the prebuild, and workers then keep building with
 envbuilder.
+
+#### Taking an issue over from the agent
+
+When the agent has finished an issue and its PR is open, **Open in IDE** on
+the issue page (`POST /api/v1/loops/{loop}/issues/{number}/takeover`) pauses
+the agent on that issue and creates a workspace for the caller with the PR
+branch checked out (#1516 B3). Work there, push to the PR branch with your
+own git credentials, then **Hand back to the agent**
+(`POST …/handback`, optional `message`, `deleteWorkspace`).
+
+- **What the hold blocks.** While the meta key `dev-hold` is set, the loop
+  starts no run on the issue and does not merge, update or retarget its PR:
+  starting a prompt, PR feedback, CI gates and CI fixes, auto-merge and
+  conflict fixes, mention answers, chat resumes and parked queues all skip
+  it, and `dispatch` refuses as a backstop. PR comments that arrive in the
+  meantime are not lost; they go to the agent with the handback.
+- **When it is offered.** Only from the state the handback can return to:
+  the issue is on a code prompt's output label with PR feedback enabled
+  (`maxPRFeedback > 0`), its code PR is open on the issue's agent branch,
+  no agent lock exists (in Kubernetes mode a lock names a Job and cannot be
+  probed, so any lock counts as a run), and it is not escalated. The web UI
+  and the loop share one process: the check and the hold write happen under
+  a per-issue mutex that `dispatch` also takes, and a dispatch in the last
+  minute counts as a run whose lock is not written yet.
+- **How the agent continues.** The handback is the meta key `dev-handback`.
+  The next PR-feedback poll of that prompt resumes the coding session (same
+  session name, so the conversation is kept) on the PR branch's current
+  head, with a prompt section naming the developer, the commit range
+  (`git log -p <takeover head>..<forge head>`) and the message, plus any PR
+  feedback that arrived. Before that run the code delta is removed from the
+  session's environment snapshot (`run-sess-<session>/session.tar.gz`), so
+  only the conversation is restored and no older agent edit is replayed
+  over the developer's commits. The prompt tells the agent to check out the
+  PR branch and push to it. The feedback budget does not hold a handback
+  back; the cost cap does. While the issue stays on that output label, no
+  next prompt starts on it before the handback is delivered. A handback
+  whose PR was merged or closed meanwhile is dropped. A takeover before
+  delivery, then a second handback, merges both.
+- **Who.** Taking over and handing back need the `act` scope. Anyone with it
+  may hand back, but only the user who took the issue over may have the
+  workspace deleted with it. The handback message goes into the agent's
+  prompt like a chat message, without the forge's username allowlist.
+- **Limits.** Unpushed work does not reach the agent. If a lane already moved
+  the issue to its in-process label when the hold was written, its dispatch
+  is refused; the PR-feedback lane moves the issue back to the output label,
+  other lanes leave it on in-process until the handback. Gemini runs do not resume their
+  session (runissue.go), so the conversation is not kept there. Workspaces
+  of loops without devcontainer mode have no checkout and no sshd.
 
 #### SSH in prebuilt images
 
@@ -964,8 +1343,11 @@ and two scripts:
   `PATH`, `GOCACHE` and so on. An sshd older than OpenSSH 7.8 runs without
   `SetEnv`.
 
-Nothing puts keys into `authorized_keys` yet; that comes with the SSH gateway
-(#1516, B2). Without a RunStore clone (envbuilder clones by itself) there is no
+The keys come from AgentLoop (see *SSH into a workspace*), and the version
+banner names the login user. The feature is added with the option
+`contentHash` set to the hash of its files: envbuilder's layer cache keys a
+local feature's install step on its `RUN` line only, so without it a changed
+feature would reuse the previous install layer. Without a RunStore clone (envbuilder clones by itself) there is no
 checkout to add the feature to, and the image has no sshd.
 
 Flags:
@@ -973,13 +1355,13 @@ Flags:
 | Flag | Meaning |
 | --- | --- |
 | `--devcontainer-prebuild` | turn the above on |
-| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) for envbuilder's layer cache and the prebuilt images; default `ghcr.io/guettlibot/agentloop-devcontainer-cache` |
+| `--envbuilder-cache-repo` | registry repo (`host/path`, no tag) you own, for envbuilder's layer cache and the prebuilt images; no default (empty means no layer cache), and `--devcontainer-prebuild` refuses to start without it |
 | `--envbuilder-cache-secret` | `kubernetes.io/dockerconfigjson` Secret that may push to that repo; default `ghcr-pull` |
 
-On the guettli fleet the nodes pull `ghcr.io` through a zot mirror that does
-not serve private ghcr repos. The cache repo is therefore a private repo in
-that zot (`registry.wg.thomas-guettler.de:5000/agentloop-devcontainer`), with
-its own push user in the `agentloop-zot-push` Secret.
+If your nodes pull `ghcr.io` through a mirror that does not serve private
+ghcr repos, put the cache repo in a registry the nodes reach directly (for
+example a private repo in that mirror), with its own push user in a separate
+Secret passed as `--envbuilder-cache-secret`.
 
 The daemon needs `get` on the cache Secret, `pods/log`, and `create`, `get`
 and `delete` on Jobs; the vps Role already grants these.
@@ -1111,10 +1493,10 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 
 | Setting | Source of truth | Set via | Inspect with |
 | --- | --- | --- | --- |
-| repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
+| repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it; the reference deployment grants it all rows), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer and `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
@@ -1288,10 +1670,28 @@ actually using?".
 | Subject              | Credential                            | Where it lives                              |
 |---|---|---|
 | agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
-| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
+| agent CLI → provider | OAuth token (Claude subscription) | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
+| agent CLI → provider | API key | An env var from a `Secret` on the worker (e.g. `agentloop-worker-env`) |
 
 The rest of this section focuses on the **agent** half. For the forge half,
 see README "Running" (agentloop reuses the forge CLI's own resolution).
+
+### Which mode to use
+
+- **Hosted / SaaS: API keys only.** A hosted AgentLoop must not store or
+  forward its customers' Claude subscription logins. It runs every customer on
+  an API key: the customer's own, or one per customer with a spend limit
+  (decided 2026-11-26, #1516, #1585).
+- **Self-hosted: either.** An operator running AgentLoop for their own repos
+  can use their own Claude subscription login (the rest of this section) or an
+  API key.
+
+An API key works today: put `ANTHROPIC_API_KEY` in `agentloop-worker-env`
+(see "Injecting secrets into workers"). `ANTHROPIC_AUTH_TOKEN` is for
+gateways such as OpenRouter (see "Routing through OpenRouter"). It outranks the
+subscription login, and the subscription preflight is skipped. The catch: the
+key is then in the worker's environment, so the agent can read it. #1585 moves
+it into a proxy in the daemon, so it never enters a worker Pod.
 
 ### Where the Claude credential lives, and why
 
@@ -1528,8 +1928,9 @@ account you mean to use.
 
 ### Routing through OpenRouter
 
-The interactive Claude Max login described above is one auth path; an
-API-key path is the alternative. [OpenRouter](https://openrouter.ai)
+The interactive Claude subscription login described above is one auth path;
+the API-key path (see "Which mode to use") is the other, and it can be routed
+through OpenRouter. [OpenRouter](https://openrouter.ai)
 exposes an Anthropic-compatible and an OpenAI-compatible endpoint, so the
 existing `claude` and `codex` agents work against it unchanged — only the
 environment changes. The key lives in a `Secret`, not on the PVC, because
@@ -1551,7 +1952,7 @@ Reference it on the **worker** Pod template (the per-issue Job that runs
 
 ```yaml
 env:
-  - { name: ANTHROPIC_BASE_URL, value: "https://openrouter.ai/api/v1" }
+  - { name: ANTHROPIC_BASE_URL, value: "https://openrouter.ai/api" }   # the CLI appends /v1/messages
 envFrom:
   - secretRef: { name: openrouter }
 ```
@@ -1571,6 +1972,162 @@ The `home` PVC is still useful when the OpenRouter path coexists with a
 Claude Max login (e.g. one repo on each), but it is not required by the
 OpenRouter path on its own — the agent CLI reads the API key from env on
 every run and never writes credential state to disk.
+
+### Model proxy: the API key stays in the daemon
+
+With an API key in `agentloop-worker-env`, the agent can read the key. The
+model proxy (#1585) keeps it in the daemon instead:
+
+```
+worker ──Authorization: Bearer <Pod-bound RunStore token>──▶ daemon :8091
+daemon: TokenReview + Pod lookup (same check as the RunStore)
+        drop Authorization / x-api-key / Cookie, set x-api-key: <real key>
+        ──▶ --model-proxy-upstream (streamed)
+```
+
+- **Daemon flags:** `--model-proxy-addr` (e.g. `0.0.0.0:8091`) and
+  `--model-proxy-upstream`, both or neither. The upstream is the base URL
+  without `/v1`: `https://api.anthropic.com`, or `https://openrouter.ai/api`
+  (OpenRouter takes the key as `x-api-key` too, verified 2026-11-26). It must
+  be `https`, with no user info, query or fragment, and must not end in `/v1`.
+  The daemon checks this before anything else at startup.
+- **The key:** `MODEL_PROXY_API_KEY` in `agentloop-secrets`, which only the
+  leader loads. With the flags set and the key missing, the daemon refuses to
+  start.
+- **Endpoints:** only `POST /v1/messages`, `POST /v1/messages/count_tokens` and
+  `GET /v1/models` are forwarded, in their plain spelling, without `Upgrade`.
+  An authenticated caller asking for anything else gets a 404 and a WARN line
+  `model proxy: refused endpoint` naming the path, so the key cannot reach the
+  rest of the provider's API. An unauthenticated caller gets a 401 first.
+- **Auth:** the caller's token is the worker's Pod-bound RunStore token (see
+  "RunStore authentication"), sent as `Authorization: Bearer` (or
+  `x-api-key`). The leader refuses a token whose Pod is deleted or has
+  finished (Succeeded/Failed). A verdict is cached for a minute, so a token
+  copied out of a Pod stops working at most a minute after its Pod finished or
+  was deleted. When the token cannot be checked at all (TokenReview or the Pod
+  lookup fails, e.g. the apiserver is briefly down), the proxy answers `503
+  api_error` with `Retry-After: 5` and `x-should-retry: true`, which Claude
+  Code retries, instead of a 401, which it reports as an auth failure. Nothing
+  is cached then. The RunStore answers the same case with gRPC `Unavailable`
+  instead of `Unauthenticated`; the worker's client retries every RPC on
+  `Unavailable` up to five times (about 15 s at most). Both cover a short
+  apiserver outage, not a long one. When the apiserver refuses the daemon
+  itself (401/403: a lost `system:auth-delegator` binding or `get pods`
+  permission), the daemon logs `daemon cannot check worker tokens` at ERROR;
+  retrying does not fix that.
+- **Errors:** an upstream 401/403 (the key was refused) or 402 (no credit)
+  reaches the agent with its status but a body of the proxy's own, whose
+  message starts with `agentloop model proxy: the provider refused
+  MODEL_PROXY_API_KEY` or `… reports no credit for MODEL_PROXY_API_KEY`. The
+  leader classifies runs on that text (see "Model-proxy hold" below). The
+  provider's own message goes only to the daemon log (`model proxy: provider
+  refused the key`, `providerMessage`). Every other response, including 429,
+  5xx and streams, passes through unchanged, except that the proxy asks the
+  provider for gzip itself and hands the body on decoded. Every upstream
+  error is logged at WARN (`model proxy: upstream returned an error`) with the loop,
+  issue and status.
+- Like the RunStore, the proxy keeps serving while the daemon drains in-flight
+  workers on shutdown.
+- The `agentloop-runstore` Service needs a second port, `8091`, for workers to
+  reach it.
+
+**Which workers use it.** A worker uses the proxy when its environment has
+`AGENTLOOP_MODEL_PROXY_URL`:
+
+- `--model-proxy-worker-url` (e.g.
+  `http://agentloop-runstore.agentloop.svc:8091`) gives it to **every**
+  worker. The RunStore then also refuses `GetCredential` / `PutCredential`, so
+  no worker can read the leader's Claude subscription credential. This is the
+  SaaS setting.
+- Without that flag (the proxy itself still needs `--model-proxy-addr` and
+  `--model-proxy-upstream`), set `AGENTLOOP_MODEL_PROXY_URL` in a repo or
+  issue `-env` Secret to move only that repo or issue to the proxy, e.g. to try it
+  out next to a subscription fleet. Those workers skip the credential, but
+  the RunStore still serves it to the others.
+
+A worker on the proxy sets `ANTHROPIC_BASE_URL` to the proxy and
+`ANTHROPIC_AUTH_TOKEN` to its Pod-bound token for the agent, and neither
+restores nor saves the leader's credential blob, so it also gets no
+`~/.claude.json` or `~/.claude/settings.json` (a headless API-key run needs
+neither). It refuses to start (a preflight failure naming the cause) when:
+
+- `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` /
+  `_FOUNDRY` is also set in its environment or the prompt's acpx-config;
+- the acpx-config routes to OpenRouter (point `--model-proxy-upstream` at
+  OpenRouter instead);
+- the acpx-config names any agent other than `claude`, also as a fallback:
+  codex or gemini would run on a provider key of their own;
+- `AGENTLOOP_MODEL_PROXY_URL` is not an absolute http(s) URL.
+
+Known gap: a cloned repo's `.claude/settings.json` `env` block can still point
+Claude Code elsewhere. That sends the Pod token, not the key, so nothing
+leaks, but the proxy is bypassed for that run.
+
+With OpenRouter as upstream, Claude Code sends Anthropic model ids, which
+OpenRouter's `/api/v1/messages` accepts (verified 2026-11-26 for
+`claude-haiku-4-5` and `claude-opus-4-6`). A full plan run on the default model
+(`opus[1m]`) through OpenRouter succeeded in prod on 2026-11-27 (#1585).
+
+**Model-proxy hold (#1591).** When the provider refuses the key or reports
+no credit, every run fails the same way. With `--model-proxy-worker-url` set
+(every worker on the proxy), the leader then parks the loop instead of
+failing each issue:
+
+- the issue goes back to its input label without using its restart budget;
+- it gets one comment per key and kind ("the model provider refused
+  MODEL_PROXY_API_KEY" / "… reports no credit …") with the fix, and the
+  issue's state chip reads "🔑 paused — the model provider refused the
+  daemon's API key" or "💳 paused — the model provider reports no credit";
+- the daemon logs one `FLEET MODEL-PROXY HOLD ARMED` line and sends one
+  notification;
+- the run's `errorKind` is `model_proxy_auth` or `insufficient_credits`.
+
+The hold releases when the key in the leader's environment changes, which
+means `agentloop-secrets` changed and the leader restarted, or after the
+30-minute backstop, when the next run tries again. A restart with the same
+key, or reconnecting Claude, does not release it. The Claude subscription
+auth hold is never armed on such a fleet, also not for a provider 401
+without the marker.
+
+A repo or issue that opted in through its `-env` Secret alone does not park
+the loop (the other issues may still run on the subscription). Its run fails
+with the classified `errorKind`, and it does not arm the Claude auth hold
+either.
+
+**Usage metering (#1585 step 4).** The proxy reads the token usage from
+every successful `POST /v1/messages` response as it passes through: from the
+`message_start` and `message_delta` events of a stream, or from `usage` in a
+plain JSON answer. The numbers are what the provider reported, measured in the
+daemon; a worker cannot change them, unlike the usage it reports about itself
+in `output.json` and `run-stats.json`. They go to two places:
+
+- `model-usage.json` in the run's directory, the run's totals and a split per
+  model: requests, input, output, cache-read and cache-creation tokens (the
+  latter also split into 5-minute and 1-hour cache writes, which are priced
+  differently), and server-side web searches. Only the leader writes it, from
+  one background writer, and the run database mirrors and restores it like the
+  other run files. A ledger that cannot be read (cut short by a crash) is
+  moved aside to `model-usage.json.corrupt-<time>` and a new one starts with
+  `"reset": true`. A Pod dispatched before the leader recorded its run gets no
+  ledger.
+- the counters `agentloop_model_proxy_tokens_total{loop,model,kind}` (kind
+  `input`, `output`, `cache_read`, `cache_creation`) and
+  `agentloop_model_proxy_requests_total{loop,model,complete}`. Only Claude
+  model ids (`claude-…`, `anthropic/claude-…`) become a `model` label, since
+  the worker picks the model; any other is `other`. The ledger keeps the exact
+  id.
+
+Stream counts are cumulative, so the largest value of each count wins. When a
+worker hangs up before the stream's end, the proxy keeps reading it for up to
+5 seconds: `message_delta`, which carries the output count, follows the last
+content at once, so hanging up early does not hide the output. For that the
+proxy reads the request body before forwarding it (up to the API's 32 MB
+limit; larger requests get 413). A response that still ends before its final
+usage counts as `complete="false"` (`incompleteRequests` in the ledger): its
+output tokens may be undercounted, since the provider bills what it
+generated. Errors, `count_tokens` and `models` are not metered. Prices and
+spend caps are not applied here yet; this is the base for both.
 
 ## Injecting secrets into workers
 
@@ -1646,9 +2203,9 @@ observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
 
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
-  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
-  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
-  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
+  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=clickhouse.monitoring.internal \
   --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
   --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
   --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \

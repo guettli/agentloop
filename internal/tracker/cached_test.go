@@ -122,10 +122,13 @@ func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comm
 	atomic.AddInt32(&c.listIssueCommentsHit, 1)
 	return c.issueComments, nil
 }
-func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) {
+func (c *countingTracker) FindPRByBranchPrefix(_ context.Context, _ string, accept PRAcceptFunc) (*PR, error) {
+	if c.findPR != nil && !accept.accepts(*c.findPR) {
+		return nil, nil
+	}
 	return c.findPR, nil
 }
-func (c *countingTracker) FindMergedPRByBranchPrefix(context.Context, string) (*PR, error) {
+func (c *countingTracker) FindMergedPRByBranchPrefix(context.Context, string, PRAcceptFunc) (*PR, error) {
 	return nil, nil
 }
 func (c *countingTracker) GetCIStatus(context.Context, string, string) (string, error) {
@@ -171,7 +174,7 @@ func (c *countingTracker) RerunFailedJobs(_ context.Context, runID int64) error 
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
 	return forges.Issue{}, nil
 }
-func (c *countingTracker) MergePR(context.Context, int, string) error           { return nil }
+func (c *countingTracker) MergePR(context.Context, int, string, string) error   { return nil }
 func (c *countingTracker) UpdatePRBranch(context.Context, int) error            { return nil }
 func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
 func (c *countingTracker) ReopenIssue(context.Context, int) error               { return nil }
@@ -419,7 +422,7 @@ func TestCachedFindPREmptySHAFallsThrough(t *testing.T) {
 	_, _ = m.UpsertPR(forgemirror.PRRow{Number: 5, State: "open", HeadBranch: "issue-5-x", HeadSHA: ""})
 	// The live client can resolve the real SHA.
 	under.findPR = &PR{Number: 5, Head: "issue-5-x", HeadSHA: "realsha", HTMLURL: "u"}
-	got, err := c.FindPRByBranchPrefix(context.Background(), "issue-5-")
+	got, err := c.FindPRByBranchPrefix(context.Background(), "issue-5-", nil)
 	if err != nil {
 		t.Fatalf("FindPRByBranchPrefix: %v", err)
 	}

@@ -161,6 +161,10 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN max_review_cycles`); err != nil {
 		t.Fatalf("drop max_review_cycles column: %v", err)
 	}
+	// v15's CREATE TABLE is likewise not idempotent (agentloop#1516 C3).
+	if _, err := s.write.Exec(`DROP TABLE webui_object`); err != nil {
+		t.Fatalf("drop webui_object table: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}

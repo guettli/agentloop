@@ -133,6 +133,26 @@ pnpm run build:spa
 	return m.base(source).WithExec([]string{"sh", "-c", script})
 }
 
+// postgresImage runs the throwaway Postgres server the rundb tests use. Same
+// major version as agentloop-pg in production (CloudNativePG, gitops).
+const postgresImage = "docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+
+// withPostgres binds a fresh Postgres service as host "postgres" and points
+// the rundb tests at it. AGENTLOOP_REQUIRE_PG makes those tests fail instead
+// of skipping if the server is missing, so CI cannot pass by skipping them.
+func withPostgres(c *dagger.Container) *dagger.Container {
+	pg := dag.Container().From(postgresImage).
+		// A throwaway server reachable only from this pipeline: trust auth, so
+		// no credential appears in the DSN (and none trips the secret scan).
+		WithEnvVariable("POSTGRES_HOST_AUTH_METHOD", "trust").
+		WithExposedPort(5432).
+		AsService()
+	return c.
+		WithServiceBinding("postgres", pg).
+		WithEnvVariable("AGENTLOOP_TEST_PG_DSN", "postgres://postgres@postgres:5432/postgres?sslmode=disable").
+		WithEnvVariable("AGENTLOOP_REQUIRE_PG", "1")
+}
+
 // Fmt fails if any Go source is not gofmt-clean.
 func (m *Agentloop) Fmt(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
@@ -187,7 +207,6 @@ func (m *Agentloop) Shellcheck(ctx context.Context, source *dagger.Directory) (s
 			"scripts/deadcode.sh",
 			"scripts/ensure-env.sh",
 			"scripts/dump-changelog.sh",
-			"scripts/setup_dagger_remote.sh",
 			"contrib/devcontainer-feature/src/agentloop/install.sh",
 		}).
 		Stdout(ctx)
@@ -255,7 +274,7 @@ func (m *Agentloop) Build(ctx context.Context, source *dagger.Directory) (string
 // other checks via the base container's CacheVolumes. The SPA is built first so
 // internal/webui/spa's embed test sees a real bundle rather than skipping.
 func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.withSPA(source).
+	return withPostgres(m.withSPA(source)).
 		WithExec([]string{"go", "test", "./..."}).
 		Stdout(ctx)
 }
@@ -270,7 +289,7 @@ func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string,
 // The golang:*-bookworm base ships gcc with CGO on by default, so -race links
 // cleanly without a Dockerfile change.
 func (m *Agentloop) TestRace(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.withSPA(source).
+	return withPostgres(m.withSPA(source)).
 		WithExec([]string{"go", "test", "-race", "./..."}).
 		Stdout(ctx)
 }
@@ -279,10 +298,9 @@ func (m *Agentloop) TestRace(ctx context.Context, source *dagger.Directory) (str
 // integration-test dummy secret. The daemon's OTLP receiver always rewrites
 // "super-secret-dummy-value-12345" to [REDACTED] before persisting spans /
 // logs, so once this step has run the trace produced by `dagger check` must
-// not contain the raw value anywhere — and the viewer link posted on the PR
-// summary is the place where that contract is most visible.
-//
-// Keep this step in Check so every CI run exercises the redactor end-to-end.
+// not contain the raw value anywhere. GitHub CI exports no spans (hosted
+// runners can't reach the collector), so the contract is exercised end to end
+// only when `task ci` runs with an OTLP endpoint pointing at a daemon.
 func (m *Agentloop) EchoDummySecret(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
 		WithExec([]string{"bash", "-c", "set -x; echo 'super-secret-dummy-value-12345'"}).
@@ -369,7 +387,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 	// cancels the shared context the instant the first step fails, which aborts
 	// every sibling still running and leaves them with empty output. A run that
 	// had both a fmt error and a test failure would then report only one, and a
-	// re-run burns another self-hosted runner slot to surface the second. Here
+	// re-run costs another CI run to surface the second. Here
 	// each step gets the original ctx and runs to completion, so joinResults
 	// reports every failure in one pass; g.Wait() still returns non-nil so the
 	// overall check stays red.

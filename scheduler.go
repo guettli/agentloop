@@ -73,16 +73,25 @@ type schedulerOpts struct {
 	JobTemplate string
 
 	// RunStoreEndpoint is the gRPC address PV-free workers dial (the leader's
-	// in-cluster Service); RunStoreToken is the bearer token they present. Both
-	// are read from the daemon's env (issue #1089).
+	// in-cluster Service), read from the daemon's env (issue #1089). Workers
+	// authenticate with a Pod-bound token, not a shared one (#1540).
 	RunStoreEndpoint string
-	RunStoreToken    string
+
+	// ModelProxyURL is the model proxy URL every worker uses (#1585), from
+	// --model-proxy-worker-url. Empty: workers use their own credential.
+	ModelProxyURL string
 
 	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
 	// step with the loop's worker environment, so IDE workspaces run in the
 	// same environment as the agents (#1516, A2). Off unless the daemon's
 	// cluster has agent-sandbox installed.
 	WorkspaceTemplates bool
+	// WorkspaceOwnerDeployment is the daemon's own Deployment, the owner of
+	// the templates (#1553). Required with WorkspaceTemplates.
+	WorkspaceOwnerDeployment string
+	// WorkspaceStorage is where workspaces keep /data and home across Pods
+	// (#1551).
+	WorkspaceStorage k8s.WorkspaceStorage
 
 	// DevcontainerPrebuild runs devcontainer-mode workers and workspaces from
 	// a prebuilt image of the base branch's devcontainer (#1516, A3).
@@ -90,7 +99,8 @@ type schedulerOpts struct {
 
 	// EnvbuilderCacheRepo and EnvbuilderCacheSecret are the registry repo for
 	// envbuilder's layer cache and prebuilt images and the dockerconfigjson
-	// Secret that may push to it. Empty keeps the dispatcher defaults.
+	// Secret that may push to it. An empty repo disables the layer cache and
+	// is refused with DevcontainerPrebuild; an empty Secret means ghcr-pull.
 	EnvbuilderCacheRepo   string
 	EnvbuilderCacheSecret string
 
@@ -179,6 +189,8 @@ type dispatcherFactory func(r *config.Repo) (agent.Dispatcher, error)
 
 // schedulerDispatcherFactory builds a factory that yields a fresh
 // JobDispatcher per loop, configured against the operator's worker template.
+// runLoopForRepo calls it on every tick, so each tick re-reads the template
+// ConfigMap: template edits need no restart.
 // A missing or malformed template is a hard config error — agentloop has no
 // fallback dispatcher.
 func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts schedulerOpts) (dispatcherFactory, error) {
@@ -239,7 +251,14 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	}
 	var workspaces *k8s.WorkspaceTemplates
 	if opts.WorkspaceTemplates {
-		workspaces = k8s.NewWorkspaceTemplates()
+		owner, err := k8s.ResolveWorkspaceOwner(ctx, client, client.Namespace, opts.WorkspaceOwnerDeployment)
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: %w", err)
+		}
+		workspaces = k8s.NewWorkspaceTemplates(opts.WorkspaceStorage, owner)
+	}
+	if err := validatePrebuildCacheRepo(opts.DevcontainerPrebuild, opts.EnvbuilderCacheRepo); err != nil {
+		return nil, fmt.Errorf("scheduler: %w", err)
 	}
 	var prebuilds *k8s.Prebuilds
 	if opts.DevcontainerPrebuild {
@@ -269,7 +288,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			HeadBranch:       r.Config.HeadBranch,
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
-			Token:            opts.RunStoreToken,
+			ModelProxyURL:    opts.ModelProxyURL,
 		}
 		if workspaces != nil {
 			// A workspace template that cannot be written must not stop the
@@ -517,6 +536,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		HelperCmd:       helperCmd(),
 		WorkerHelperCmd: workerHelper,
 		Dispatcher:      dispatcher,
+		ModelProxy:      dispatchesToModelProxy(dispatcher),
 		Metrics:         reg,
 		RateLimits:      rateLimits,
 		ForgeAuth:       forgeAuth,
@@ -564,4 +584,11 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 		r.RepoTriggerOnly = false
 		r.ChatFinalizeOnly = false
 	}
+}
+
+// dispatchesToModelProxy reports whether dispatcher hands every worker the
+// model proxy URL (--model-proxy-worker-url, #1585).
+func dispatchesToModelProxy(d agent.Dispatcher) bool {
+	jd, ok := d.(*k8s.JobDispatcher)
+	return ok && jd.GRPC != nil && jd.GRPC.ModelProxyURL != ""
 }

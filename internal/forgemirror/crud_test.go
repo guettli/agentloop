@@ -140,15 +140,15 @@ func TestUpsertGetPRAndFind(t *testing.T) {
 	if got.HeadSHA != "deadbeef" || got.Mergeability != "unknown" || got.HeadBranch != "issue-77-fix" {
 		t.Fatalf("pr round-trip mismatch: %+v", got)
 	}
-	found, err := m.FindPRByBranchPrefix("issue-77-")
+	found, err := m.ListOpenPRsByBranchPrefix("issue-77-")
 	if err != nil {
-		t.Fatalf("FindPRByBranchPrefix: %v", err)
+		t.Fatalf("ListOpenPRsByBranchPrefix: %v", err)
 	}
-	if found.Number != 77 {
+	if len(found) != 1 || found[0].Number != 77 {
 		t.Fatalf("prefix find wrong: %+v", found)
 	}
-	if _, err := m.FindPRByBranchPrefix("issue-99-"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("missing prefix: err = %v, want ErrNotFound", err)
+	if missing, err := m.ListOpenPRsByBranchPrefix("issue-99-"); err != nil || len(missing) != 0 {
+		t.Fatalf("missing prefix: got %+v, %v; want empty", missing, err)
 	}
 	byLabel, _ := m.ListPRsByLabel("plan")
 	if len(byLabel) != 1 {
@@ -312,5 +312,46 @@ func TestUpsertPRRefreshesWithRealTimestamp(t *testing.T) {
 	got, _ := m.GetPR(7)
 	if got.Mergeability != "yes" {
 		t.Fatalf("mergeability did not refresh: %q", got.Mergeability)
+	}
+}
+
+// TestUpsertPRAuthor pins the author column (guettli/agentloop#1596): a known
+// login survives a later write that carries none (the GraphQL batch has no
+// author), and is backfilled onto an author-less row even when the updated_at
+// guard rejects the rest of the write, since a PR's author never changes.
+func TestUpsertPRAuthor(t *testing.T) {
+	m, _ := testMirror(t)
+	base := PRRow{
+		Number: 5, State: "open", Mergeability: "unknown", HeadBranch: "issue-5-x",
+		HeadSHA: "aa", UpdatedAt: time.Unix(10, 0),
+	}
+	if _, err := m.UpsertPR(base); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m.GetPR(5); got.Author != "" {
+		t.Fatalf("author = %q, want empty for a row written without one", got.Author)
+	}
+	stale := base
+	stale.Author = "alice"
+	stale.UpdatedAt = time.Time{} // rejected by the updated_at guard
+	if written, err := m.UpsertPR(stale); err != nil || written {
+		t.Fatalf("stale upsert: written=%v err=%v, want rejected", written, err)
+	}
+	if got, _ := m.GetPR(5); got.Author != "alice" {
+		t.Fatalf("author = %q, want backfilled alice", got.Author)
+	}
+	newer := base
+	newer.UpdatedAt = time.Unix(20, 0)
+	newer.HeadSHA = "bb"
+	if _, err := m.UpsertPR(newer); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := m.GetPR(5)
+	if got.Author != "alice" || got.HeadSHA != "bb" {
+		t.Fatalf("after author-less newer write: %+v, want author kept and sha bb", got)
+	}
+	rows, err := m.ListOpenPRsByBranchPrefix("issue-5-")
+	if err != nil || len(rows) != 1 || rows[0].Author != "alice" {
+		t.Fatalf("ListOpenPRsByBranchPrefix = %+v, %v", rows, err)
 	}
 }

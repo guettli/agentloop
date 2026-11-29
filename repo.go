@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/devclient"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -28,8 +29,8 @@ const repoAPITimeout = 60 * time.Second
 // token from the environment keeps the secret out of shell history and process
 // listings, matching the recipe documented in docs/api.md.
 const (
-	envRepoServer = "AGENTLOOP_SERVER"
-	envRepoToken  = "AGENTLOOP_TOKEN"
+	envRepoServer = devclient.EnvServer
+	envRepoToken  = devclient.EnvToken
 )
 
 // repoAddOptions collects every `repo add` flag so building the request body is

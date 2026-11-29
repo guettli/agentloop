@@ -132,7 +132,7 @@ func Run(op string, in io.Reader, out io.Writer) error {
 	if token == "" {
 		return nil
 	}
-	_, err = fmt.Fprintf(out, "username=%s\npassword=%s\n", usernameForHost(host), token)
+	_, err = fmt.Fprintf(out, "username=%s\npassword=%s\n", UsernameForHost(host), token)
 	return err
 }
 
@@ -151,10 +151,10 @@ func parseRequest(in io.Reader) (map[string]string, error) {
 	return fields, sc.Err()
 }
 
-// usernameForHost returns the username git basic-auth expects for a token push
+// UsernameForHost returns the username git basic-auth expects for a token push
 // on the given host. The token is the password; for Gitea/Forgejo the username
 // is irrelevant, so x-access-token is a safe default.
-func usernameForHost(host string) string {
+func UsernameForHost(host string) string {
 	switch host {
 	case "gitlab.com":
 		return "oauth2"

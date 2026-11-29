@@ -10,9 +10,9 @@ on:
     workflows: ["CI"]
     types: [completed]
 
+# packages: write is granted only to the two image jobs below.
 permissions:
   contents: write
-  packages: write
 
 # Never drop a bump: if two CI runs finish back-to-back, queue them so each
 # gets its own tag.
@@ -35,10 +35,11 @@ jobs:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main'
-    # Self-hosted ARC runner; see the note in ci.yml. Defined in the gitops
-    # repo as the `agentloop-arc` scale set.
-    runs-on: agentloop-arc
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # GitHub-hosted. workflow_run always runs the default branch's copy of
+    # this file, so a PR can't change what these jobs do.
+    runs-on: ubuntu-latest
     # Without this the job inherits GitHub's 6h default. `cancel-in-progress`
     # is off for this workflow, so a wedged run also blocks every queued bump
     # behind it -- cap conservatively against the ~10s healthy baseline. See
@@ -179,7 +180,7 @@ jobs:
     name: build and push container image
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only != 'true'
-    runs-on: agentloop-arc
+    runs-on: ubuntu-latest
     # See the note on `bump` above. Healthy baseline here is ~4m; cap at 30m
     # to swallow a slow Docker Hub / GHCR without hitting the 6h default.
     timeout-minutes: 30
@@ -193,6 +194,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          # The build context keeps .git (docker/Dockerfile.dockerignore), and
+          # its layers go to the shared gha cache, so don't leave the job
+          # token in .git/config.
+          persist-credentials: false
 
       # Image names must be lower-case; github.repository may be mixed case.
       - name: compute image reference
@@ -296,7 +301,7 @@ jobs:
     name: retag latest as new patch (docs-only)
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only == 'true'
-    runs-on: agentloop-arc
+    runs-on: ubuntu-latest
     # See the note on `bump` above. No image build here, only a manifest
     # copy, but the buildkit pre-pull can still hang on Docker Hub.
     timeout-minutes: 15

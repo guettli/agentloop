@@ -112,8 +112,8 @@ func (a *rejectionRecordingActor) CreateIssue(ctx context.Context, title, body s
 	return issue, a.note(err)
 }
 
-func (a *rejectionRecordingActor) MergePR(ctx context.Context, number int, method string) error {
-	return a.note(a.ForgeActor.MergePR(ctx, number, method))
+func (a *rejectionRecordingActor) MergePR(ctx context.Context, number int, method, sha string) error {
+	return a.note(a.ForgeActor.MergePR(ctx, number, method, sha))
 }
 
 func (a *rejectionRecordingActor) CloseIssue(ctx context.Context, number int) error {

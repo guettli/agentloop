@@ -100,8 +100,8 @@ func TestDevcontainerPrebuiltImageSkipsBuild(t *testing.T) {
 }
 
 // TestPrebuildJobShape: the prebuild Pod builds and pushes in its only
-// container, under the envbuilder-build guard, carries no agent credentials, and only its
-// clone init container gets the RunStore token.
+// container, under the envbuilder-build guard, and carries no agent
+// credentials, not even on its clone init container.
 func TestPrebuildJobShape(t *testing.T) {
 	d := &JobDispatcher{
 		Namespace: "agentloop", LoopName: "acme", Template: workspaceTestTemplate(),
@@ -122,7 +122,11 @@ func TestPrebuildJobShape(t *testing.T) {
 	if spec["automountServiceAccountToken"] != false {
 		t.Errorf("automountServiceAccountToken = %v, want false: repo code runs in this Pod", spec["automountServiceAccountToken"])
 	}
-	cloneCmd, _ := json.Marshal(containerByName(t, spec, "initContainers", "clone-repo")["command"])
+	clone := containerByName(t, spec, "initContainers", "clone-repo")
+	if b, _ := json.Marshal(clone); strings.Contains(string(b), "secretRef") || strings.Contains(string(b), "secretKeyRef") {
+		t.Errorf("prebuild clone-repo gets a Secret: %s", b)
+	}
+	cloneCmd, _ := json.Marshal(clone["command"])
 	if !strings.Contains(string(cloneCmd), "checkout -q --detach '"+ref.Commit+"'") {
 		t.Errorf("clone-repo does not check out the keyed commit: %s", cloneCmd)
 	}
@@ -175,7 +179,7 @@ func TestPrebuildJobShape(t *testing.T) {
 		t.Fatalf("init containers %v: want %s after clone-repo", inits, sshdInitContainer)
 	}
 	sshd := inits[sshdAt].(map[string]any)
-	clone := inits[cloneAt].(map[string]any)
+	clone = inits[cloneAt].(map[string]any)
 	wantSSHD := []string{"/agentloop-bin/agentloop", devcontainersshd.Command, workspaceCloneDir}
 	if got := stringSlice(sshd["command"]); !slices.Equal(got, wantSSHD) {
 		t.Errorf("%s command = %q, want %q", sshdInitContainer, got, wantSSHD)
@@ -200,12 +204,18 @@ func TestPrebuildJobShape(t *testing.T) {
 			t.Errorf("prebuild Job carries %q", s)
 		}
 	}
+	// A prebuild Pod never calls the RunStore: no container gets a RunStore
+	// token or token file (#1540).
 	for _, raw := range append(append([]any{}, inits...), containers...) {
 		c := raw.(map[string]any)
-		_, hasToken := envNames(c)["RUNSTORE_TOKEN"]
-		if hasToken != (c["name"] == "clone-repo") {
-			t.Errorf("container %v: RUNSTORE_TOKEN present = %v, want only on clone-repo", c["name"], hasToken)
+		for _, name := range []string{"RUNSTORE_TOKEN", "RUNSTORE_TOKEN_FILE"} {
+			if _, has := envNames(c)[name]; has {
+				t.Errorf("container %v has %s", c["name"], name)
+			}
 		}
+	}
+	if strings.Contains(string(js), RunStoreAudience) {
+		t.Error("prebuild Job requests a RunStore token")
 	}
 }
 
@@ -808,5 +818,54 @@ func TestPrebuildSSHDInitSeesDevcontainerSettings(t *testing.T) {
 	}
 	if js, _ := json.Marshal(sshd["envFrom"]); !strings.Contains(string(js), "devcontainer-settings") {
 		t.Errorf("%s envFrom = %s, want the build container's ConfigMap", sshdInitContainer, js)
+	}
+}
+
+// TestDevcontainerCacheRepoOptional: there is no default cache repo (#1012).
+// An empty EnvbuilderCacheRepo builds without a layer cache: no cache env, no
+// docker-config init container, no push credential. A set repo enables it.
+func TestDevcontainerCacheRepoOptional(t *testing.T) {
+	podJSON := func(repo string) string {
+		t.Helper()
+		d := &JobDispatcher{
+			Namespace: "agentloop", LoopName: "acme", Template: workspaceTestTemplate(),
+			AgentloopBinary: "/agentloop-bin/agentloop", DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1",
+			Devcontainer: true, EnvbuilderCacheRepo: repo, GRPC: workspaceTestGRPC,
+		}
+		in := d.podInput("", agent.Issue{Number: 1},
+			agent.StartSpec{Config: &agent.Config{Agent: "claude"}, Session: "s", CloneDir: "/c"})
+		in.RunStoreTokenSecs = 3600
+		spec, err := buildWorkerPodSpec(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	cacheMarks := []string{"ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "ENVBUILDER_EXIT_ON_PUSH_FAILURE", "DOCKER_CONFIG", "envbuilder-docker-config", ghcrPullSecretName}
+	empty := podJSON("")
+	for _, m := range cacheMarks {
+		if strings.Contains(empty, m) {
+			t.Errorf("no cache repo, but the Pod has %s: %s", m, empty)
+		}
+	}
+	set := podJSON("registry.example:5000/agentloop-devcontainer")
+	for _, m := range append(cacheMarks, "registry.example:5000/agentloop-devcontainer") {
+		if !strings.Contains(set, m) {
+			t.Errorf("cache repo set, but the Pod lacks %s: %s", m, set)
+		}
+	}
+}
+
+// TestPrebuildNeedsCacheRepo: prebuilt images are tagged in the cache repo,
+// so a prebuild without one fails rather than guessing a repo (#1012).
+func TestPrebuildNeedsCacheRepo(t *testing.T) {
+	d := &JobDispatcher{LoopName: "acme", Devcontainer: true, Prebuilds: NewPrebuilds("")}
+	_, err := d.Prebuilds.resolve(context.Background(), d, agent.DevcontainerRef{Key: "k", Commit: "c"})
+	if err == nil || !strings.Contains(err.Error(), "EnvbuilderCacheRepo") {
+		t.Fatalf("resolve without a cache repo: err = %v, want a missing-cache-repo error", err)
 	}
 }

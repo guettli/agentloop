@@ -259,7 +259,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
 	}
 	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "registry.example/acme/devcontainer-cache", "",
 		agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -272,7 +272,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 			env[m["name"].(string)] = v
 		}
 	}
-	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettlibot/agentloop-devcontainer-cache" {
+	if env["ENVBUILDER_CACHE_REPO"] != "registry.example/acme/devcontainer-cache" {
 		t.Errorf("ENVBUILDER_CACHE_REPO = %q, want the cache repo", env["ENVBUILDER_CACHE_REPO"])
 	}
 	if env["ENVBUILDER_PUSH_IMAGE"] != "true" {
@@ -343,7 +343,6 @@ func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 	}
 	grpc := &GRPCWorkerConfig{
 		Endpoint:         "leader:9090",
-		Token:            "secret",
 		RepoURL:          "https://github.com/guettli/sharedinbox",
 		HeadBranch:       "main",
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
@@ -777,10 +776,12 @@ func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
 			HeadBranch:       "main",
 			CredentialHelper: "!/bin/true",
 			Endpoint:         "runstore:9090",
-			Token:            "tok",
 		},
 	}
-	runDir := t.TempDir()
+	runDir := filepath.Join(t.TempDir(), "acme", "issues", "42.meta", "run-20260101T000000Z")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	spec := agent.StartSpec{
 		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
 		Session:    "agentloop-acme-issue-42-code",
@@ -2165,7 +2166,6 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 		HeadBranch:       "main",
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
 		Endpoint:         "agentloop-runstore.agentloop.svc:8090",
-		Token:            "s3cr3t",
 	}
 
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "/w/issues/42.meta/run-1/acpx-config", issue, spec, grpc)
@@ -2196,8 +2196,11 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 	if got["RUNSTORE_ENDPOINT"] != "agentloop-runstore.agentloop.svc:8090" {
 		t.Errorf("RUNSTORE_ENDPOINT = %q", got["RUNSTORE_ENDPOINT"])
 	}
-	if got["RUNSTORE_TOKEN"] != "s3cr3t" {
-		t.Errorf("RUNSTORE_TOKEN = %q", got["RUNSTORE_TOKEN"])
+	if got["RUNSTORE_TOKEN_FILE"] != RunStoreTokenFile {
+		t.Errorf("RUNSTORE_TOKEN_FILE = %q, want %q", got["RUNSTORE_TOKEN_FILE"], RunStoreTokenFile)
+	}
+	if _, has := got["RUNSTORE_TOKEN"]; has {
+		t.Error("worker env still carries the shared RUNSTORE_TOKEN")
 	}
 }
 
@@ -2266,7 +2269,6 @@ func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
 					HeadBranch:       "main",
 					CredentialHelper: "!/bin/true",
 					Endpoint:         "runstore:9090",
-					Token:            "tok",
 				}
 			}
 			// The grace is spelled out above rather than recomputed from the
@@ -2283,7 +2285,10 @@ func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
 				t.Errorf("WatchdogGrace (%s) is under the unschedulable grace (%s)", grace, d.grace())
 			}
 
-			runDir := t.TempDir()
+			runDir := filepath.Join(t.TempDir(), "acme", "issues", "42.meta", "run-20260101T000000Z")
+			if err := os.MkdirAll(runDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, agent.StartSpec{
 				Config:     &agent.Config{Agent: "claude", Timeout: budgetSecs},
 				Session:    "agentloop-acme-issue-42-code",

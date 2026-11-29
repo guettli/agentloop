@@ -15,10 +15,12 @@ import (
 type recordingDispatcher struct {
 	localTestDispatcher
 	lastConfig *agent.Config
+	lastIssue  agent.Issue
 }
 
 func (d *recordingDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent.StartSpec) (lock.Info, error) {
 	d.lastConfig = spec.Config
+	d.lastIssue = issue
 	return d.localTestDispatcher.Start(ctx, issue, spec)
 }
 

@@ -50,6 +50,20 @@ type Config struct {
 	// RPDisplayName is shown by the platform's passkey UI.
 	RPDisplayName string
 
+	// WorkspaceIdleTimeout pauses a workspace without an open SSH tunnel
+	// after this long (#1551); 0 never pauses.
+	WorkspaceIdleTimeout time.Duration
+
+	// SSHAliasPrefix overrides the prefix of ssh host aliases
+	// (<prefix>--<repo>--<workspace>); empty derives it from the public
+	// origin (sshprefix.go, #1546).
+	SSHAliasPrefix string
+
+	// ClientsDir holds the agentloop client binaries served at
+	// /downloads/agentloop/<os>/<arch> (#1516 B4); empty means
+	// defaultClientsDir, where the container image puts them.
+	ClientsDir string
+
 	// Origins is the set of allowed browser origins (e.g.
 	// "https://agentloop.example.com", "http://localhost:8080"). Required.
 	Origins []string
@@ -303,6 +317,19 @@ type Server struct {
 	claudeAuth *claudeAuth
 	geminiAuth *geminiAuth
 
+	// takeoverMu serialises developer takeovers and handbacks (#1516 B3).
+	takeoverMu sync.Mutex
+
+	// cliLogins holds the device logins of `agentloop login` (#1516 B4).
+	cliLogins *cliLogins
+
+	// wsActivity counts open SSH tunnels for the idle timer (#1551).
+	wsActivity *workspaceActivity
+
+	// workspaceGitTransport, when set, carries the workspace git proxy's
+	// upstream requests (tests point it at a TLS test server).
+	workspaceGitTransport http.RoundTripper
+
 	// pollerMu guards poller against concurrent read/write between the
 	// goroutine that owns RunEventPoller and request handlers that read the
 	// cached dashboard snapshot off it (issue #908).
@@ -312,6 +339,11 @@ type Server struct {
 
 // New constructs a Server.
 func New(cfg Config) (*Server, error) {
+	if cfg.SSHAliasPrefix != "" {
+		if err := validSSHAliasPrefix(cfg.SSHAliasPrefix); err != nil {
+			return nil, fmt.Errorf("--ssh-alias-prefix: %w", err)
+		}
+	}
 	if cfg.RPID == "" {
 		return nil, fmt.Errorf("passkey-domain is required")
 	}
@@ -345,7 +377,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ListForgeRepos == nil {
 		cfg.ListForgeRepos = defaultForgeRepoLister
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth()}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth(), cliLogins: newCLILogins(), wsActivity: newWorkspaceActivity(time.Now())}
 	s.routes()
 	return s, nil
 }
@@ -496,6 +528,10 @@ func (s *Server) routes() {
 	// secret rather than a session cookie.
 	s.mux.HandleFunc("POST /alerts/{loop}", s.handleAlert)
 
+	// The workspace git proxy (#1516 B3) authenticates itself with the
+	// short-lived per-repo token a workspace's clone-repo carries.
+	s.mux.HandleFunc(workspaceGitPrefix+"{repo}/{op...}", s.handleWorkspaceGit)
+
 	// /metrics is intentionally unauthenticated: Prometheus scrapers do not
 	// carry session cookies. The operator binds the listener to localhost or
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
@@ -546,6 +582,19 @@ func (s *Server) routes() {
 	// pty session that does not fit the CRUD spec surface. Authenticated
 	// per-handler (operator only). Registered before mountAPIv1 so these exact
 	// paths are owned here and never collide with the generated surface.
+	// Device login for `agentloop login` (#1516 B4, clilogin.go). start and
+	// poll are unauthenticated (the device code is the poller's secret);
+	// lookup and decide take a browser session only.
+	s.mux.HandleFunc("GET /api/v1/server-info", s.handleServerInfo)
+	s.mux.HandleFunc("POST /api/v1/cli-login/start", s.handleCLILoginStart)
+	s.mux.HandleFunc("POST /api/v1/cli-login/poll", s.handleCLILoginPoll)
+	s.mux.HandleFunc("POST /api/v1/cli-login/lookup", s.handleCLILoginLookup)
+	s.mux.HandleFunc("POST /api/v1/cli-login/decide", s.handleCLILoginDecide)
+
+	// The small agentloop client for developer machines (#1516 B4,
+	// downloads.go). Unauthenticated: the binaries are in the public image.
+	s.mux.HandleFunc("GET /downloads/agentloop/{os}/{arch}", s.handleClientDownload)
+
 	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
@@ -662,6 +711,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /loops/{loop}/health", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /stats/runs", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /changelog", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /cli-login", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos/{name}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos/{name}/chat", s.handleSPAIndex)

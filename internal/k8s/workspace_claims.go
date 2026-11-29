@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,7 +21,8 @@ import (
 // SandboxTemplate (WorkspaceTemplates keeps both). The pool has no replicas:
 // the controller creates each workspace's Sandbox from the template when it is
 // claimed ("cold path") and deletes it with the claim, its owner. The claim
-// sets the branch for the template's clone-repo init container.
+// sets the branch for the template's clone-repo init container and the
+// owner's SSH keys for the worker container's sshd (B2, workspace_ssh.go).
 
 const (
 	sandboxWarmPoolAPIVersion = "extensions.agents.x-k8s.io/v1beta1"
@@ -31,8 +34,14 @@ const (
 
 	// workspaceOwnerAnnotation and workspaceBranchAnnotation record who
 	// created a workspace and which branch it checked out.
-	workspaceOwnerAnnotation  = "agentloop.io/workspace-owner"
-	workspaceBranchAnnotation = "agentloop.io/workspace-branch"
+	workspaceOwnerAnnotation = "agentloop.io/workspace-owner"
+	// workspaceLastActiveAnnotation is when the workspace's last SSH tunnel
+	// closed (RFC 3339), for the idle timer (#1551).
+	workspaceLastActiveAnnotation = "agentloop.io/last-active"
+	workspaceBranchAnnotation     = "agentloop.io/workspace-branch"
+	// workspaceSSHKeysAnnotation records how many of the owner's SSH keys the
+	// workspace was given.
+	workspaceSSHKeysAnnotation = "agentloop.io/workspace-ssh-keys"
 	// workspaceClaimLabel marks claims agentloop created; listing and deleting
 	// select on it, so other claims in the namespace are never touched.
 	workspaceClaimLabel = "agentloop.io/workspace"
@@ -58,11 +67,20 @@ type nameRef struct {
 	Name string `json:"name"`
 }
 
-func buildWorkspacePool(namespace, loopName string) *sandboxWarmPool {
+// buildWorkspacePool returns the loop's pool, owned by the loop's
+// SandboxTemplate (templateUID). Not a controller reference: agentloop, not
+// the template, writes the pool.
+func buildWorkspacePool(namespace, loopName, templateUID string) *sandboxWarmPool {
 	return &sandboxWarmPool{
 		APIVersion: sandboxWarmPoolAPIVersion,
 		Kind:       sandboxWarmPoolKind,
-		Metadata:   ObjectMeta{Name: WorkspacePoolName(loopName), Namespace: namespace, Labels: workspaceLabels(loopName)},
+		Metadata: ObjectMeta{
+			Name: WorkspacePoolName(loopName), Namespace: namespace, Labels: workspaceLabels(loopName),
+			OwnerReferences: []OwnerReference{{
+				APIVersion: sandboxTemplateAPIVersion, Kind: sandboxTemplateKind,
+				Name: WorkspaceTemplateName(loopName), UID: templateUID,
+			}},
+		},
 		Spec: sandboxWarmPoolSpec{
 			Replicas:           0,
 			SandboxTemplateRef: nameRef{Name: WorkspaceTemplateName(loopName)},
@@ -70,8 +88,10 @@ func buildWorkspacePool(namespace, loopName string) *sandboxWarmPool {
 	}
 }
 
-// applyWarmPool creates want, or updates the existing pool's spec and our
-// labels, keeping everything else on it (as applySandboxTemplate does).
+// applyWarmPool creates want, or updates the existing pool's spec, our labels
+// and our owner reference, keeping everything else on it (as
+// applySandboxTemplate does). A reference to an earlier template of the same
+// name is replaced; references to other owners are kept.
 func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) error {
 	collection := fmt.Sprintf(sandboxWarmPoolsPath, want.Metadata.Namespace)
 	path := collection + "/" + want.Metadata.Name
@@ -98,11 +118,53 @@ func applyWarmPool(ctx context.Context, client *Client, want *sandboxWarmPool) e
 		labels[k] = v
 	}
 	meta["labels"] = labels
+	meta["ownerReferences"] = mergeOwnerReferences(meta, want.Metadata.OwnerReferences)
 	existing["spec"] = want.Spec
 	if err := client.do(ctx, http.MethodPut, path, existing, nil); err != nil {
 		return fmt.Errorf("k8s: update SandboxWarmPool %s: %w", path, err)
 	}
 	return nil
+}
+
+// mergeOwnerReferences returns the stored object's owner references with ours
+// in place of any reference to the same owner (an earlier UID, another
+// version of its group); references to other owners are kept.
+func mergeOwnerReferences(meta map[string]any, ours []OwnerReference) []any {
+	refs, _ := meta["ownerReferences"].([]any)
+	kept := make([]any, 0, len(refs)+len(ours))
+	for _, raw := range refs {
+		ref, _ := raw.(map[string]any)
+		if ownsSameAs(ref, ours) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	for _, ref := range ours {
+		kept = append(kept, ref)
+	}
+	return kept
+}
+
+// ownsSameAs reports whether a stored owner reference names the same owner
+// (API group, kind and name) as one of ours, possibly with an older UID or
+// another version of the group.
+func ownsSameAs(ref map[string]any, ours []OwnerReference) bool {
+	apiVersion, _ := ref["apiVersion"].(string)
+	for _, o := range ours {
+		if apiGroup(apiVersion) == apiGroup(o.APIVersion) && ref["kind"] == o.Kind && ref["name"] == o.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// apiGroup returns the group of an apiVersion ("" for the core "v1").
+func apiGroup(apiVersion string) string {
+	group, _, found := strings.Cut(apiVersion, "/")
+	if !found {
+		return ""
+	}
+	return group
 }
 
 // Workspace is one IDE workspace of a loop.
@@ -118,6 +180,16 @@ type Workspace struct {
 	Message string
 	// Sandbox is the Sandbox (and Pod) name once the controller made it.
 	Sandbox string
+	// SSHKeys is how many of the owner's SSH keys the workspace accepts.
+	SSHKeys int
+	// SSHUser is the login name of the workspace's sshd, read from its
+	// banner; "" while not ready or for an image without it.
+	SSHUser string
+	// Suspended: the workspace's Sandbox is paused (no Pod); its PVC keeps
+	// the state until it is resumed (#1551).
+	Suspended bool
+	// LastActive is when its last SSH tunnel closed; zero if none has.
+	LastActive time.Time
 }
 
 // ErrWorkspaceNotFound is returned for a workspace that does not exist in
@@ -212,6 +284,10 @@ func (c sandboxClaim) workspace() Workspace {
 		Sandbox: c.Status.Sandbox.Name,
 		Reason:  "Pending",
 	}
+	w.SSHKeys, _ = strconv.Atoi(c.Metadata.Annotations[workspaceSSHKeysAnnotation])
+	if t, err := time.Parse(time.RFC3339, c.Metadata.Annotations[workspaceLastActiveAnnotation]); err == nil {
+		w.LastActive = t
+	}
 	if c.Metadata.CreationTimestamp != nil {
 		w.Created = *c.Metadata.CreationTimestamp
 	}
@@ -222,14 +298,41 @@ func (c sandboxClaim) workspace() Workspace {
 			w.Message = cond.Message
 		}
 	}
+	// agent-sandbox reports a paused Sandbox on the claim as Ready=False
+	// with this reason (verified on v1.0.8).
+	w.Suspended = !w.Ready && w.Reason == sandboxSuspendedReason
 	return w
 }
 
-// CreateWorkspace claims a new workspace of loopName for owner, checking out
-// branch ("" = the loop's base branch). A branch needs the template's
-// clone-repo init container (devcontainer mode with RunStore clone); other
-// workspaces have no checkout to put it in.
-func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, branch, owner string) (*Workspace, error) {
+// WorkspaceRequest is what a new workspace is created with.
+type WorkspaceRequest struct {
+	// Branch is the branch to check out; "" is the loop's base branch.
+	Branch string
+	// Owner is the user the workspace belongs to.
+	Owner string
+	// SSHKeys are the authorized_keys lines the workspace's sshd accepts.
+	SSHKeys []string
+	// GitURL and GitToken, when set, make clone-repo clone through the
+	// daemon's read-only git proxy (#1516 B3) instead of from the forge
+	// directly, so private repos clone without a forge credential in the
+	// Pod. GitToken is a short-lived token for this one repo.
+	GitURL   string
+	GitToken string
+}
+
+// WorkspaceGitURLEnv and WorkspaceGitTokenEnv are the clone-repo env vars a
+// claim sets to clone through the daemon's git proxy.
+const (
+	WorkspaceGitURLEnv   = "AGENTLOOP_WORKSPACE_GIT_URL"
+	WorkspaceGitTokenEnv = "AGENTLOOP_WORKSPACE_GIT_TOKEN"
+)
+
+// CreateWorkspace claims a new workspace of loopName for req.Owner. A branch
+// needs the template's clone-repo init container (devcontainer mode with
+// RunStore clone); other workspaces have no checkout to put it in. The git
+// proxy credentials go to clone-repo only, and only when there is one.
+func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName string, req WorkspaceRequest) (*Workspace, error) {
+	branch, owner, sshKeys := req.Branch, req.Owner, req.SSHKeys
 	if !ValidBranch(branch) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidBranch, branch)
 	}
@@ -240,15 +343,32 @@ func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, b
 		return nil, fmt.Errorf("k8s: get SandboxWarmPool %s: %w", poolPath, err)
 	}
 	var env []claimEnv
-	if branch != "" {
+	if branch != "" || req.GitURL != "" {
 		hasClone, err := templateHasInit(ctx, client, namespace, WorkspaceTemplateName(loopName), "clone-repo")
 		if err != nil {
 			return nil, err
 		}
-		if !hasClone {
+		if !hasClone && branch != "" {
 			return nil, fmt.Errorf("%w: loop %s's workspaces have no checkout to switch to %q (only devcontainer loops clone)", ErrInvalidBranch, loopName, branch)
 		}
-		env = []claimEnv{{ContainerName: "clone-repo", Name: WorkspaceBranchEnv, Value: branch}}
+		if hasClone && branch != "" {
+			env = append(env, claimEnv{ContainerName: "clone-repo", Name: WorkspaceBranchEnv, Value: branch})
+		}
+		if hasClone && req.GitURL != "" {
+			env = append(env,
+				claimEnv{ContainerName: "clone-repo", Name: WorkspaceGitURLEnv, Value: req.GitURL},
+				claimEnv{ContainerName: "clone-repo", Name: WorkspaceGitTokenEnv, Value: req.GitToken})
+		}
+	}
+	for _, k := range sshKeys {
+		if strings.ContainsAny(k, "\r\n") {
+			return nil, fmt.Errorf("k8s: SSH key with a line break")
+		}
+	}
+	if len(sshKeys) > 0 {
+		// No container name: agent-sandbox gives it to the template's first
+		// container, the workspace's (podspec puts the sidecar after it).
+		env = append(env, claimEnv{Name: WorkspaceAuthorizedKeysEnv, Value: strings.Join(sshKeys, "\n")})
 	}
 	suffix := make([]byte, 3)
 	if _, err := rand.Read(suffix); err != nil {
@@ -263,10 +383,14 @@ func CreateWorkspace(ctx context.Context, client *Client, namespace, loopName, b
 		APIVersion: sandboxClaimAPIVersion,
 		Kind:       sandboxClaimKind,
 		Metadata: claimMeta{
-			Name:        name,
-			Namespace:   namespace,
-			Labels:      workspaceClaimLabels(loopName),
-			Annotations: map[string]string{workspaceOwnerAnnotation: owner, workspaceBranchAnnotation: branch},
+			Name:      name,
+			Namespace: namespace,
+			Labels:    workspaceClaimLabels(loopName),
+			Annotations: map[string]string{
+				workspaceOwnerAnnotation:   owner,
+				workspaceBranchAnnotation:  branch,
+				workspaceSSHKeysAnnotation: strconv.Itoa(len(sshKeys)),
+			},
 		},
 		Spec: sandboxClaimSpec{WarmPoolRef: nameRef{Name: WorkspacePoolName(loopName)}, Env: env},
 	}
@@ -312,14 +436,24 @@ func ListWorkspaces(ctx context.Context, client *Client, namespace, loopName str
 	if err := client.do(ctx, http.MethodGet, path, nil, &list); err != nil {
 		return nil, fmt.Errorf("k8s: list SandboxClaims: %w", err)
 	}
-	out := make([]Workspace, 0, len(list.Items))
-	for _, c := range list.Items {
-		w := c.workspace()
-		if !w.Ready && w.Sandbox != "" {
-			explainWorkspacePod(ctx, client, namespace, &w)
+	out := make([]Workspace, len(list.Items))
+	var wg sync.WaitGroup
+	for i, c := range list.Items {
+		out[i] = c.workspace()
+		w := &out[i]
+		switch {
+		case !w.Ready && w.Sandbox != "":
+			explainWorkspacePod(ctx, client, namespace, w)
+		case w.Ready && w.Sandbox != "":
+			// Probing dials each Pod; do them side by side.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fillSSHUser(ctx, client, namespace, w)
+			}()
 		}
-		out = append(out, w)
 	}
+	wg.Wait()
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].Created.Equal(out[j].Created) {
 			return out[i].Created.After(out[j].Created)

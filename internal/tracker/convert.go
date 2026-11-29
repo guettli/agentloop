@@ -67,6 +67,7 @@ func prRowFromDetail(d *PRDetail) forgemirror.PRRow {
 		HeadSHA:      "",
 		BaseBranch:   d.Base,
 		HTMLURL:      d.HTMLURL,
+		Author:       d.Author,
 		Labels:       d.Labels,
 		UpdatedAt:    d.UpdatedAt,
 	}
@@ -108,6 +109,7 @@ func prDetailFromRow(r forgemirror.PRRow) *PRDetail {
 		Head:         r.HeadBranch,
 		Base:         r.BaseBranch,
 		HTMLURL:      r.HTMLURL,
+		Author:       r.Author,
 		Labels:       append([]string(nil), r.Labels...),
 		UpdatedAt:    r.UpdatedAt,
 	}

@@ -91,13 +91,31 @@ const MergeStateBehind = "BEHIND"
 // on labels (e.g. skip plan PRs while reaping orphan code PRs) without a
 // per-PR GetPR round-trip. FindPRByBranchPrefix leaves it empty — that caller
 // already has the issue-side label state.
+//
+// Author is the login that opened the PR. The loop only maps a PR to an issue
+// when its author is allowlisted (guettli/agentloop#1596), so every source that
+// can carry it does; "" means the source did not say.
 type PR struct {
 	Number  int
 	Head    string
 	Base    string
 	HeadSHA string
 	HTMLURL string
+	Author  string
 	Labels  []string
+}
+
+// PRAcceptFunc decides whether a PR found by its head branch may be treated as
+// the issue's PR. The branch name alone is not proof: anyone can open a fork PR
+// from a branch named "issue-42-x", so the loop passes a predicate that checks
+// the author against its allowlist (guettli/agentloop#1596). The branch-prefix
+// lookups skip a rejected PR and keep scanning, so a stranger's PR cannot hide
+// the real one. A nil PRAcceptFunc accepts every PR.
+type PRAcceptFunc func(PR) bool
+
+// accepts reports whether pr passes f; a nil f accepts everything.
+func (f PRAcceptFunc) accepts(pr PR) bool {
+	return f == nil || f(pr)
 }
 
 // PRDetail carries the per-PR fields the auto-merge flow consults: state,
@@ -125,7 +143,9 @@ type PRDetail struct {
 	Head             string
 	Base             string
 	HTMLURL          string
-	Labels           []string
+	// Author is the login that opened the PR ("" when the forge did not say).
+	Author string
+	Labels []string
 	// UpdatedAt is the forge's last-updated timestamp. The forge mirror needs
 	// it as the monotonic key for UpsertPR: without a real timestamp every PR
 	// reconcile is rejected by the updated_at guard and mergeability never
@@ -199,11 +219,13 @@ type Tracker interface {
 	ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error)
 
 	// FindPRByBranchPrefix returns the first open PR whose head branch
-	// starts with prefix, with HeadSHA resolved. It returns (nil, nil) when
-	// no such PR exists yet (the agent may still be opening it). The prefix
-	// match accommodates the agent's "issue-<N>-<slug>" naming convention,
-	// where only the issue-N- part is known to the caller.
-	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+	// starts with prefix and that accept admits, with HeadSHA resolved. It
+	// returns (nil, nil) when no such PR exists yet (the agent may still be
+	// opening it). The prefix match accommodates the agent's
+	// "issue-<N>-<slug>" naming convention, where only the issue-N- part is
+	// known to the caller. A PR accept rejects is skipped, not a stop: the
+	// scan continues to the next match (see PRAcceptFunc).
+	FindPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error)
 
 	// FindMergedPRByBranchPrefix returns the most recent merged PR whose
 	// head branch started with prefix. HeadSHA is left empty — the head
@@ -212,8 +234,9 @@ type Tracker interface {
 	// not need it. Returns (nil, nil) when no merged PR matches. Used as a
 	// safety net when an issue is still open but its code PR merged
 	// out-of-band and the forge's "Closes #N" auto-close did not fire
-	// (cross-repo linkage, Forgejo/Gitea, edited PR body, ...).
-	FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+	// (cross-repo linkage, Forgejo/Gitea, edited PR body, ...). PRs accept
+	// rejects are skipped, as in FindPRByBranchPrefix.
+	FindMergedPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error)
 
 	// GetCIStatus returns the combined CI conclusion for the head commit sha
 	// on branch: CIStatusSuccess, CIStatusFailure or CIStatusPending. It folds
@@ -318,7 +341,13 @@ type Tracker interface {
 	// "merge" or "rebase"). Implementations forward to the forge's native
 	// merge so branch-protection rules, required checks and squash-commit
 	// conventions are honoured.
-	MergePR(ctx context.Context, number int, method string) error
+	//
+	// A non-empty sha pins the merge to that head commit: the forge refuses
+	// it if the PR head has moved on, and MergePR returns ErrMergeHeadMoved.
+	// The auto-merge flow pins to the commit that was reviewed and CI-checked,
+	// so a commit pushed after the decision is never merged unseen
+	// (guettli/agentloop#1596). An empty sha merges whatever the head is.
+	MergePR(ctx context.Context, number int, method, sha string) error
 
 	// UpdatePRBranch updates the PR's head branch with the latest base
 	// branch (the forge-side "Update branch" button). The auto-merge flow
@@ -956,7 +985,7 @@ func (c *Client) ListIssueComments(ctx context.Context, number int) ([]forges.Co
 // FindPRByBranchPrefix walks open PRs and returns the first one whose head
 // branch starts with prefix. HeadSHA is resolved via Branches().List because
 // the forge's PullRequest abstraction does not carry the head SHA.
-func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error) {
 	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "open",
 	})
@@ -967,17 +996,24 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
+		out := PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			Base:    pr.Base,
+			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
+		}
+		// Filter before resolving the SHA: a rejected PR must not cost a
+		// branch lookup.
+		if !accept.accepts(out) {
+			continue
+		}
 		sha, err := c.branchSHA(ctx, pr.Head)
 		if err != nil {
 			return nil, err
 		}
-		return &PR{
-			Number:  pr.Number,
-			Head:    pr.Head,
-			Base:    pr.Base,
-			HeadSHA: sha,
-			HTMLURL: pr.HTMLURL,
-		}, nil
+		out.HeadSHA = sha
+		return &out, nil
 	}
 	return nil, nil
 }
@@ -988,7 +1024,7 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 // lookup is issued — the safety-net caller (pollAutoMerge, issue #893) only
 // needs the PR number and HTML URL to close the stranded issue and leave a
 // linking comment.
-func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string, accept PRAcceptFunc) (*PR, error) {
 	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "merged",
 		Sort:  "updated",
@@ -1001,12 +1037,17 @@ func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) 
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
-		return &PR{
+		out := PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
-		}, nil
+			Author:  pr.Author.Login,
+		}
+		if !accept.accepts(out) {
+			continue
+		}
+		return &out, nil
 	}
 	return nil, nil
 }
@@ -1091,12 +1132,8 @@ func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, erro
 // giteaBranchSHA fetches a single branch via the Gitea/Forgejo REST API.
 // Codeberg is Forgejo and shares the same endpoint shape.
 func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://" + c.domain + "/api/v1"
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+		c.giteaAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", fmt.Errorf("build branch request: %w", err)
@@ -1200,14 +1237,7 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 		if err != nil && !errors.Is(err, forges.ErrNotFound) {
 			return "", fmt.Errorf("list workflow runs: %w", err)
 		}
-		// Runs come back newest-first, so the first run seen per workflow is the
-		// latest attempt for this commit.
-		seen := map[string]bool{}
-		for _, run := range runs {
-			if run.SHA != sha || seen[run.Title] {
-				continue
-			}
-			seen[run.Title] = true
+		for _, run := range latestRunsForSHA(runs, sha) {
 			verdicts = append(verdicts, workflowRunVerdict(run.Status, run.Conclusion))
 		}
 	}
@@ -1231,6 +1261,71 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 	}
 
 	return combineCIVerdicts(verdicts), nil
+}
+
+// CIRunningReporter is an optional Tracker capability (issue #1574): it tells
+// a CI that is pending because a workflow run is actively executing apart from
+// one that is pending because nothing has started (no check queued, runner
+// stuck, workflow misconfigured). The CI-pending watchdog only applies its
+// short deadline to the latter. Trackers that do not implement it keep the
+// old behaviour, where every pending verdict counts toward the short deadline.
+type CIRunningReporter interface {
+	// IsCIRunning reports whether at least one of the latest workflow runs
+	// for head commit sha on branch is actively executing.
+	IsCIRunning(ctx context.Context, branch, sha string) (bool, error)
+}
+
+// IsCIRunning implements CIRunningReporter. It looks only at the latest run per
+// workflow for sha, the same selection GetCIStatus uses. Legacy commit
+// statuses cannot tell queued from running, so they never count as running.
+func (c *Client) IsCIRunning(ctx context.Context, branch, sha string) (bool, error) {
+	if branch == "" || sha == "" {
+		return false, nil
+	}
+	runs, err := c.forge.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
+	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list workflow runs: %w", err)
+	}
+	for _, run := range latestRunsForSHA(runs, sha) {
+		if workflowRunIsRunning(run.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// latestRunsForSHA selects, from runs listed newest-first, the latest attempt
+// per workflow (keyed by Title) for head commit sha. A re-run supersedes the
+// earlier attempts, and runs of other commits on the branch are ignored.
+// GetCIStatus and IsCIRunning share it so their run selection cannot drift.
+func latestRunsForSHA(runs []forges.CIRun, sha string) []forges.CIRun {
+	seen := map[string]bool{}
+	var out []forges.CIRun
+	for _, run := range runs {
+		if run.SHA != sha || seen[run.Title] {
+			continue
+		}
+		seen[run.Title] = true
+		out = append(out, run)
+	}
+	return out
+}
+
+// workflowRunIsRunning reports whether a run status means "executing now":
+// in_progress (GitHub, Gitea) or running (GitLab); both spellings are accepted
+// for every forge.
+// Queued, waiting, pending and requested runs have not started, so they are
+// what the short CI-pending deadline exists to catch.
+func workflowRunIsRunning(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "in_progress", "running":
+		return true
+	default:
+		return false
+	}
 }
 
 // workflowRunVerdict maps one workflow/pipeline run to a CI status. A run that
@@ -1305,6 +1400,7 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 		Head:             pr.Head,
 		Base:             pr.Base,
 		HTMLURL:          pr.HTMLURL,
+		Author:           pr.Author.Login,
 		Labels:           labels,
 		UpdatedAt:        pr.UpdatedAt,
 	}, nil
@@ -1376,7 +1472,15 @@ func (c *Client) githubMergeInfo(ctx context.Context, number int) (Mergeability,
 	return MergeableNo, state, true
 }
 
-func (c *Client) MergePR(ctx context.Context, number int, method string) error {
+func (c *Client) MergePR(ctx context.Context, number int, method, sha string) error {
+	if sha != "" {
+		switch c.forgeType {
+		case forges.GitHub, forges.Gitea, forges.Forgejo:
+			return c.mergePRAtSHA(ctx, number, method, sha)
+		}
+		// Other forges have no pinned merge we drive; fall back to the
+		// unpinned merge (agentloop supports GitHub, Gitea and Forgejo).
+	}
 	return c.forge.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
 		Method: method,
 	})
@@ -1412,6 +1516,7 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
 			Labels:  labelNames(pr.Labels),
 		})
 	}
@@ -1435,6 +1540,7 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			Author:  pr.Author.Login,
 			Labels:  labelNames(pr.Labels),
 		})
 	}

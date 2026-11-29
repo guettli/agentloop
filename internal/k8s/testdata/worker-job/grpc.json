@@ -17,6 +17,10 @@
     "backoffLimit": 0,
     "template": {
       "metadata": {
+        "annotations": {
+          "agentloop.io/run-ts": "20260101T000000Z",
+          "agentloop.io/session": "agentloop-acme-issue-42-code"
+        },
         "labels": {
           "agentloop.io/issue": "42",
           "agentloop.io/kind": "issue",
@@ -27,6 +31,7 @@
         "name": "agentloop-acme-issue-42-run-20260101t000000z"
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "args": [
@@ -38,11 +43,11 @@
               "--clone-dir",
               "/data/agentloop/acme/issues/42",
               "--prompt",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md",
               "--output",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/output.json",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json",
               "--stderr",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/stderr",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr",
               "--repo-url",
               "https://forge.example/acme/acme.git",
               "--head-branch",
@@ -75,8 +80,8 @@
                 "value": "agentloop-runstore.agentloop.svc:9090"
               },
               {
-                "name": "RUNSTORE_TOKEN",
-                "value": "runstore-token"
+                "name": "RUNSTORE_TOKEN_FILE",
+                "value": "/run/agentloop/runstore/token"
               }
             ],
             "envFrom": [
@@ -126,6 +131,10 @@
                 "mountPath": "/run/agentloop/secrets/issue",
                 "name": "agentloop-secret-issue",
                 "readOnly": true
+              },
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token"
               }
             ]
           }
@@ -143,6 +152,45 @@
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "prep",
             "terminationMessagePolicy": "FallbackToLogsOnError"
+          },
+          {
+            "command": [
+              "sh",
+              "-c",
+              "cp /var/run/secrets/agentloop-runstore/token /run/agentloop/runstore/token \u0026\u0026 chmod 0444 /run/agentloop/runstore/token"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "runstore-token",
+            "resources": {
+              "limits": {
+                "memory": "64Mi"
+              },
+              "requests": {
+                "cpu": "10m",
+                "memory": "16Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "readOnlyRootFilesystem": true
+            },
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/var/run/secrets/agentloop-runstore",
+                "name": "agentloop-runstore-token-src",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token"
+              }
+            ]
           }
         ],
         "restartPolicy": "Never",
@@ -184,6 +232,27 @@
               "optional": true,
               "secretName": "agentloop-repo-acme-issue-42-files"
             }
+          },
+          {
+            "name": "agentloop-runstore-token-src",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "agentloop-runstore",
+                    "expirationSeconds": 4080,
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "1Mi"
+            },
+            "name": "agentloop-runstore-token"
           }
         ]
       }

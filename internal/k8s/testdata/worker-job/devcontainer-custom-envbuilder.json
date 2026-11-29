@@ -27,6 +27,7 @@
         "name": "agentloop-acme-issue-42-run-20260101t000000z"
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "env": [
@@ -56,7 +57,7 @@
               },
               {
                 "name": "ENVBUILDER_INIT_SCRIPT",
-                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42/run-20260101T000000Z/stderr' '--acpx-config' '$ROOT/acme/issues/42/run-20260101T000000Z/acpx-config'"
+                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr' '--acpx-config' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/acpx-config'"
               },
               {
                 "name": "ENVBUILDER_FALLBACK_IMAGE",

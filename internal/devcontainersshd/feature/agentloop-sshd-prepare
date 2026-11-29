@@ -30,3 +30,10 @@ for f in /etc/group /etc/gshadow; do
 done
 
 install -d -m 0755 /run/sshd
+
+# The workspace user, for agentloop-sshd's banner: the launcher only knows
+# its uid, and two passwd entries can share it (ubuntu and the devcontainer
+# user, both 1000).
+if [ -n "$user" ]; then
+	printf '%s\n' "$user" >/run/sshd/agentloop-user
+fi

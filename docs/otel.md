@@ -4,7 +4,7 @@ AgentLoop is both an OpenTelemetry *producer* and an OpenTelemetry *reader*.
 It emits all three signals — logs, metrics and traces — over OTLP, and it
 reads spans and logs back to render the CI viewer at `/ci/<traceID>`.
 
-In production, the daemon, worker Pods and local CI runners emit OTLP to an
+In production, the daemon and worker Pods emit OTLP to an
 in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
 The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
 logs and traces to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
@@ -80,15 +80,15 @@ read-only user:
 export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9000/otel?dial_timeout=10s"
 ```
 
-`CLICKHOUSE_DSN` is **mandatory** for `daemon` and `serve` (issue #646):
-agentloop depends on the otelhouse ClickHouse infra with no fallback, so an
-empty DSN or an unopenable DSN is a hard startup failure. The read side is
+`CLICKHOUSE_DSN` is optional (issue #1036): without it, or if ClickHouse is
+unreachable at startup, the daemon logs a warning and the CI trace viewer,
+`/explore` answer 503 (the forge-API usage panel reads VictoriaMetrics via
+`VICTORIAMETRICS_URL` instead). The read side is
 *not* a separate database: what the read-only user sees of the shared tables is
 decided in ClickHouse. otelhouse can scope it with **row policies** on
-`ResourceAttributes['tenant']` to agentloop's own rows. The reference
-deployment instead grants `agentloop_ro` every row (gitops#1045), so the CI
-viewer and `/explore` show all tenants' logs and traces to anyone logged into
-the Web UI. Treat Web UI access accordingly.
+`ResourceAttributes['tenant']` to agentloop's own rows. Without row policies,
+the CI viewer and `/explore` show all tenants' logs and traces to anyone
+logged into the Web UI. Treat Web UI access accordingly.
 
 Logging has two knobs of its own:
 
@@ -154,6 +154,10 @@ review lane is parked because the reviewing agent cannot start — a condition
 that deliberately escalates nothing, so no other instrument moves for it), and
 `agentloop_probe_hold` (1 while the whole loop is paused because the repo's
 capability probe keeps failing — likewise escalation-free).
+`agentloop_model_proxy_tokens_total` and
+`agentloop_model_proxy_requests_total` meter the tokens that runs use through
+the model proxy, per loop and model (see
+[KUBERNETES.md](../KUBERNETES.md#model-proxy-the-api-key-stays-in-the-daemon)).
 [`docs/alerting/`](alerting/) ships ready-to-load
 Prometheus rules and an Alertmanager route example for all six — the
 metric-backed alternative to the in-process shoutrrr notifier described in
@@ -228,38 +232,17 @@ whichever your exporter prefers.
 
 ### AgentLoop's own CI
 
-`.github/workflows/ci.yml` is exactly this case, with two differences worth
-knowing (issue #1062).
-
-**It exports to the in-cluster collector, not to the gateway.** The gateway
-lives on `tc` and is reachable only over the WireGuard tunnel, while the CI
-runners are Pods in the same cluster as the daemon — so they post to
-`http://otel-collector.agentloop.svc.cluster.local:4318` and let the
-collector queue to disk, hold the tenant JWT and forward over the tunnel. A
-tunnel blip mid-run therefore costs nothing, and no OTLP credential has to
-exist as a GitHub secret.
-
-**Every run is stamped with `ci.*` resource attributes**, so a run's duration
-can be tied to the commit that produced it:
-
-| Attribute | Value |
-| --- | --- |
-| `ci.repo` | `guettli/agentloop` |
-| `ci.commit` | the **head** commit — on `pull_request`, `github.sha` is the ephemeral merge commit and is useless for attribution |
-| `ci.branch` | the source branch (`github.head_ref` on PRs, `github.ref_name` otherwise) |
-| `ci.event` | `push`, `pull_request`, `workflow_dispatch` |
-| `ci.run_id`, `ci.run_attempt`, `ci.actor` | the GitHub run identity |
-
-Dagger stamps its own `dagger.io/git.*` and `dagger.io/vcs.*` attributes on
-top of these; the `ci.*` set exists because it is stable across whatever
-Dagger decides to emit, and because it is what the per-commit comparison
-queries key on. PR runs are exported too — a regression is more useful seen
-before it reaches `main` than after — so an analysis that means "main only"
-must say `ci.branch = 'main'`.
-
-The workflow mints the trace id itself (`TRACEPARENT`), so the run's summary
-can deep-link to `/ci/<TRACE_ID>` before `dagger check` has produced a single
-span.
+AgentLoop's GitHub CI runs on GitHub-hosted runners and **exports no spans**.
+The runners can't reach the in-cluster collector, and no OTLP credential
+exists as a GitHub secret (#1012). Before the open-source flip it ran on
+self-hosted runners in the cluster and posted a `/ci/<TRACE_ID>` link per run
+(#1062). To trace a run yourself, run `task ci` with the OTLP variables
+from the snippet above, plus a W3C `TRACEPARENT`
+(`00-<32 hex trace id>-<16 hex span id>-01`) so you know the trace id to
+open at `/ci/<traceID>`. The viewer keys
+per-commit comparisons on the `ci.*` resource attributes (`ci.repo`,
+`ci.commit`, `ci.branch`, `ci.event`, `ci.run_id`, `ci.run_attempt`,
+`ci.actor`); set them through `OTEL_RESOURCE_ATTRIBUTES`.
 
 ## Agents can query the production observability stack
 

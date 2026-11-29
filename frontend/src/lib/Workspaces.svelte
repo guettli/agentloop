@@ -1,9 +1,13 @@
 <script lang="ts">
   // IDE workspaces of one repo's loop (#1516 B1): create one for a branch,
   // watch it become ready, stop it. A workspace is an agent-sandbox
-  // SandboxClaim; stopping deletes it with its Pod.
+  // SandboxClaim; stopping deletes it with its Pod. SSH goes through
+  // `agentloop ssh-proxy` (B2); the Connect button shows the VS Code link and
+  // the ssh command (B4).
   import { onDestroy } from "svelte";
   import { api, ApiError, type Workspace } from "./api/client";
+  import SSHAccess from "./SSHAccess.svelte";
+  import WorkspaceConnect from "./WorkspaceConnect.svelte";
 
   let { repo }: { repo: string } = $props();
 
@@ -15,6 +19,8 @@
   let creating = $state(false);
   let stopping = $state<Record<string, boolean>>({});
   let confirmStop = $state<Workspace | null>(null);
+  let showSSH = $state<Workspace | null>(null);
+  let keyCount = $state<number | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   // generation identifies the current repo's polling loop: a response for an
   // earlier repo, or one arriving after the tab closed, is dropped and does
@@ -32,7 +38,7 @@
     try {
       const list = await api.listRepoWorkspaces(forRepo);
       if (gen !== generation || !alive) return;
-      workspaces = list;
+      workspaces = applyPending(list);
       error = null;
       unavailable = null;
     } catch (e) {
@@ -53,7 +59,7 @@
   function schedule(gen: number) {
     clearTimeout(timer);
     if (gen !== generation || !alive || unavailable) return;
-    const starting = workspaces.some((w) => !w.ready);
+    const starting = workspaces.some((w) => !w.ready && !w.suspended) || Object.keys(pending).length > 0;
     const delay = error ? 30000 : starting ? 3000 : 15000;
     timer = setTimeout(() => void load(gen), delay);
   }
@@ -71,6 +77,44 @@
       error = formatError(err);
     } finally {
       creating = false;
+    }
+  }
+
+  let toggling = $state<Record<string, boolean>>({});
+  // A pause or resume the server does not show yet: the target state and
+  // since when. Until it does (or two minutes pass) the list keeps the
+  // target state and polls fast.
+  let pending: Record<string, { suspended: boolean; since: number }> = {};
+
+  function applyPending(list: Workspace[]): Workspace[] {
+    const now = Date.now();
+    return list.map((w) => {
+      const p = pending[w.name];
+      if (!p) return w;
+      const done = p.suspended ? !!w.suspended : w.ready;
+      if (done || now - p.since > 120000) {
+        delete pending[w.name];
+        return w;
+      }
+      return { ...w, suspended: p.suspended, ready: false, reason: p.suspended ? "Suspending" : "Resuming" };
+    });
+  }
+
+  // Pause or resume a workspace (#1551); the list poll shows the new state.
+  async function setPaused(ws: Workspace, pause: boolean) {
+    toggling = { ...toggling, [ws.name]: true };
+    error = null;
+    try {
+      if (pause) await api.suspendRepoWorkspace(repo, ws.name);
+      else await api.resumeRepoWorkspace(repo, ws.name);
+      pending[ws.name] = { suspended: pause, since: Date.now() };
+      workspaces = applyPending(workspaces);
+      schedule(generation);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      const { [ws.name]: _, ...rest } = toggling;
+      toggling = rest;
     }
   }
 
@@ -103,6 +147,7 @@
     clearTimeout(timer);
     loaded = false;
     workspaces = [];
+    pending = {};
     error = null;
     unavailable = null;
     void load(gen);
@@ -118,8 +163,7 @@
   <p class="muted" style="margin:0.25rem 0 0.75rem">
     An IDE workspace runs the loop's worker environment (the same image the
     agents use) with a checkout of the chosen branch. Stopping it deletes the
-    Pod and everything in it that was not pushed. SSH access follows with the
-    SSH gateway.
+    Pod and everything in it that was not pushed.
   </p>
   {#if unavailable}
     <p class="muted">{unavailable}</p>
@@ -139,6 +183,9 @@
         {creating ? "Creating…" : "Create workspace"}
       </button>
     </form>
+    {#if keyCount === 0}
+      <p class="muted">You have no SSH keys yet: add one under <em>SSH access</em> below before creating a workspace you want to log in to.</p>
+    {/if}
     {#if error}<p class="error">{error}</p>{/if}
     {#if !loaded}
       <p class="muted">Loading…</p>
@@ -163,7 +210,9 @@
               <td>{#if ws.branch}<code>{ws.branch}</code>{:else}<span class="muted">base branch</span>{/if}</td>
               <td>{ws.owner}</td>
               <td>
-                {#if ws.ready}
+                {#if ws.suspended}
+                  <span class="badge grey" title="No Pod; the checkout and HOME are kept on its volume">paused</span>
+                {:else if ws.ready}
                   <span class="badge green">ready</span>
                 {:else if ws.reason.includes(": ")}
                   <!-- a stuck container, e.g. "clone-repo: CrashLoopBackOff" -->
@@ -174,7 +223,14 @@
                 {/if}
               </td>
               <td class="muted">{age(ws.createdAt)}</td>
-              <td style="text-align:right">
+              <td style="text-align:right;white-space:nowrap">
+                {#if ws.ready}
+                  <button type="button" onclick={() => (showSSH = ws)}>Connect</button>
+                  <button type="button" disabled={toggling[ws.name]} onclick={() => setPaused(ws, true)}
+                    title="Stop the Pod; the checkout and HOME stay on the workspace's volume">Pause</button>
+                {:else if ws.suspended}
+                  <button type="button" disabled={toggling[ws.name]} onclick={() => setPaused(ws, false)}>Resume</button>
+                {/if}
                 <button type="button" disabled={stopping[ws.name]} onclick={() => (confirmStop = ws)}>
                   {stopping[ws.name] ? "Stopping…" : "Stop"}
                 </button>
@@ -186,6 +242,26 @@
     {/if}
   {/if}
 </div>
+
+{#if !unavailable}
+  <SSHAccess onKeysChanged={(n) => (keyCount = n)} />
+{/if}
+
+{#if showSSH}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="SSH to workspace">
+    <div class="modal">
+      <h3 style="margin-top:0">Connect to <code>{showSSH.name}</code></h3>
+      {#if showSSH.owner !== "" && showSSH.sshKeys === 0}
+        <p class="error">This workspace was created without SSH keys; add a key and create a new workspace.</p>
+      {/if}
+      <WorkspaceConnect {repo} ws={showSSH} />
+      <p class="muted">Only the workspace's owner can connect.</p>
+      <div class="row" style="justify-content:flex-end">
+        <button type="button" onclick={() => (showSSH = null)}>Close</button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if confirmStop}
   <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm stop workspace">

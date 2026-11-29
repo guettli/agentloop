@@ -45,10 +45,33 @@ const maxMsgBytes = 64 << 20
 type Config struct {
 	// Endpoint is the leader's RunStore gRPC address (host:port).
 	Endpoint string
-	// Token is the per-run bearer token the worker presents; the leader's
-	// server rejects calls without it.
-	Token string
+	// TokenFile holds the worker's Pod-bound token (RUNSTORE_TOKEN_FILE,
+	// issue #1540). It is read on every RPC. The dispatcher writes it once
+	// (an init container copies it), with a lifetime covering the whole Job.
+	// Empty sends no credential, which only a test server (WithoutAuth)
+	// accepts.
+	TokenFile string
 }
+
+// retryServiceConfig retries every RunStore RPC that fails with UNAVAILABLE:
+// the leader answers that when it cannot check a worker token right now
+// (#1591), and gRPC also uses it for a lost connection. Five attempts with a
+// jittered backoff of up to 1s, 2s, 4s and 8s ride out a short apiserver
+// outage. gRPC retries a stream only before the server answered and while
+// the request fits its retry buffer, so the output and stderr streams keep
+// their own reconnect (client.go streamWriter).
+const retryServiceConfig = `{
+  "methodConfig": [{
+    "name": [{"service": "agentloop.runstore.v1.RunStore"}],
+    "retryPolicy": {
+      "maxAttempts": 5,
+      "initialBackoff": "1s",
+      "maxBackoff": "8s",
+      "backoffMultiplier": 2,
+      "retryableStatusCodes": ["UNAVAILABLE"]
+    }
+  }]
+}`
 
 // New dials the leader's RunStore gRPC server at cfg.Endpoint and returns a
 // client. The caller owns the returned store for the process lifetime (the grpc
@@ -57,12 +80,20 @@ func New(cfg Config) (RunStore, error) {
 	if cfg.Endpoint == "" {
 		return nil, fmt.Errorf("runstore: an endpoint is required")
 	}
-	conn, err := grpc.NewClient(cfg.Endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithPerRPCCredentials(bearerToken(cfg.Token)),
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if cfg.TokenFile != "" {
+		if _, err := readTokenFile(cfg.TokenFile); err != nil {
+			return nil, err
+		}
+		opts = append(opts, grpc.WithPerRPCCredentials(tokenFile(cfg.TokenFile)))
+	}
+	conn, err := grpc.NewClient(cfg.Endpoint, append(opts,
 		// Surface a parked unary call (WaitForReady riding out a runstore
 		// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
 		grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
+		// Retry an Unavailable answer, e.g. when the leader could not check
+		// the worker token because the apiserver blipped (#1591).
+		grpc.WithDefaultServiceConfig(retryServiceConfig),
 		// A daemon rollout restarts the runstore server (its only endpoint
 		// is the daemon Pod itself) and can hand the runstore Service a new
 		// ClusterIP. Reconnect aggressively so the channel re-resolves DNS
@@ -93,7 +124,7 @@ func New(cfg Config) (RunStore, error) {
 			// (#1228 root cause A.)
 			grpc.WaitForReady(true),
 		),
-	)
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("runstore: dial %q: %w", cfg.Endpoint, err)
 	}

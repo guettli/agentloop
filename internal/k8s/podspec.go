@@ -3,9 +3,12 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/auth"
 	"github.com/guettli/agentloop/internal/devcontainersshd"
 )
 
@@ -28,9 +31,11 @@ type podEnv struct {
 	DefaultImage string
 	// Devcontainer selects envbuilder-based devcontainer mode.
 	Devcontainer bool
-	// EnvbuilderImage and EnvbuilderCacheRepo are the resolved (non-empty)
-	// envbuilder image and layer-cache repo used in devcontainer mode.
-	EnvbuilderImage     string
+	// EnvbuilderImage is the resolved (non-empty) envbuilder image used in
+	// devcontainer mode.
+	EnvbuilderImage string
+	// EnvbuilderCacheRepo is the layer-cache repo used in devcontainer mode;
+	// empty disables the layer cache.
 	EnvbuilderCacheRepo string
 	// EnvbuilderCacheSecret is the dockerconfigjson Secret for the layer
 	// cache; empty means ghcr-pull.
@@ -53,7 +58,7 @@ func (d *JobDispatcher) podEnv() podEnv {
 		DefaultImage:          d.DefaultImage,
 		Devcontainer:          d.Devcontainer,
 		EnvbuilderImage:       d.envbuilderImage(),
-		EnvbuilderCacheRepo:   d.envbuilderCacheRepo(),
+		EnvbuilderCacheRepo:   d.EnvbuilderCacheRepo,
 		EnvbuilderCacheSecret: d.EnvbuilderCacheSecret,
 		PrebuiltImage:         d.prebuiltImage,
 		GRPC:                  d.GRPC,
@@ -79,9 +84,6 @@ type podRun struct {
 	// CloneCommit, when set, is checked out after the clone (the prebuild
 	// builds the commit its key was computed at).
 	CloneCommit string
-	// CloneEnv is the clone init container's env. A worker's carries the
-	// RunStore endpoint and token its credential helper needs.
-	CloneEnv []any
 	// CloneBranchEnv, when set, names an env var of the clone init container
 	// that overrides the branch to clone (default Clone.HeadBranch). A
 	// workspace's SandboxClaim sets it (#1516 B1).
@@ -115,22 +117,21 @@ func (a secretAudience) levels(loopName string, issueNumber int, suffix string) 
 }
 
 // workerRun is an agent run on an issue: `agentloop run-issue …` with the
-// issue's env and, for a PV-free worker, the RunStore endpoint and token.
+// issue's env and, for a PV-free worker, the RunStore endpoint and token file.
+// The clone init container gets neither: its git credential helper reads the
+// forge token, not the RunStore.
 func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) podRun {
 	env := issueEnv(issue)
-	var cloneEnv []any
 	if grpc != nil {
 		env = append(env, runstoreEnv(grpc)...)
-		cloneEnv = runstoreEnv(grpc)
 	}
 	return podRun{
-		Argv:     append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
-		Env:      env,
-		Issue:    issue,
-		Spec:     spec,
-		Clone:    grpc,
-		CloneEnv: cloneEnv,
-		Secrets:  workerSecrets,
+		Argv:    append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...),
+		Env:     env,
+		Issue:   issue,
+		Spec:    spec,
+		Clone:   grpc,
+		Secrets: workerSecrets,
 	}
 }
 
@@ -139,8 +140,12 @@ func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.Star
 const WorkspaceBranchEnv = "AGENTLOOP_WORKSPACE_BRANCH"
 
 // workspaceCloneDir is where a workspace Pod's repo checkout lives, on the
-// Pod's own /data volume.
+// workspace's /data volume (a PVC since #1551).
 const workspaceCloneDir = "/data/workspace"
+
+// workspaceCloneMarker, in the checkout's .git, records a complete clone: a
+// later Pod of the same workspace keeps the checkout (#1551).
+const workspaceCloneMarker = "agentloop-workspace-cloned"
 
 // workspaceArgv is a workspace Pod's main process: the image's sshd for the
 // developer's IDE (#1516 A4), run as the devcontainer's user by
@@ -389,6 +394,90 @@ func isolateHostPathVolumes(spec PodSpec) {
 	}
 }
 
+// shareCloneCredentials gives the clone-repo init container, when there is
+// one, the forge token the worker container has: the worker's envFrom and its
+// env entries named like a forge token (auth.IsTokenEnvName, e.g. a
+// GITHUB_TOKEN secretKeyRef). Its git credential helper reads that variable,
+// so without it a private repo cannot be cloned. clone-repo runs before the
+// agent and gets nothing the worker container does not already have, so this
+// widens no access.
+func shareCloneCredentials(spec PodSpec) {
+	containers, _ := spec["containers"].([]any)
+	if len(containers) == 0 {
+		return
+	}
+	c0, _ := containers[0].(map[string]any)
+	if c0 == nil {
+		return
+	}
+	inits, _ := spec["initContainers"].([]any)
+	for _, raw := range inits {
+		ic, _ := raw.(map[string]any)
+		if ic == nil || ic["name"] != "clone-repo" {
+			continue
+		}
+		if envFrom, ok := c0["envFrom"].([]any); ok && len(envFrom) > 0 {
+			ic["envFrom"] = slices.Clone(envFrom)
+		}
+		env, _ := ic["env"].([]any)
+		workerEnv, _ := c0["env"].([]any)
+		for _, i := range cloneEnvIndexes(workerEnv) {
+			env = append(env, maps.Clone(workerEnv[i].(map[string]any)))
+		}
+		if len(env) > 0 {
+			ic["env"] = env
+		}
+	}
+}
+
+// cloneEnvIndexes returns, in order, the indexes of the env entries clone-repo
+// needs: the forge-token ones, plus every entry one of those builds its value
+// from via $(NAME) (transitively), so GITHUB_TOKEN="$(GH_PAT)" still resolves
+// instead of reaching git as the literal "$(GH_PAT)".
+func cloneEnvIndexes(env []any) []int {
+	names := make([]string, len(env))
+	values := make([]string, len(env))
+	for i, e := range env {
+		m, _ := e.(map[string]any)
+		names[i], _ = m["name"].(string)
+		values[i], _ = m["value"].(string)
+	}
+	picked := make([]bool, len(env))
+	needed := map[string]bool{}
+	for i, n := range names {
+		if n != "" && auth.IsTokenEnvName(n) {
+			picked[i] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range env {
+			if !picked[i] {
+				continue
+			}
+			for _, n := range names {
+				if n != "" && !needed[n] && strings.Contains(values[i], "$("+n+")") {
+					needed[n] = true
+					changed = true
+				}
+			}
+		}
+		for i, n := range names {
+			if needed[n] && !picked[i] {
+				picked[i] = true
+				changed = true
+			}
+		}
+	}
+	var out []int
+	for i, p := range picked {
+		if p {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 // buildPodSpec builds the PodSpec of run inside env: the template overlaid
 // with the main process (plain or devcontainer), the "-env" Secrets as envFrom
 // and the "-files" Secrets as volumes (not in devcontainer mode).
@@ -408,6 +497,7 @@ func buildPodSpec(ctx context.Context, env podEnv, run podRun) (PodSpec, error) 
 	// agent) without any secret value passing through the config DB or the
 	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
 	podSpec = injectSecretEnvFromLevels(podSpec, run.Secrets.levels(env.LoopName, run.Issue.Number, envSuffix))
+	shareCloneCredentials(podSpec)
 	// Mount the separate "-files" Secrets as files under
 	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
 	// client cert, …). The "-files" family is never envFrom-ed, so such a value
@@ -453,6 +543,9 @@ type workerPodInput struct {
 	// Issue and Spec are the run the Pod executes.
 	Issue agent.Issue
 	Spec  agent.StartSpec
+	// RunStoreTokenSecs is the lifetime of the PV-free worker's RunStore
+	// token (runStoreTokenSecs of the Job deadline). Required with GRPC.
+	RunStoreTokenSecs int64
 }
 
 // podInput assembles this dispatcher's workerPodInput for one run.
@@ -471,6 +564,13 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
+	// A worker runs an untrusted agent and never talks to the Kubernetes API,
+	// so it must not hold a ServiceAccount token (issue #1541). The shipped
+	// template names the leader's ServiceAccount, whose Role reads Secrets and
+	// creates Jobs; forcing this off here keeps a template that still names that
+	// ServiceAccount from handing its token to every agent. Workspaces and
+	// prebuild Pods do the same.
+	podSpec["automountServiceAccountToken"] = false
 	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
 	// environment before the wall (issue #1200). Set
 	// terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack —
@@ -479,8 +579,27 @@ func buildWorkerPodSpec(ctx context.Context, in workerPodInput) (PodSpec, error)
 	// deadline, so the hard wall lands strictly after the wind-down + grace.
 	if in.GRPC != nil {
 		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
+		if in.RunStoreTokenSecs <= 0 {
+			return nil, fmt.Errorf("k8s: PV-free worker needs a RunStore token lifetime")
+		}
+		if err := injectRunStoreToken(podSpec, in.helperImage(), in.RunStoreTokenSecs); err != nil {
+			return nil, err
+		}
 	}
 	return podSpec, nil
+}
+
+// helperImage is the image for agentloop's own init containers: the daemon's,
+// else the worker image, else the historical literal (same fallback as the
+// clone init container).
+func (in workerPodInput) helperImage() string {
+	if in.DefaultImage != "" {
+		return in.DefaultImage
+	}
+	if in.WorkerImage != "" {
+		return in.WorkerImage
+	}
+	return "ghcr.io/guettli/agentloop:latest"
 }
 
 // buildWorkspacePodSpec returns the PodSpec of an IDE workspace for the loop's

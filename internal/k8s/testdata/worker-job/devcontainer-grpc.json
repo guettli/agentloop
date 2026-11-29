@@ -17,6 +17,10 @@
     "backoffLimit": 0,
     "template": {
       "metadata": {
+        "annotations": {
+          "agentloop.io/run-ts": "20260101T000000Z",
+          "agentloop.io/session": "agentloop-acme-issue-42-code"
+        },
         "labels": {
           "agentloop.io/issue": "42",
           "agentloop.io/kind": "issue",
@@ -27,6 +31,7 @@
         "name": "agentloop-acme-issue-42-run-20260101t000000z"
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "env": [
@@ -51,8 +56,8 @@
                 "value": "agentloop-runstore.agentloop.svc:9090"
               },
               {
-                "name": "RUNSTORE_TOKEN",
-                "value": "runstore-token"
+                "name": "RUNSTORE_TOKEN_FILE",
+                "value": "/run/agentloop/runstore/token"
               },
               {
                 "name": "ENVBUILDER_WORKSPACE_FOLDER",
@@ -64,27 +69,11 @@
               },
               {
                 "name": "ENVBUILDER_INIT_SCRIPT",
-                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42/run-20260101T000000Z/stderr' '--repo-url' 'https://forge.example/acme/acme.git' '--head-branch' 'main' '--git-credential-helper' '!/usr/local/bin/agentloop git-credential'"
+                "value": "exec '/usr/local/bin/agentloop' 'run-issue' '--issue' '42' '--session' 'agentloop-acme-issue-42-code' '--clone-dir' '/data/agentloop/acme/issues/42' '--prompt' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md' '--output' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json' '--stderr' '$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr' '--repo-url' 'https://forge.example/acme/acme.git' '--head-branch' 'main' '--git-credential-helper' '!/usr/local/bin/agentloop git-credential'"
               },
               {
                 "name": "ENVBUILDER_FALLBACK_IMAGE",
                 "value": "ghcr.io/acme/dev:1"
-              },
-              {
-                "name": "ENVBUILDER_CACHE_REPO",
-                "value": "ghcr.io/guettlibot/agentloop-devcontainer-cache"
-              },
-              {
-                "name": "ENVBUILDER_PUSH_IMAGE",
-                "value": "true"
-              },
-              {
-                "name": "ENVBUILDER_EXIT_ON_PUSH_FAILURE",
-                "value": "true"
-              },
-              {
-                "name": "DOCKER_CONFIG",
-                "value": "/data/.docker"
               }
             ],
             "envFrom": [
@@ -117,6 +106,10 @@
               {
                 "mountPath": "/data",
                 "name": "data"
+              },
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token"
               }
             ]
           }
@@ -141,14 +134,24 @@
               "-c",
               "git -c credential.helper= -c credential.helper='!/usr/local/bin/agentloop git-credential' clone --branch 'main' -- 'https://forge.example/acme/acme.git' '/data/agentloop/acme/issues/42'"
             ],
-            "env": [
+            "envFrom": [
               {
-                "name": "RUNSTORE_ENDPOINT",
-                "value": "agentloop-runstore.agentloop.svc:9090"
+                "secretRef": {
+                  "name": "agentloop-worker-env",
+                  "optional": true
+                }
               },
               {
-                "name": "RUNSTORE_TOKEN",
-                "value": "runstore-token"
+                "secretRef": {
+                  "name": "agentloop-repo-acme-env",
+                  "optional": true
+                }
+              },
+              {
+                "secretRef": {
+                  "name": "agentloop-repo-acme-issue-42-env",
+                  "optional": true
+                }
               }
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
@@ -169,26 +172,38 @@
             "command": [
               "sh",
               "-c",
-              "mkdir -p '/data/.docker' \u0026\u0026 printf '%s' \"$DOCKERCONFIGJSON\" \u003e '/data/.docker'/config.json"
-            ],
-            "env": [
-              {
-                "name": "DOCKERCONFIGJSON",
-                "valueFrom": {
-                  "secretKeyRef": {
-                    "key": ".dockerconfigjson",
-                    "name": "ghcr-pull"
-                  }
-                }
-              }
+              "cp /var/run/secrets/agentloop-runstore/token /run/agentloop/runstore/token \u0026\u0026 chmod 0444 /run/agentloop/runstore/token"
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
-            "name": "envbuilder-docker-config",
+            "name": "runstore-token",
+            "resources": {
+              "limits": {
+                "memory": "64Mi"
+              },
+              "requests": {
+                "cpu": "10m",
+                "memory": "16Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "readOnlyRootFilesystem": true
+            },
             "terminationMessagePolicy": "FallbackToLogsOnError",
             "volumeMounts": [
               {
-                "mountPath": "/data",
-                "name": "data"
+                "mountPath": "/var/run/secrets/agentloop-runstore",
+                "name": "agentloop-runstore-token-src",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token"
               }
             ]
           }
@@ -211,6 +226,27 @@
               "name": "agentloop-config"
             },
             "name": "ro-config"
+          },
+          {
+            "name": "agentloop-runstore-token-src",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "agentloop-runstore",
+                    "expirationSeconds": 4680,
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "1Mi"
+            },
+            "name": "agentloop-runstore-token"
           }
         ]
       }

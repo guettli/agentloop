@@ -13,14 +13,14 @@
 #     the leader over the RunStore gRPC service (issue #1089). The agent's
 #     process tree is decoupled from the leader Pod.
 #   * Reads the repo set from a SQLite config DB on the leader's PVC (issue
-#     #687). Populate it once with `agentloop config import <dir>`; subsequent
-#     edits go through the Web UI. There is no git-sync sidecar and no
-#     `agentloop-loop` ConfigMap.
+#     #687). Add repos through the Web UI (or /api/v1/repos). There is no
+#     git-sync sidecar and no `agentloop-loop` ConfigMap.
 #
-# Secrets and tokens are pulled from a single Secret by both leader and worker,
-# so there is no handover step (the worker Pod authenticates directly to the
-# tracker and to the agent CLI; the leader never copies tokens through env or
-# args).
+# The leader loads the whole agentloop-secrets Secret. Workers run as the
+# RBAC-less agentloop-worker ServiceAccount without a Kubernetes API token and
+# pick only GITHUB_TOKEN and OTLP_JWT out of that Secret (issue #1541). They
+# also load every agentloop-worker-* and agentloop-repo-<loop>-* Secret, so
+# anything put there is visible to the agent.
 ---
 apiVersion: v1
 kind: Namespace
@@ -36,11 +36,26 @@ metadata:
 # Pod + worker Jobs) pull from a private registry. The Secret is created
 # separately with `kubectl create secret docker-registry` — see
 # KUBERNETES.md "Private worker images" for the one-liner.
-# For devcontainer-mode repos the same ghcr-pull token doubles as envbuilder's
-# push/pull credential for the layer cache, so its PAT must carry write:packages
-# on ghcr.io/guettlibot/agentloop-devcontainer-cache — see KUBERNETES.md
-# "Devcontainer layer cache". Clearing/bumping the cache-repo ref forces a fresh
-# build.
+# The devcontainer layer cache is off by default. Set --envbuilder-cache-repo
+# to a registry repo you own to enable the cache; without
+# --envbuilder-cache-secret the same ghcr-pull token doubles as envbuilder's
+# push/pull credential, so its PAT must then be able to push to that repo — see
+# KUBERNETES.md "Devcontainer layer cache". Changing the cache-repo ref forces a
+# fresh build.
+# imagePullSecrets:
+#   - name: ghcr-pull
+---
+# The worker Jobs' own ServiceAccount: NO RoleBinding, and the dispatcher sets
+# automountServiceAccountToken: false on every worker Pod anyway (issue #1541).
+# Workers run an untrusted agent and never call the Kubernetes API; the leader's
+# `agentloop` ServiceAccount can read Secrets and create Jobs, so it must not be
+# reachable from a worker. If you use a private registry, repeat the
+# imagePullSecrets here (or set them on the worker PodSpec).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentloop-worker
+  namespace: agentloop
 # imagePullSecrets:
 #   - name: ghcr-pull
 ---
@@ -91,8 +106,29 @@ subjects:
     name: agentloop
     namespace: agentloop
 ---
-# Tokens shared between leader and worker — both authenticate to the tracker
-# from their own Pods, so there is no leader-to-worker handover.
+# The RunStore verifies a worker's Pod-bound token with a TokenReview (issue
+# #1540): the token names the worker Pod, and the Pod's labels name the one
+# loop and issue the worker may access. TokenReview is cluster-scoped, so it
+# needs this ClusterRoleBinding to the built-in system:auth-delegator role
+# (create tokenreviews and subjectaccessreviews, nothing else).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentloop-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: agentloop
+    namespace: agentloop
+---
+# The leader's Secret. Workers do NOT load it with envFrom (issue #1541): the
+# worker PodSpec below picks only GITHUB_TOKEN and OTLP_JWT out of it with
+# secretKeyRef, so CLICKHOUSE_DSN, AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
+# and any admin token stay leader-only. `agentloop doctor --profile worker`
+# fails if one of them reaches a worker.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -103,12 +139,6 @@ stringData:
   GITHUB_TOKEN: "ghp_replace_me"
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
-
-  # Bearer token the PV-free workers present when they dial the leader's
-  # RunStore gRPC service. The leader authenticates its server with the same
-  # value (RUNSTORE_TOKEN, injected below), and stamps it onto each worker Job.
-  # Pick any long random string.
-  RUNSTORE_TOKEN: "replace_me_with_a_long_random_string"
 
   # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
   # over OTLP straight to the multi-tenant otelhouse gateway — there is no
@@ -128,8 +158,8 @@ stringData:
   # ResourceAttributes['tenant'] may scope it to this tenant; without them it
   # (and so every Web UI user, via /explore) reads every tenant's rows.
   #
-  # MANDATORY for `agentloop daemon` and `agentloop serve`: an empty or
-  # unopenable DSN is a hard startup failure (issue #646 removed the fallback).
+  # Optional (issue #1036): without it the daemon logs a warning and the CI
+  # trace viewer and /explore answer 503.
   CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
@@ -194,13 +224,21 @@ spec:
     - name: runstore
       port: 8090
       targetPort: 8090
+    # Model proxy (#1585), served only with --model-proxy-addr. Workers send
+    # their model requests here; the API key stays in the daemon.
+    - name: model-proxy
+      port: 8091
+      targetPort: 8091
 ---
 # Operator-supplied PodSpec for the per-issue worker. The leader overlays
 # container[0].command and args (agentloop run-issue …), injects the
-# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the clone
+# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN_FILE env vars, the
+# worker's Pod-bound RunStore token (a projected volume plus an init container
+# that copies it, #1540) and the clone
 # flags; the rest (image, securityContext, volumes, envFrom, resources) is
-# passed through verbatim. Auth is handed to the worker by referencing the same
-# Secret you give the leader.
+# passed through verbatim. The worker gets its forge token by referencing that
+# one key of the leader's Secret (secretKeyRef), never the whole Secret via
+# envFrom, and runs as the RBAC-less agentloop-worker ServiceAccount (#1541).
 #
 # The worker is PV-free: /data is a pod-private emptyDir cache, $HOME is an
 # emptyDir the worker seeds from the leader's fleet-global Claude credential
@@ -234,10 +272,11 @@ data:
   #
   # then create the secret with one `kubectl create secret docker-registry` —
   # see KUBERNETES.md "Private worker images" for the full one-liner. In
-  # devcontainer mode the dispatcher reuses that same ghcr-pull Secret as
-  # envbuilder's push/pull credential for the layer cache, so its token needs
-  # write:packages on ghcr.io/guettlibot/agentloop-devcontainer-cache — see
-  # KUBERNETES.md "Devcontainer layer cache".
+  # devcontainer mode with --envbuilder-cache-repo set (a registry repo you
+  # own; the layer cache is off without it) and no --envbuilder-cache-secret,
+  # the dispatcher reuses that same ghcr-pull Secret as envbuilder's push/pull
+  # credential for the layer cache, so its token must be able to push to that
+  # repo — see KUBERNETES.md "Devcontainer layer cache".
   #
   # To switch git auth to the SSH deploy-key alternative (issue #603), add
   # inside the worker container:
@@ -264,7 +303,8 @@ data:
   pod-spec.json: |
     {
       "restartPolicy": "Never",
-      "serviceAccountName": "agentloop",
+      "serviceAccountName": "agentloop-worker",
+      "automountServiceAccountToken": false,
       "securityContext": {
         "runAsUser": 1000,
         "fsGroup": 1000
@@ -288,10 +328,8 @@ data:
             "--agent", "claude",
             "--home", "/home/agentloop"
           ],
-          "envFrom": [
-            { "secretRef": { "name": "agentloop-secrets" } }
-          ],
           "env": [
+            { "name": "GITHUB_TOKEN", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "GITHUB_TOKEN" } } },
             { "name": "HOME", "value": "/home/agentloop" },
             { "name": "XDG_CACHE_HOME", "value": "/data" }
           ],
@@ -306,10 +344,8 @@ data:
         {
           "name": "worker",
           "image": "ghcr.io/guettli/agentloop:latest",
-          "envFrom": [
-            { "secretRef": { "name": "agentloop-secrets" } }
-          ],
           "env": [
+            { "name": "GITHUB_TOKEN", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "GITHUB_TOKEN" } } },
             { "name": "HOME", "value": "/home/agentloop" },
             { "name": "XDG_CACHE_HOME", "value": "/data" },
             { "name": "OTLP_JWT", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "OTLP_JWT" } } },
@@ -360,9 +396,8 @@ spec:
           image: ghcr.io/guettli/agentloop:latest
           command: ["agentloop", "daemon"]
           # Reads the repo set from --config-db (the SQLite file on the
-          # leader's PVC — see issue #687). Populate it with
-          # `agentloop config import <dir>` once, then subsequent edits go
-          # through the Web UI (which shares the same DB).
+          # leader's PVC — see issue #687). Add repos through the Web UI,
+          # which shares the same DB.
           #
           # The leader hosts the RunStore gRPC server on --runstore-addr; PV-free
           # workers dial it via RUNSTORE_ENDPOINT below.
@@ -381,6 +416,8 @@ spec:
               containerPort: 8080
             - name: runstore
               containerPort: 8090
+            - name: model-proxy
+              containerPort: 8091
           env:
             # Downward API: lease identity == Pod name. Also stamped onto every
             # span/metric/log record as agentloop.pod.
@@ -393,16 +430,11 @@ spec:
             - name: XDG_CACHE_HOME
               value: /data
 
-            # Where PV-free workers dial the leader's RunStore, and the token
-            # they present (the leader authenticates its server with the same
-            # RUNSTORE_TOKEN). RUNSTORE_ENDPOINT is the Service DNS above.
+            # Where PV-free workers dial the leader's RunStore (the Service
+            # DNS above). Each worker authenticates with a token bound to its
+            # own Pod (issue #1540); see agentloop-auth-delegator.
             - name: RUNSTORE_ENDPOINT
               value: agentloop-runstore.agentloop.svc:8090
-            - name: RUNSTORE_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentloop-secrets
-                  key: RUNSTORE_TOKEN
 
             # Telemetry export (docs/otel.md). Traces, metrics AND logs go
             # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —
@@ -435,8 +467,7 @@ spec:
             # - name: AGENTLOOP_LOG_LEVEL
             #   value: debug
           envFrom:
-            # Forge tokens + CLICKHOUSE_DSN (mandatory for daemon: an empty DSN
-            # is a hard startup failure).
+            # Forge tokens and the optional CLICKHOUSE_DSN.
             - secretRef:
                 name: agentloop-secrets
           # /livez checks nothing external on purpose (a ClickHouse outage must

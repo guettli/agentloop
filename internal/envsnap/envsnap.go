@@ -1,6 +1,7 @@
 // Package envsnap packs and unpacks a worker's *environment* — the acpx session
-// store ($HOME/.acpx/sessions) together with a replayable snapshot of the
-// agent's working-tree delta — as a single tar.gz stream (issue #1200).
+// store ($HOME/.acpx/sessions), the agent's own transcript store (Claude's
+// $HOME/.claude/projects) and a replayable snapshot of the agent's
+// working-tree delta — as a single tar.gz stream (issue #1200).
 //
 // A PV-free (grpc-backend) worker carries no shared volume: its clone is created
 // fresh each run and $HOME is a per-Pod emptyDir. So when a worker is killed at
@@ -58,9 +59,17 @@ const ManifestFile = "manifest.json"
 // session tree (itself a sessionsnap tar.gz, reusing that vetted codec) and the
 // code delta patch.
 const (
-	sessionsTarName = "sessions.tar.gz"
-	codePatchName   = "code/delta.patch"
+	sessionsTarName    = "sessions.tar.gz"
+	transcriptsTarName = "transcripts.tar.gz"
+	codePatchName      = "code/delta.patch"
 )
+
+// DefaultMaxTranscriptBytes caps the packed (gzipped) agent transcript tree. A
+// session's own Claude transcripts are a few MB; the cap only guards the gRPC
+// transfer and the worker's memory against a runaway tree. On exceed the
+// transcripts are dropped (PackResult.TranscriptsSkipped) and the acpx session
+// tree and code delta are still captured.
+const DefaultMaxTranscriptBytes = 64 << 20 // 64 MiB
 
 // isProcessLocal reports whether a session-store entry is process-local state of
 // the acpx that wrote it, never valid in another Pod:
@@ -132,6 +141,17 @@ type PackOptions struct {
 	CloneDir string
 	// MaxCodeBytes caps the code delta patch; 0 uses DefaultMaxCodeBytes.
 	MaxCodeBytes int64
+	// TranscriptsDir is the agent's own conversation store, the half of a
+	// session that lives outside acpx: for Claude, $HOME/.claude/projects, where
+	// claude-agent-acp keeps the <session-id>.jsonl that acpx's session/resume
+	// loads. Without it a restored acpx record points at a transcript the fresh
+	// worker does not have, resume answers "Resource not found" and acpx
+	// silently starts a new conversation. Empty skips it; a missing dir packs
+	// to an empty tree.
+	TranscriptsDir string
+	// MaxTranscriptBytes caps the packed transcript tree; 0 uses
+	// DefaultMaxTranscriptBytes.
+	MaxTranscriptBytes int64
 }
 
 // PackResult reports what Pack captured, for the caller to log (no silent
@@ -151,6 +171,13 @@ type PackResult struct {
 	// entries, see isProcessLocal) left out of the session tree, relative to
 	// SessionsDir, for the caller to log.
 	DroppedLocks []string
+	// TranscriptBytes is the size of the packed transcript tree (0 when
+	// TranscriptsDir is empty or the tree was dropped).
+	TranscriptBytes int64
+	// TranscriptsSkipped is true when the packed transcript tree exceeded
+	// MaxTranscriptBytes and was dropped; TranscriptsSkipReason explains why.
+	TranscriptsSkipped    bool
+	TranscriptsSkipReason string
 }
 
 // ConflictError is returned by Unpack when the code patch does not apply cleanly
@@ -234,6 +261,28 @@ func Pack(ctx context.Context, w io.Writer, opt PackOptions) (PackResult, error)
 			return res, err
 		}
 	}
+	if opt.TranscriptsDir != "" {
+		maxTr := opt.MaxTranscriptBytes
+		if maxTr <= 0 {
+			maxTr = DefaultMaxTranscriptBytes
+		}
+		// The cap is enforced while packing, so a runaway tree never buffers
+		// past maxTr+1 bytes in the worker's memory.
+		trBuf := &cappedBuffer{max: maxTr}
+		_, err := sessionsnap.PackFiltered(opt.TranscriptsDir, trBuf, nil)
+		switch {
+		case errors.Is(err, errCapExceeded):
+			res.TranscriptsSkipped = true
+			res.TranscriptsSkipReason = fmt.Sprintf("packed transcripts exceed cap %d bytes", maxTr)
+		case err != nil:
+			return res, fmt.Errorf("envsnap: pack transcripts: %w", err)
+		default:
+			res.TranscriptBytes = int64(trBuf.Len())
+			if err := writeTarFile(tw, transcriptsTarName, trBuf.Bytes()); err != nil {
+				return res, err
+			}
+		}
+	}
 
 	if err := tw.Close(); err != nil {
 		return res, fmt.Errorf("envsnap: close tar: %w", err)
@@ -244,10 +293,30 @@ func Pack(ctx context.Context, w io.Writer, opt PackOptions) (PackResult, error)
 	return res, nil
 }
 
+// errCapExceeded is returned by cappedBuffer once a write would pass its cap.
+var errCapExceeded = errors.New("envsnap: size cap exceeded")
+
+// cappedBuffer is a bytes.Buffer that refuses to grow past max bytes.
+type cappedBuffer struct {
+	bytes.Buffer
+	max int64
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if int64(b.Len())+int64(len(p)) > b.max {
+		return 0, errCapExceeded
+	}
+	return b.Buffer.Write(p)
+}
+
 // UnpackOptions configures Unpack.
 type UnpackOptions struct {
 	// SessionsDir is where the acpx session tree is restored.
 	SessionsDir string
+	// TranscriptsDir is where the agent transcript tree is restored (see
+	// PackOptions.TranscriptsDir). Empty ignores it, as does an older snapshot
+	// that carries none.
+	TranscriptsDir string
 	// CloneDir is the fresh clone the code delta is replayed onto. When empty
 	// the code delta (if any) is ignored.
 	CloneDir string
@@ -312,6 +381,13 @@ func Unpack(ctx context.Context, r io.Reader, opt UnpackOptions) (UnpackResult, 
 				return res, fmt.Errorf("envsnap: unpack sessions: %w", err)
 			}
 			res.DroppedLocks = dropped
+		case transcriptsTarName:
+			if opt.TranscriptsDir == "" {
+				continue
+			}
+			if err := sessionsnap.Unpack(tr, opt.TranscriptsDir); err != nil {
+				return res, fmt.Errorf("envsnap: unpack transcripts: %w", err)
+			}
 		default:
 			// Unknown entry from a newer format: ignore for forward compat.
 		}
@@ -452,4 +528,97 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// StripCodeFile rewrites the snapshot at path without its code delta, keeping
+// the session tree, so the next restore resumes the conversation on the fresh
+// clone as it is. A developer handback (#1516 B3) uses it: the branch already
+// carries the developer's commits, and replaying an older agent delta over
+// them would mix stale edits in. A missing file is not an error. The rewrite
+// goes to a temp file renamed over path, so a reader never sees half of it.
+func StripCodeFile(path string) (stripped bool, err error) {
+	in, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = in.Close() }()
+	gzr, err := gzip.NewReader(in)
+	if err != nil {
+		return false, fmt.Errorf("envsnap: open %s: %w", path, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".strip-*")
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	gzw := gzip.NewWriter(tmp)
+	tw := tar.NewWriter(gzw)
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, rerr := tr.Next()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false, fmt.Errorf("envsnap: read %s: %w", path, rerr)
+		}
+		switch hdr.Name {
+		case codePatchName:
+			stripped = true
+			continue
+		case ManifestFile:
+			b, rerr := io.ReadAll(tr)
+			if rerr != nil {
+				return false, rerr
+			}
+			var man Manifest
+			if err := json.Unmarshal(b, &man); err != nil {
+				return false, fmt.Errorf("envsnap: manifest of %s: %w", path, err)
+			}
+			if man.HasCode {
+				stripped = true
+			}
+			man.HasCode = false
+			out, merr := json.Marshal(man)
+			if merr != nil {
+				return false, merr
+			}
+			if err := writeTarFile(tw, ManifestFile, out); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return false, err
+		}
+		if _, err := io.Copy(tw, tr); err != nil {
+			return false, err
+		}
+	}
+	if !stripped {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return false, nil
+	}
+	if err := tw.Close(); err != nil {
+		return false, err
+	}
+	if err := gzw.Close(); err != nil {
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return false, err
+	}
+	return true, nil
 }

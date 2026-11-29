@@ -1,14 +1,18 @@
 package runstore
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,7 +31,9 @@ import (
 type Server struct {
 	runstorepb.UnimplementedRunStoreServer
 	base string
-	fs   FS
+	// fs holds the per-run files: FS, or Mirrored when the leader keeps a
+	// durable copy in the run database (WithStore).
+	fs RunStore
 	// credentialHome is the leader's $HOME, under which the fleet-global Claude
 	// credential (CredentialEntries) lives. Empty disables the credential RPCs.
 	credentialHome string
@@ -42,6 +48,17 @@ type Server struct {
 	// block; the daemon's callback only records a hint and does a non-blocking
 	// tick enqueue.
 	onOutputClosed func(RunRef)
+
+	// podAuth verifies the pod-bound worker tokens every RPC must carry (see
+	// WithPodAuthenticator). Serve reads it.
+	podAuth PodAuthenticator
+	// noAuth turns authentication off. Only tests set it (WithoutAuth in
+	// export_test.go); a real server always has podAuth.
+	noAuth bool
+	// noCredentialRPCs refuses GetCredential and PutCredential: every worker
+	// uses the daemon's model proxy (#1585), so none needs the leader's
+	// subscription credential, and none may read it.
+	noCredentialRPCs bool
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -49,7 +66,7 @@ type Server struct {
 // credentialHome (empty disables the credential RPCs). Options tune optional
 // behaviour such as the output-close callback.
 func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
-	s := &Server{base: base, credentialHome: credentialHome}
+	s := &Server{base: base, fs: FS{}, credentialHome: credentialHome}
 	for _, o := range opts {
 		o(s)
 	}
@@ -59,15 +76,44 @@ func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
 // ServerOption configures an optional Server behaviour.
 type ServerOption func(*Server)
 
+// WithCredentialRPCs serves (true) or refuses (false) GetCredential and
+// PutCredential. The daemon refuses them when every worker uses the model
+// proxy (--model-proxy-worker-url, #1585).
+func WithCredentialRPCs(on bool) ServerOption {
+	return func(s *Server) { s.noCredentialRPCs = !on }
+}
+
+// WithStore replaces the plain FS the server delegates the per-run files to,
+// e.g. with a Mirrored store. It must address the same files under base.
+func WithStore(rs RunStore) ServerOption {
+	return func(s *Server) {
+		if rs != nil {
+			s.fs = rs
+		}
+	}
+}
+
 // WithOutputClosed sets the callback invoked when a worker's output stream is
 // fully received (see Server.onOutputClosed). A nil fn is a no-op.
 func WithOutputClosed(fn func(RunRef)) ServerOption {
 	return func(s *Server) { s.onOutputClosed = fn }
 }
 
-func (s *Server) runDir(ref *runstorepb.RunRef) string {
+// runDir maps ref onto its run directory under base. It refuses a ref that
+// does not name exactly one run directory inside base (see RunRef.Validate),
+// for every caller: a worker would otherwise reach other runs, and anyone
+// holding a token could write outside the data directory.
+func (s *Server) runDir(ref *runstorepb.RunRef) (string, error) {
 	r := RunRef{Loop: ref.GetLoop(), Issue: int(ref.GetIssue()), RunTS: ref.GetRunTs()}
-	return filepath.Join(s.base, r.Path())
+	if err := r.Validate(); err != nil {
+		return "", status.Error(codes.InvalidArgument, err.Error())
+	}
+	dir := filepath.Join(s.base, r.Path())
+	// Backstop: Validate already rules this out.
+	if !strings.HasPrefix(dir, filepath.Clean(s.base)+string(filepath.Separator)) {
+		return "", status.Errorf(codes.InvalidArgument, "runstore: run directory %q escapes the data directory", dir)
+	}
+	return dir, nil
 }
 
 // ensureDir creates the run directory so the first write into it succeeds; the
@@ -83,7 +129,10 @@ func toStatus(err error) error {
 }
 
 func (s *Server) PutPrompt(_ context.Context, req *runstorepb.PutBytesRequest) (*runstorepb.PutBytesReply, error) {
-	dir := s.runDir(req.GetRef())
+	dir, err := s.runDir(req.GetRef())
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -95,7 +144,10 @@ func (s *Server) PutPrompt(_ context.Context, req *runstorepb.PutBytesRequest) (
 }
 
 func (s *Server) PutConfig(_ context.Context, req *runstorepb.PutBytesRequest) (*runstorepb.PutBytesReply, error) {
-	dir := s.runDir(req.GetRef())
+	dir, err := s.runDir(req.GetRef())
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -107,7 +159,11 @@ func (s *Server) PutConfig(_ context.Context, req *runstorepb.PutBytesRequest) (
 }
 
 func (s *Server) GetPrompt(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetPrompt(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetPrompt(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -115,7 +171,11 @@ func (s *Server) GetPrompt(_ context.Context, ref *runstorepb.RunRef) (*runstore
 }
 
 func (s *Server) GetConfig(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetConfig(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetConfig(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -123,7 +183,11 @@ func (s *Server) GetConfig(_ context.Context, ref *runstorepb.RunRef) (*runstore
 }
 
 func (s *Server) GetOutput(_ context.Context, ref *runstorepb.RunRef) (*runstorepb.GetBytesReply, error) {
-	data, err := s.fs.GetOutput(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := s.fs.GetOutput(dir)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -160,7 +224,10 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 		return nil, err
 	}
 	ref := first.GetRef()
-	dir := s.runDir(ref)
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return nil, err
+	}
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
@@ -169,7 +236,7 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 		return nil, err
 	}
 	if _, err := w.Write(first.GetData()); err != nil {
-		_ = w.Close()
+		abortWriter(w)
 		return nil, err
 	}
 	for {
@@ -181,14 +248,25 @@ func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChu
 			return ref, stream.SendAndClose(&runstorepb.Ack{})
 		}
 		if err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 		if _, err := w.Write(msg.GetData()); err != nil {
-			_ = w.Close()
+			abortWriter(w)
 			return nil, err
 		}
 	}
+}
+
+// abortWriter ends w after its stream broke off. A writer that tells a broken
+// stream from a finished one (the Mirrored tee, so the durable copy stays
+// marked incomplete) is aborted; any other is closed.
+func abortWriter(w io.WriteCloser) {
+	if a, ok := w.(interface{ Abort() }); ok {
+		a.Abort()
+		return
+	}
+	_ = w.Close()
 }
 
 func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb.SnapshotChunk, runstorepb.Ack]) error {
@@ -196,7 +274,10 @@ func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb
 	if err != nil {
 		return err
 	}
-	dir := s.runDir(first.GetRef())
+	dir, err := s.runDir(first.GetRef())
+	if err != nil {
+		return err
+	}
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
@@ -208,7 +289,11 @@ func (s *Server) PutSessionSnapshot(stream grpc.ClientStreamingServer[runstorepb
 }
 
 func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerStreamingServer[runstorepb.SnapshotChunk]) error {
-	rc, err := s.fs.GetSessionSnapshot(s.runDir(ref))
+	dir, err := s.runDir(ref)
+	if err != nil {
+		return err
+	}
+	rc, err := s.fs.GetSessionSnapshot(dir)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -251,6 +336,9 @@ func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerSt
 // comparison happens before anything touches the leader's copy — the credential
 // is small (GetCredential already buffers it whole for the same reason).
 func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]) error {
+	if s.noCredentialRPCs {
+		return errCredentialRPCsOff
+	}
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
@@ -269,20 +357,33 @@ func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.Cred
 			"runstore: credential archive exceeds %d bytes; refusing to buffer it", maxCredentialArchiveBytes)
 	}
 
-	// Stage beside the leader's $HOME, not in /tmp: the credential is plaintext,
-	// so it stays on the same PVC that already holds it rather than touching the
-	// node's ephemeral storage, and this keeps working if the container ever gets
-	// a read-only root filesystem.
+	// Stage beside the leader's $HOME, not in /tmp, so this keeps working if the
+	// container ever gets a read-only root filesystem. Note that with $HOME a
+	// PVC subPath mount (the shipped manifest) the staging dir is NOT on the PVC;
+	// installCredentialFile therefore copies rather than renames from it.
 	staging, err := os.MkdirTemp(filepath.Dir(s.credentialHome), ".agentloop-credential-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
-	if err := sessionsnap.Unpack(bytes.NewReader(buf.Bytes()), staging); err != nil {
+	// A legitimate worker packs with sessionsnap.PackEntries, which writes only
+	// regular files and directories. Anything else (symlink, hardlink, device)
+	// is a crafted archive: refuse it loudly rather than silently dropping it,
+	// because UnpackFiltered skips such entries without reporting them.
+	if err := rejectSpecialEntries(buf.Bytes()); err != nil {
+		slog.Warn("refused a credential push with a non-regular entry",
+			"component", "runstore", "subsystem", "credential", "error", err)
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	// Only CredentialPushEntries may come back from a worker (issue #1542); every
+	// other entry is dropped before it touches disk.
+	skipped, err := sessionsnap.UnpackFiltered(bytes.NewReader(buf.Bytes()), staging, skipNonPushEntry)
+	if err != nil {
 		return err
 	}
+	logDroppedPushEntries(skipped)
 
-	promoted, incoming, current, err := s.promoteCredential(staging, buf.Bytes())
+	promoted, incoming, current, err := s.promoteCredential(staging)
 	if err != nil {
 		return err
 	}
@@ -298,12 +399,103 @@ func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.Cred
 // JSON files, small enough that concurrent pushes cannot exhaust the leader.
 const maxCredentialArchiveBytes = 8 << 20
 
-// promoteCredential decides under credMu whether the staged archive supersedes
-// the leader's copy, and unpacks it when it does. It returns the decision and
-// both expiries for the caller to log — the Ack is deliberately sent OUTSIDE the
+// rejectSpecialEntries returns an error naming the first archive entry that is
+// neither a regular file nor a directory.
+func rejectSpecialEntries(archive []byte) error {
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		return fmt.Errorf("credential archive: gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("credential archive: tar: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		return fmt.Errorf("credential archive: entry %q has type %q; only regular files and directories are accepted", hdr.Name, string(hdr.Typeflag))
+	}
+}
+
+// logDroppedPushEntries reports the entries skipNonPushEntry dropped. Workers
+// built before #1542 pack all of CredentialEntries, so dropping paths inside
+// those entries is expected during a rollout and logged at Info. A path outside
+// them (~/.gitconfig, ~/.bashrc, …) no worker ever packs: that is an attack
+// signal and logged at Warn.
+func logDroppedPushEntries(dropped []string) {
+	if len(dropped) == 0 {
+		return
+	}
+	var foreign []string
+	for _, name := range dropped {
+		if !insideCredentialEntries(name) && !insideLegacyCredentialRoots(name) {
+			foreign = append(foreign, name)
+		}
+	}
+	if len(foreign) > 0 {
+		slog.Warn("dropped credential push entries outside the credential store; a worker tried to write elsewhere in the leader's $HOME",
+			"component", "runstore", "subsystem", "credential", "foreign", foreign, "dropped", dropped)
+		return
+	}
+	slog.Info("dropped leader-owned credential entries from a worker push (expected from workers built before #1542)",
+		"component", "runstore", "subsystem", "credential", "dropped", dropped)
+}
+
+// insideCredentialEntries reports whether the archive name (as UnpackFiltered
+// reports it, possibly with a trailing "/") is one of CredentialEntries or lies
+// beneath one.
+func insideCredentialEntries(name string) bool {
+	name = strings.TrimSuffix(name, "/")
+	for _, e := range CredentialEntries {
+		e = filepath.ToSlash(e)
+		if name == e || strings.HasPrefix(name, e+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// legacyCredentialRoots are the whole-directory entries the credential blob
+// carried before it became a file allow-list (issue C1). Workers built before
+// #1542 still push those trees, so a drop beneath them is expected rollout
+// noise, not an attack signal.
+var legacyCredentialRoots = []string{".claude", ".claude.json"}
+
+func insideLegacyCredentialRoots(name string) bool {
+	name = strings.TrimSuffix(name, "/")
+	for _, e := range legacyCredentialRoots {
+		if name == e || strings.HasPrefix(name, e+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// skipNonPushEntry is the UnpackFiltered predicate for a worker's credential
+// push: it keeps exactly the CredentialPushEntries files and the directories
+// leading to them, and skips everything else.
+func skipNonPushEntry(name string) bool {
+	for _, e := range CredentialPushEntries {
+		e = filepath.ToSlash(e)
+		if name == e || strings.HasPrefix(e, name+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// promoteCredential decides under credMu whether the staged push supersedes the
+// leader's copy, and installs it when it does. It returns the decision and both
+// expiries for the caller to log — the Ack is deliberately sent OUTSIDE the
 // lock, because credMu also gates GetCredential (every worker's run start) and a
 // stalled client must not be able to hold it through a network write.
-func (s *Server) promoteCredential(staging string, archive []byte) (promoted bool, incoming, current int64, err error) {
+func (s *Server) promoteCredential(staging string) (promoted bool, incoming, current int64, err error) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 
@@ -334,10 +526,57 @@ func (s *Server) promoteCredential(staging string, archive []byte) (promoted boo
 			"incoming_expires_at_ms", incoming, "leader_expires_at_ms", current)
 		return false, incoming, current, nil
 	}
-	if err := sessionsnap.Unpack(bytes.NewReader(archive), s.credentialHome); err != nil {
-		return false, incoming, current, err
+	for _, e := range CredentialPushEntries {
+		if err := installCredentialFile(filepath.Join(staging, e), filepath.Join(s.credentialHome, e), s.credentialHome); err != nil {
+			return false, incoming, current, err
+		}
 	}
 	return true, incoming, current, nil
+}
+
+// installCredentialFile replaces dst with the staged src by write-then-rename,
+// so a concurrent GetCredential (or a crash mid-write) sees the old file or the
+// new one, never a truncated one. A src the push did not carry is left alone:
+// a push is an overlay and never deletes the leader's copy.
+//
+// The temp file is created in tmpDir, the leader's $HOME root: on the same
+// filesystem as dst (so the rename is atomic) but outside CredentialEntries, so
+// a crash before the rename cannot leave a stray file that GetCredential would
+// then ship to every worker. (The staging dir cannot be renamed from: it sits
+// beside $HOME, which in the shipped manifest is a PVC subPath mount, so it can
+// be on a different filesystem.)
+func installCredentialFile(src, dst, tmpDir string) error {
+	data, err := os.ReadFile(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(tmpDir, ".agentloop-credential-push-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
 }
 
 // GetCredential streams the leader's Claude credential archive. It packs into a
@@ -345,6 +584,9 @@ func (s *Server) promoteCredential(staging string, archive []byte) (promoted boo
 // it, so a slow client cannot block a concurrent PutCredential. An
 // unauthenticated leader packs to a valid empty archive.
 func (s *Server) GetCredential(_ *runstorepb.GetCredentialRequest, stream grpc.ServerStreamingServer[runstorepb.CredentialChunk]) error {
+	if s.noCredentialRPCs {
+		return errCredentialRPCsOff
+	}
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
@@ -426,36 +668,33 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// errCredentialRPCsOff is what a worker gets for a credential RPC while every
+// worker must use the model proxy.
+var errCredentialRPCsOff = status.Error(codes.PermissionDenied,
+	"runstore: the agent credential is not handed out: workers use the daemon's model proxy (#1585)")
+
 // Serve registers a RunStore server backed by base (per-run files) and
 // credentialHome (the global Claude credential) on lis and blocks until the
-// listener errors or the server stops. token, when non-empty, is required as a
-// bearer credential on every RPC. It is the leader daemon's entry point for the
-// grpc backend.
-func Serve(lis net.Listener, base, credentialHome, token string, opts ...ServerOption) error {
+// listener errors or the server stops. Every RPC must carry a pod-bound worker
+// token (WithPodAuthenticator), which limits it to the worker's own run. A
+// server without an authenticator fails rather than run open; only tests can
+// turn auth off (WithoutAuth in export_test.go). It is the leader daemon's
+// entry point for the grpc backend.
+func Serve(lis net.Listener, base, credentialHome string, opts ...ServerOption) error {
+	rs := NewServer(base, credentialHome, opts...)
+	if rs.podAuth == nil && !rs.noAuth {
+		return errors.New("runstore: Serve needs WithPodAuthenticator (or WithoutAuth in tests)")
+	}
+	if rs.podAuth != nil && rs.noAuth {
+		return errors.New("runstore: WithPodAuthenticator and WithoutAuth are exclusive")
+	}
+	auth := newAuthenticator(rs.podAuth)
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),
-		grpc.UnaryInterceptor(authUnary(token)),
-		grpc.StreamInterceptor(authStream(token)),
+		grpc.UnaryInterceptor(auth.unary()),
+		grpc.StreamInterceptor(auth.stream()),
 	)
-	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome, opts...))
+	runstorepb.RegisterRunStoreServer(srv, rs)
 	return srv.Serve(lis)
-}
-
-func authUnary(token string) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := checkToken(ctx, token); err != nil {
-			return nil, err
-		}
-		return handler(ctx, req)
-	}
-}
-
-func authStream(token string) grpc.StreamServerInterceptor {
-	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := checkToken(ss.Context(), token); err != nil {
-			return err
-		}
-		return handler(srv, ss)
-	}
 }

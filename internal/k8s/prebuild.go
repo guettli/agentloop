@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -205,7 +206,7 @@ var _ agent.DevcontainerPreparer = (*JobDispatcher)(nil)
 // content key and every dispatcher setting that changes what envbuilder
 // produces (including the template's own ENVBUILDER_* and KANIKO_* env).
 func (d *JobDispatcher) prebuildBase(contentKey string) string {
-	parts := []string{contentKey, d.envbuilderImage(), d.envbuilderCacheRepo(), d.WorkerImage, "sshd " + devcontainersshd.Version()}
+	parts := []string{contentKey, d.envbuilderImage(), d.EnvbuilderCacheRepo, d.WorkerImage, "sshd " + devcontainersshd.Version()}
 	parts = append(parts, templateBuildEnv(d.Template)...)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])[:20]
@@ -291,7 +292,12 @@ func (p *Prebuilds) resolve(ctx context.Context, d *JobDispatcher, ref agent.Dev
 	key := d.prebuildKey(ref.Key, now)
 	id := d.LoopName + "/" + key
 	baseID := d.LoopName + "/" + d.prebuildBase(ref.Key)
-	repo := d.envbuilderCacheRepo()
+	repo := d.EnvbuilderCacheRepo
+	if repo == "" {
+		// The daemon refuses --devcontainer-prebuild without a cache repo;
+		// this only guards other callers. There is no repo to tag images in.
+		return "", errors.New("prebuilt devcontainer images need EnvbuilderCacheRepo (--envbuilder-cache-repo)")
+	}
 
 	p.mu.Lock()
 	image, ready := p.ready[id]
@@ -640,8 +646,10 @@ func (p *Prebuilds) registryFor(ctx context.Context, d *JobDispatcher) (*registr
 // image at ref.Commit. Its Pod is the loop's devcontainer worker Pod with the
 // agent's credentials taken out, as for an IDE workspace: no template
 // Secrets, no host access, no convention Secrets, no ServiceAccount token. It
-// keeps the layer cache, since pushing is its purpose, and only its clone init
-// container gets the RunStore token, to clone a private repo.
+// keeps the layer cache, since pushing is its purpose. Its clone init container
+// gets no forge token either (shareCloneCredentials finds none on the
+// credential-free build container), so a private repo's prebuild cannot clone
+// and fails; workers then keep building with envbuilder.
 //
 // Repo code runs in it (Dockerfile RUN steps, lifecycle scripts), as in every
 // devcontainer worker, with the cache credential on /data. A lifecycle script
@@ -652,7 +660,7 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 	if err != nil {
 		return nil, err
 	}
-	env.EnvbuilderCacheRepo = d.envbuilderCacheRepo()
+	env.EnvbuilderCacheRepo = d.EnvbuilderCacheRepo
 	env.PrebuiltImage = ""
 	run := podRun{
 		Argv:        []string{"true"},
@@ -660,9 +668,6 @@ func (d *JobDispatcher) buildPrebuildJob(ctx context.Context, name, key string, 
 		Clone:       env.GRPC,
 		CloneCommit: ref.Commit,
 		Secrets:     noConventionSecrets,
-	}
-	if env.GRPC != nil {
-		run.CloneEnv = runstoreEnv(env.GRPC)
 	}
 	spec, err := buildPodSpec(ctx, env, run)
 	if err != nil {

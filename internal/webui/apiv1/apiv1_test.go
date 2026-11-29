@@ -134,8 +134,21 @@ func (stubServer) GetRepoPrompt(http.ResponseWriter, *http.Request, string, stri
 }
 func (stubServer) UpdateRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
 }
-func (stubServer) ListRepoWorkspaces(http.ResponseWriter, *http.Request, string)          {}
-func (stubServer) CreateRepoWorkspace(http.ResponseWriter, *http.Request, string)         {}
-func (stubServer) DeleteRepoWorkspace(http.ResponseWriter, *http.Request, string, string) {}
+func (stubServer) ListRepoWorkspaces(http.ResponseWriter, *http.Request, string)           {}
+func (stubServer) CreateRepoWorkspace(http.ResponseWriter, *http.Request, string)          {}
+func (stubServer) DeleteRepoWorkspace(http.ResponseWriter, *http.Request, string, string)  {}
+func (stubServer) SuspendRepoWorkspace(http.ResponseWriter, *http.Request, string, string) {}
+func (stubServer) ResumeRepoWorkspace(http.ResponseWriter, *http.Request, string, string)  {}
+func (stubServer) ConnectRepoWorkspaceSSH(http.ResponseWriter, *http.Request, string, string) {
+}
+func (stubServer) ListSSHKeys(http.ResponseWriter, *http.Request)          {}
+func (stubServer) AddSSHKey(http.ResponseWriter, *http.Request)            {}
+func (stubServer) DeleteSSHKey(http.ResponseWriter, *http.Request, string) {}
 func (stubServer) DeleteRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
+}
+func (stubServer) GetIssueTakeover(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
+}
+func (stubServer) TakeOverIssue(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
+}
+func (stubServer) HandBackIssue(http.ResponseWriter, *http.Request, apiv1.LoopName, apiv1.IssueNumber) {
 }

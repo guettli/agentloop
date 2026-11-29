@@ -1197,6 +1197,8 @@ func TestAPIv1ApprovePendingPasskeyNotFound(t *testing.T) {
 
 func TestAPIv1ApprovePendingPasskeyConflict(t *testing.T) {
 	s, _ := newTestServer(t)
+	b := newMemBackend()
+	s.cfg.Store = store.NewWithBackend(b)
 	// An approved bob already exists.
 	idA, _ := store.NewUserHandle()
 	if err := s.cfg.Store.SaveUser(&store.User{
@@ -1204,16 +1206,12 @@ func TestAPIv1ApprovePendingPasskeyConflict(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Hand-craft a pending file on disk under the same name. SavePending
-	// itself refuses (matches the CLI behaviour), so write directly.
-	pendingPath := filepath.Join(s.cfg.Store.Dir(), "pending", "bob.json")
-	if err := os.MkdirAll(filepath.Dir(pendingPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Hand-craft a pending record under the same name. SavePending itself
+	// refuses (matches the CLI behaviour), so write it to the backend directly.
 	idB, _ := store.NewUserHandle()
 	p := store.Pending{User: store.User{ID: idB, Name: "bob", DisplayName: "Bob v2", CreatedAt: s.now()}, CreatedAt: s.now()}
-	b, _ := json.Marshal(p)
-	if err := os.WriteFile(pendingPath, b, 0o600); err != nil {
+	raw, _ := json.Marshal(p)
+	if err := b.Put("pending", "bob", raw); err != nil {
 		t.Fatal(err)
 	}
 

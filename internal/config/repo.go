@@ -180,7 +180,7 @@ func (r *Repo) warnSameAgentReview() {
 		if err != nil {
 			continue
 		}
-		for _, feeder := range feedersOf(r.Prompts, p) {
+		for _, feeder := range FeedersOf(r.Prompts, p) {
 			codeAgent, err := promptAgent(cfg, feeder)
 			if err != nil || codeAgent != reviewAgent {
 				continue
@@ -208,13 +208,13 @@ func promptAgent(cfg *agent.Config, p *Prompt) (string, error) {
 	return resolved.Agent, nil
 }
 
-// feedersOf returns the prompts that hand work to p: one whose ciPassLabel moves
+// FeedersOf returns the prompts that hand work to p: one whose ciPassLabel moves
 // an issue to p's input label (the review step's documented wiring — the code
 // prompt waits for CI, then hands the green PR to the reviewer), or one that
 // routes there directly. Self-references are skipped: a review prompt whose
 // changes-requested route points at its own input would otherwise compare
 // against itself.
-func feedersOf(prompts []*Prompt, p *Prompt) []*Prompt {
+func FeedersOf(prompts []*Prompt, p *Prompt) []*Prompt {
 	var out []*Prompt
 	for _, q := range prompts {
 		if q == p {

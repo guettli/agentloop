@@ -27,6 +27,7 @@
         "name": "agentloop-acme-issue-42-run-20260101t000000z"
       },
       "spec": {
+        "automountServiceAccountToken": false,
         "containers": [
           {
             "args": [
@@ -38,13 +39,13 @@
               "--clone-dir",
               "/data/agentloop/acme/issues/42",
               "--prompt",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/prompt.md",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/prompt.md",
               "--output",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/output.json",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/output.json",
               "--stderr",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/stderr",
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/stderr",
               "--acpx-config",
-              "$ROOT/acme/issues/42/run-20260101T000000Z/acpx-config"
+              "$ROOT/acme/issues/42.meta/run-20260101T000000Z/acpx-config"
             ],
             "command": [
               "/usr/local/bin/agentloop"

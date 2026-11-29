@@ -89,7 +89,7 @@ func (p *principal) hasScope(scope string) bool {
 		if s == scope {
 			return true
 		}
-		if scope == store.TokenScopeConfig && s == store.TokenScopeAct {
+		if (scope == store.TokenScopeConfig || scope == store.TokenScopeSSH) && s == store.TokenScopeAct {
 			return true
 		}
 	}
@@ -108,10 +108,33 @@ func (s *Server) authenticatedPrincipal(r *http.Request) (*principal, bool) {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		raw := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
 		if tok, ok, err := s.cfg.Store.LookupToken(raw, s.now()); err == nil && ok {
+			// An ssh-only token is valid on the SSH tunnel and nowhere else,
+			// hand-registered routes included: they only check that someone
+			// is authenticated.
+			if store.SSHOnly(tok.Scopes) && !sshTunnelPath.MatchString(r.URL.Path) {
+				return nil, false
+			}
 			return &principal{username: tok.Username, scopes: tok.Scopes}, true
 		}
 	}
 	return nil, false
+}
+
+// requireScope authenticates a request on a hand-registered route, which the
+// generated apiAuth middleware does not cover (#1532): 401 without a
+// principal, 403 for a bearer token without scope (a browser session passes,
+// as in apiAuth). It writes the error and returns false.
+func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, scope string) (*principal, bool) {
+	p, ok := s.authenticatedPrincipal(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	if !p.viaCookie && !p.hasScope(scope) {
+		writeJSONError(w, http.StatusForbidden, fmt.Sprintf("token is missing required scope %q", scope))
+		return nil, false
+	}
+	return p, true
 }
 
 // authenticatedUser is the legacy username-only shim — used by handlers that

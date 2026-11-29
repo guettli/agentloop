@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -122,20 +123,23 @@ func newFakeClaimAPI(t *testing.T, withClone bool) (*fakeClaimAPI, *Client) {
 func TestCreateWorkspace(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	ctx := context.Background()
-	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", "feature/x", "alice")
+	keys := []string{"ssh-ed25519 AAAAa alice@a", "ssh-ed25519 AAAAb"}
+	w, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Branch: "feature/x", Owner: "alice", SSHKeys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(w.Name, "ws-acme-") || len(w.Name) != len("ws-acme-")+6 {
 		t.Errorf("name = %q", w.Name)
 	}
-	if w.Branch != "feature/x" || w.Owner != "alice" || w.Loop != "acme" || w.Ready || w.Reason != "Pending" {
+	if w.Branch != "feature/x" || w.Owner != "alice" || w.Loop != "acme" || w.Ready || w.Reason != "Pending" || w.SSHKeys != 2 {
 		t.Errorf("workspace = %+v", w)
 	}
 	body, _ := json.Marshal(f.claims[w.Name])
 	for _, want := range []string{
 		`"warmPoolRef":{"name":"agentloop-workspace-acme"}`,
-		`"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_BRANCH","value":"feature/x"}]`,
+		`"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_BRANCH","value":"feature/x"},` +
+			`{"name":"AGENTLOOP_SSHD_AUTHORIZED_KEYS","value":"ssh-ed25519 AAAAa alice@a\nssh-ed25519 AAAAb"}]`,
+		`"agentloop.io/workspace-ssh-keys":"2"`,
 		`"agentloop.io/workspace":"true"`, `"agentloop.io/loop":"acme"`,
 	} {
 		if !strings.Contains(string(body), want) {
@@ -145,7 +149,7 @@ func TestCreateWorkspace(t *testing.T) {
 
 	// The base branch needs no env, and so no clone-repo.
 	f2, c2 := newFakeClaimAPI(t, false)
-	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "", "bob")
+	w2, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "bob", SSHKeys: nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,12 +157,33 @@ func TestCreateWorkspace(t *testing.T) {
 		t.Errorf("default-branch claim sets env: %s", body)
 	}
 	// A branch without a checkout to put it in is refused before any claim.
-	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", "feature/x", "bob"); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "feature/x", Owner: "bob", SSHKeys: nil}); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("branch without clone-repo: err = %v", err)
 	}
-	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", "--upload-pack=x", "bob"); !errors.Is(err, ErrInvalidBranch) {
+	if _, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Branch: "--upload-pack=x", Owner: "bob", SSHKeys: nil}); !errors.Is(err, ErrInvalidBranch) {
 		t.Errorf("option-like branch: err = %v", err)
 	}
+	if _, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "bob", SSHKeys: []string{"ssh-ed25519 AAAA\ncommand=x"}}); err == nil {
+		t.Error("key with a line break accepted")
+	}
+	// The git proxy credentials go to clone-repo, and only when there is one.
+	w3, err := CreateWorkspace(ctx, c, "agentloop", "acme", WorkspaceRequest{Owner: "alice", GitURL: "https://al/workspace-git/acme", GitToken: "123.mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := json.Marshal(f.claims[w3.Name])
+	if want := `"env":[{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_GIT_URL","value":"https://al/workspace-git/acme"},` +
+		`{"containerName":"clone-repo","name":"AGENTLOOP_WORKSPACE_GIT_TOKEN","value":"123.mac"}]`; !strings.Contains(string(body3), want) {
+		t.Errorf("claim lacks %s: %s", want, body3)
+	}
+	w4, err := CreateWorkspace(ctx, c2, "agentloop", "acme", WorkspaceRequest{Owner: "bob", GitURL: "https://al/workspace-git/acme", GitToken: "123.mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := json.Marshal(f2.claims[w4.Name]); strings.Contains(string(body), "GIT_TOKEN") {
+		t.Errorf("token given to a workspace without clone-repo: %s", body)
+	}
+	delete(f2.claims, w4.Name)
 	if len(f2.claims) != 1 {
 		t.Errorf("claims = %d, want only the default-branch one", len(f2.claims))
 	}
@@ -256,7 +281,7 @@ func TestValidBranch(t *testing.T) {
 func TestCreateWorkspaceWithoutPool(t *testing.T) {
 	f, c := newFakeClaimAPI(t, true)
 	f.noPool = true
-	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", "", "alice"); !errors.Is(err, ErrWorkspacesNotReady) {
+	if _, err := CreateWorkspace(context.Background(), c, "agentloop", "acme", WorkspaceRequest{Branch: "", Owner: "alice", SSHKeys: nil}); !errors.Is(err, ErrWorkspacesNotReady) {
 		t.Fatalf("err = %v, want ErrWorkspacesNotReady", err)
 	}
 	if len(f.claims) != 0 {
@@ -310,7 +335,7 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 		{"feature/x", "--branch|feature/x|"},
 		{"x; touch " + marker + " $(touch " + marker + ")", "--branch|x; touch " + marker + " $(touch " + marker + ")|"},
 	} {
-		cmd := exec.Command("/bin/sh", "-c", `git() { for a in "$@"; do printf '%s|' "$a"; done; }; `+script)
+		cmd := exec.Command("/bin/sh", "-c", `git() { for a in "$@"; do printf '%s|' "$a"; done; }; touch() { :; }; `+script)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 		if tc.value != "" {
 			cmd.Env = append(cmd.Env, WorkspaceBranchEnv+"="+tc.value)
@@ -325,5 +350,62 @@ func TestWorkspaceCloneCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a branch value ran a command")
+	}
+}
+
+// TestWorkspaceCloneKeepsCheckout: a new Pod of a workspace whose PVC holds a
+// complete checkout (the marker) keeps it and does not run git at all; a
+// checkout without the marker (a clone killed halfway) is cloned again, and
+// the marker is written only after the clone succeeded (#1551).
+func TestWorkspaceCloneKeepsCheckout(t *testing.T) {
+	env := workspaceTestEnvs()["devcontainer-grpc"]
+	spec, err := buildWorkspacePodSpec(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script string
+	for _, raw := range spec["initContainers"].([]any) {
+		if c := raw.(map[string]any); c["name"] == "clone-repo" {
+			script = stringSlice(c["command"])[2]
+		}
+	}
+	dir := filepath.Join(t.TempDir(), "workspace")
+	script = strings.ReplaceAll(script, workspaceCloneDir, dir)
+	run := func(gitExit int) string {
+		t.Helper()
+		// The stub "clones" by creating .git, then exits with gitExit.
+		stub := fmt.Sprintf(`git() { echo "git $*"; mkdir -p %s/.git; return %d; }; `, dir, gitExit)
+		cmd := exec.Command("/bin/sh", "-c", stub+script)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	markerPath := filepath.Join(dir, ".git", workspaceCloneMarker)
+
+	// A failing clone writes no marker.
+	if out := run(1); !strings.Contains(out, "git ") {
+		t.Fatalf("first clone did not run git: %s", out)
+	}
+	if _, err := os.Stat(markerPath); err == nil {
+		t.Fatal("marker written although the clone failed")
+	}
+	// A successful clone writes it.
+	if out := run(0); !strings.Contains(out, "git ") {
+		t.Fatalf("clone did not run git: %s", out)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("no marker after a successful clone: %v", err)
+	}
+	// Unpushed work survives the next Pod: git is not run, nothing removed.
+	work := filepath.Join(dir, "unpushed.txt")
+	if err := os.WriteFile(work, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := run(1)
+	if strings.Contains(out, "git ") || !strings.Contains(out, "keeping the existing checkout") {
+		t.Fatalf("second Pod: %s", out)
+	}
+	if _, err := os.Stat(work); err != nil {
+		t.Fatalf("unpushed work removed: %v", err)
 	}
 }

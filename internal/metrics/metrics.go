@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/forgeapi"
+	"github.com/guettli/agentloop/internal/modelusage"
 	"github.com/guettli/agentloop/internal/otlpauth"
 )
 
@@ -94,6 +96,7 @@ type Snapshot struct {
 	CIWorkflowFlakesRecovered int
 	RateLimited               int
 	AuthHold                  int
+	ModelProxyHold            int
 	Waiting                   int
 	Skipped                   int
 	IdleAlerted               int
@@ -203,6 +206,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"ci_workflow_flakes_recovered": int64(s.CIWorkflowFlakesRecovered),
 		"rate_limited":                 int64(s.RateLimited),
 		"auth_hold":                    int64(s.AuthHold),
+		"model_proxy_hold":             int64(s.ModelProxyHold),
 		"waiting":                      int64(s.Waiting),
 		"skipped":                      int64(s.Skipped),
 		"idle_alerted":                 int64(s.IdleAlerted),
@@ -290,6 +294,9 @@ type Registry struct {
 	// catches read-error and pre-Pod dispatch cases already counted elsewhere —
 	// so alert on the specific *_preflight_failed kinds, not on "other".)
 	runFailures metric.Int64Counter
+
+	modelProxyTokens   metric.Int64Counter
+	modelProxyRequests metric.Int64Counter
 
 	// Event-sweep instruments. The web UI's SSE poller walks every issue of
 	// every loop and was 85% of the daemon's total allocation; none of that was
@@ -432,6 +439,11 @@ func NewRegistry() *Registry {
 		lastSuccessfulDispatch: int64Gauge(m, "agentloop.last_successful_dispatch_timestamp", "Unix time a worker was last successfully dispatched (Job created) for a loop. Advances only on a real dispatch (unlike tick.last_finish); alert on time() - this while the loop has open input.", "s"),
 
 		runFailures: int64Counter(m, "agentloop.run_failures", "Agent runs that finished as a failure, by loop and error_kind. Unlike dispatch_failures (pre-Pod only) or finished_fail (no kind) this carries the classification, so an alert can fire on a sustained rate of one infra-class kind (queue_dir_preflight_failed|infra|oom|timeout) that breaks every run."),
+
+		modelProxyTokens: int64Counter(m, "agentloop.model_proxy.tokens",
+			"Tokens the provider reported in Messages responses forwarded by the model proxy, by loop, model and kind (input|output|cache_read|cache_creation). Measured by the daemon, not reported by the worker (#1585 step 4)."),
+		modelProxyRequests: int64Counter(m, "agentloop.model_proxy.requests",
+			"Successful Messages responses forwarded by the model proxy, by loop, model and complete (false: the response broke off before its final usage, so output tokens may be undercounted)."),
 
 		forgeReconcile:      int64Counter(m, "forgemirror.reconcile", "Reconciler GETs by result (ok|error)."),
 		forgeReconcileStuck: int64Counter(m, "forgemirror.reconcile_stuck", "Dirty keys crossing a repeated-failure milestone (issue #672)."),
@@ -674,6 +686,52 @@ func (r *Registry) IncRunFailure(loop, errorKind string) {
 	}
 	r.runFailures.Add(context.Background(), 1, metric.WithAttributes(
 		attribute.String("loop", loop), attribute.String("error_kind", sanitizeErrorKind(errorKind))))
+}
+
+// RecordModelUsage counts one Messages response the model proxy forwarded for
+// loop and the tokens it used. The model becomes a label after
+// sanitizeModel, so a provider cannot mint unbounded series.
+func (r *Registry) RecordModelUsage(loop string, u modelusage.Usage) {
+	if r == nil {
+		return
+	}
+	ctx := context.Background()
+	model := sanitizeModel(u.Model)
+	r.modelProxyRequests.Add(ctx, 1, metric.WithAttributes(attribute.String("loop", loop),
+		attribute.String("model", model), attribute.Bool("complete", !u.Incomplete)))
+	for _, k := range []struct {
+		kind string
+		n    int64
+	}{
+		{"input", u.InputTokens},
+		{"output", u.OutputTokens},
+		{"cache_read", u.CacheReadInputTokens},
+		{"cache_creation", u.CacheCreationInputTokens},
+	} {
+		if k.n <= 0 {
+			continue
+		}
+		r.modelProxyTokens.Add(ctx, k.n, metric.WithAttributes(attribute.String("loop", loop),
+			attribute.String("model", model), attribute.String("kind", k.kind)))
+	}
+}
+
+// sanitizeModel bounds the model label. The model id is the one the
+// response names, which the worker chose in its request; on OpenRouter that
+// can be any of hundreds of models and variants. Only Claude models keep
+// their id (claude-opus-4-5-20251101, anthropic/claude-opus-4.5), and only
+// when it is short and slug-shaped; everything else is "other". The run's
+// ledger keeps the exact id.
+func sanitizeModel(model string) string {
+	if len(model) > 80 || (!strings.HasPrefix(model, "claude-") && !strings.HasPrefix(model, "anthropic/claude-")) {
+		return "other"
+	}
+	for _, c := range model {
+		if !isSlugChar(c) && c != '.' && c != '/' {
+			return "other"
+		}
+	}
+	return model
 }
 
 // sanitizeErrorKind bounds the cardinality of the run_failures error_kind label.

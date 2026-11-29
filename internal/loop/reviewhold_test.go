@@ -399,7 +399,7 @@ func TestAutoMergeProceedsWithARecordedReview(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/code-done", "automerge")
 	seedReadyPR(f, "7", "abc123", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 	r := reviewRunner(t, f)
-	if err := r.store(1).Set(reviewApprovedKey, "review@2026-10-02T00:00:00Z"); err != nil {
+	if err := r.store(1).Set(reviewApprovedKey, "review@2026-10-02T00:00:00Z pr=7 sha=abc123"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -411,9 +411,9 @@ func TestAutoMergeProceedsWithARecordedReview(t *testing.T) {
 	}
 }
 
-// A repo with no review step must be completely unaffected: the gate is wired
-// off the review prompt's own approve route, so a fleet that has not adopted one
-// keeps merging on the CI gate alone.
+// A repo with no review prompt at all must be completely unaffected and keep
+// merging on the CI gate alone. (Production always loads the built-in review;
+// see TestAutoMergeGateIsInertWhenNothingFeedsTheReviewPrompt for that shape.)
 func TestAutoMergeGateIsInertWithoutAReviewPrompt(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done", "automerge")
@@ -429,6 +429,26 @@ func TestAutoMergeGateIsInertWithoutAReviewPrompt(t *testing.T) {
 	}
 }
 
+// The built-in review prompt is merged into every repo, so "no review step"
+// in production means a review prompt that nothing feeds, not an absent one.
+// Its approve route alone must not wire the gate, or every repo that never
+// opted in parks its automerge PRs forever (guettli/konmon issues #80-#82,
+// PRs #84-#86).
+func TestAutoMergeGateIsInertWhenNothingFeedsTheReviewPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	seedReadyPR(f, "7", "abc123", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt(), prReviewPrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 1 {
+		t.Fatalf("a repo whose review prompt is not wired in must still auto-merge: %+v", f.merged)
+	}
+}
+
 // A review that approves writes the marker down, so the approval survives
 // clearReviewState and the gate above lets the next tick merge. The two halves
 // have to agree or the review step would gate itself out.
@@ -436,6 +456,10 @@ func TestReviewApprovalIsRecordedForTheMergeGate(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/review-in-process")
 	r := reviewRunner(t, f)
+	// What the dispatch recorded as the PR and head handed to the reviewer.
+	if err := r.store(1).Set(reviewTargetKey, "pr=7 sha=abc123"); err != nil {
+		t.Fatal(err)
+	}
 
 	finishReviewWith(t, f, r, "Looks good.\\n\\n<!-- loop-route: approve -->")
 
@@ -448,5 +472,11 @@ func TestReviewApprovalIsRecordedForTheMergeGate(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, "review@") {
 		t.Errorf("approval marker = %q, want it to name the approving prompt", got)
+	}
+	if pr, sha, bound := parseReviewApproval(got); !bound || pr != 7 || sha != "abc123" {
+		t.Errorf("approval marker = %q, want it bound to PR #7 at abc123 (#1596)", got)
+	}
+	if _, ok, _ := r.store(1).Get(reviewTargetKey); ok {
+		t.Error("the dispatch-time review target should be cleared once the approval holds it")
 	}
 }

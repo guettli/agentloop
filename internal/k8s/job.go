@@ -170,6 +170,7 @@ type Pod struct {
 // PodStatus is the (small) subset of v1.PodStatus we read.
 type PodStatus struct {
 	Phase                 string            `json:"phase,omitempty"`
+	PodIP                 string            `json:"podIP,omitempty"`
 	Reason                string            `json:"reason,omitempty"`
 	Message               string            `json:"message,omitempty"`
 	Conditions            []PodCondition    `json:"conditions,omitempty"`

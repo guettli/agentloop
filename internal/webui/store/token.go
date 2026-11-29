@@ -6,11 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -40,10 +38,18 @@ const TokenPlaintextPrefix = "agl_"
 // requirements ("act OR config") collapse to whichever is written last.
 // Without the implication, retagging those endpoints would break every
 // existing act token.
+//
+// TokenScopeSSH only opens the SSH tunnel to the owner's IDE workspaces
+// (#1516 B2), for the token `agentloop ssh-proxy` keeps on a developer's
+// machine. act implies ssh, the same way as config. A token asked for with
+// ssh alone does not get read either, and authenticates on the tunnel only
+// (SSHOnly; webui's authenticatedPrincipal enforces it), so a stolen laptop
+// token reaches nothing but its owner's workspaces.
 const (
 	TokenScopeRead   = "read"
 	TokenScopeAct    = "act"
 	TokenScopeConfig = "config"
+	TokenScopeSSH    = "ssh"
 )
 
 // tokenIDPattern restricts the public token ID alphabet so a path traversal in
@@ -138,7 +144,7 @@ func (s *Store) NewToken(username, name string, scopes []string, expiresAt, now 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSON(s.tokenPath(id), t); err != nil {
+	if err := s.putJSON(kindTokens, id, t); err != nil {
 		return nil, "", err
 	}
 	return t, plaintext, nil
@@ -174,21 +180,13 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 		s.tokenCache[wantHash] = tokenCacheEntry{token: t, cachedAt: e.cachedAt}
 		return &t, true, nil
 	}
-	dir := filepath.Join(s.dir, "tokens")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
+	objs, err := s.b.List(kindTokens)
 	if err != nil {
 		return nil, false, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var t Token
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
-		if err != nil || !ok {
+		if err := json.Unmarshal(o.Data, &t); err != nil {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(wantHash)) != 1 {
@@ -215,7 +213,7 @@ func (s *Store) touchTokenLocked(t *Token, now time.Time) error {
 		return nil
 	}
 	t.LastUsedAt = now
-	if err := writeJSON(s.tokenPath(t.ID), t); err != nil {
+	if err := s.putJSON(kindTokens, t.ID, t); err != nil {
 		return err
 	}
 	s.lastUsedWrite[t.ID] = now
@@ -250,7 +248,7 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 		}
 	}
 	var t Token
-	ok, err := readJSON(s.tokenPath(id), &t)
+	ok, err := s.getJSON(kindTokens, id, &t)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -265,25 +263,14 @@ func (s *Store) ListTokens() ([]*Token, error) {
 	// Environment-declared tokens are included so the listing is a complete
 	// inventory of what can authenticate, not just of what was minted here.
 	tokens := s.bootstrapTokensLocked()
-	dir := filepath.Join(s.dir, "tokens")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return tokens, nil
-	}
+	objs, err := s.b.List(kindTokens)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
+	for _, o := range objs {
 		var t Token
-		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+		if err := json.Unmarshal(o.Data, &t); err != nil {
+			return nil, fmt.Errorf("parse %s/%s: %w", kindTokens, o.Key, err)
 		}
 		tokens = append(tokens, &t)
 	}
@@ -313,12 +300,15 @@ func (s *Store) DeleteToken(id string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(s.tokenPath(id))
-	if errors.Is(err, fs.ErrNotExist) {
+	existed, err := s.b.Delete(kindTokens, id)
+	if err != nil {
+		return err
+	}
+	if !existed {
 		return fs.ErrNotExist
 	}
 	s.evictTokenLocked(id)
-	return err
+	return nil
 }
 
 // evictTokenLocked drops any cached lookup and throttle bookkeeping for the
@@ -334,18 +324,23 @@ func (s *Store) evictTokenLocked(id string) {
 	delete(s.lastUsedWrite, id)
 }
 
-func (s *Store) tokenPath(id string) string {
-	return filepath.Join(s.dir, "tokens", id+".json")
-}
-
 // normaliseScopes returns the deduplicated, validated scope set. "read" is
-// always added; unknown scopes are an error so a typo cannot silently widen a
+// always added, except to a token asked for with ssh alone (TokenScopeSSH); unknown scopes are an error so a typo cannot silently widen a
 // token's privileges.
 func normaliseScopes(in []string) ([]string, error) {
+	if len(in) > 0 {
+		sshOnly := true
+		for _, s := range in {
+			sshOnly = sshOnly && s == TokenScopeSSH
+		}
+		if sshOnly {
+			return []string{TokenScopeSSH}, nil
+		}
+	}
 	seen := map[string]bool{TokenScopeRead: true}
 	for _, s := range in {
 		switch s {
-		case TokenScopeRead, TokenScopeAct, TokenScopeConfig:
+		case TokenScopeRead, TokenScopeAct, TokenScopeConfig, TokenScopeSSH:
 			seen[s] = true
 		default:
 			return nil, fmt.Errorf("unknown token scope %q", s)
@@ -357,6 +352,12 @@ func normaliseScopes(in []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// SSHOnly reports whether scopes are exactly the ssh scope: such a token
+// authenticates on the SSH tunnel endpoint and nowhere else.
+func SSHOnly(scopes []string) bool {
+	return len(scopes) == 1 && scopes[0] == TokenScopeSSH
 }
 
 func hashToken(plaintext string) string {

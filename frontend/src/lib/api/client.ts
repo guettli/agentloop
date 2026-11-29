@@ -76,6 +76,21 @@ export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
 export type Workspace = Schemas["Workspace"];
 export type WorkspaceCreate = Schemas["WorkspaceCreate"];
+export type IssueTakeover = Schemas["IssueTakeover"];
+export type IssueTakeoverState = Schemas["IssueTakeoverState"];
+export type IssueHandbackRequest = Schemas["IssueHandbackRequest"];
+export type DevHandback = Schemas["DevHandback"];
+export type SSHKey = Schemas["SSHKey"];
+export type CLILoginDetails = {
+  userCode: string;
+  client: string;
+  keyFingerprint?: string;
+  keyComment?: string;
+  from: string;
+  expiresAt: string;
+};
+export type CLILoginDecision = { status: string; keyAdded?: boolean; keyProblem?: string };
+export type TokenCreated = Schemas["TokenCreated"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 export type ChangelogView = Schemas["ChangelogView"];
 export type ChangelogCommit = Schemas["ChangelogCommit"];
@@ -418,6 +433,13 @@ export const api = {
 
   transition: (loop: string, n: number, to: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/transition`, { to }),
+  // Developer takeover of an issue (#1516 B3).
+  getIssueTakeover: (loop: string, n: number) =>
+    request<IssueTakeoverState>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/takeover`),
+  takeOverIssue: (loop: string, n: number) =>
+    request<IssueTakeover>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/takeover`),
+  handBackIssue: (loop: string, n: number, body: IssueHandbackRequest) =>
+    request<DevHandback>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/handback`, body),
   markUrgent: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/urgent`),
   clearUrgent: (loop: string, n: number) =>
@@ -536,11 +558,41 @@ export const api = {
     request<Workspace[]>("GET", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`),
   createRepoWorkspace: (name: string, body: WorkspaceCreate) =>
     request<Workspace>("POST", `/api/v1/repos/${encodeURIComponent(name)}/workspaces`, body),
+  // Pause / resume a workspace (#1551); its PVC keeps the state.
+  suspendRepoWorkspace: (name: string, workspace: string) =>
+    request<undefined>(
+      "POST",
+      `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}/suspend`,
+    ),
+  resumeRepoWorkspace: (name: string, workspace: string) =>
+    request<undefined>(
+      "POST",
+      `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}/resume`,
+    ),
   deleteRepoWorkspace: (name: string, workspace: string) =>
     request<undefined>(
       "DELETE",
       `/api/v1/repos/${encodeURIComponent(name)}/workspaces/${encodeURIComponent(workspace)}`,
     ),
+  // The caller's SSH public keys; a new workspace authorizes its owner's
+  // keys (#1516 B2).
+  listSSHKeys: () => request<SSHKey[]>("GET", "/api/v1/ssh-keys"),
+  addSSHKey: (key: string) => request<SSHKey>("POST", "/api/v1/ssh-keys", { key }),
+  deleteSSHKey: (id: string) =>
+    request<undefined>("DELETE", `/api/v1/ssh-keys/${encodeURIComponent(id)}`),
+  // Device login of `agentloop login` (#1516 B4); hand-written routes.
+  lookupCLILogin: (userCode: string) =>
+    request<CLILoginDetails>("POST", "/api/v1/cli-login/lookup", { userCode }),
+  decideCLILogin: (userCode: string, approve: boolean) =>
+    request<CLILoginDecision>("POST", "/api/v1/cli-login/decide", { userCode, approve }),
+  // Mints a token for `agentloop ssh-proxy`: the ssh scope only opens the
+  // tunnel to the caller's own workspaces.
+  createSSHToken: (expiresInSeconds: number) =>
+    request<TokenCreated>("POST", "/api/v1/tokens", {
+      name: `ssh-proxy ${new Date().toISOString().slice(0, 10)}`,
+      scopes: ["ssh"],
+      expiresInSeconds,
+    }),
   // deleteRepoPrompt returns the reset prompt (200) for built-in names and
   // no body (204) for custom names — the caller inspects the return to decide.
   deleteRepoPrompt: (name: string, prompt: string) =>

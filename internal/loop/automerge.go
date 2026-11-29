@@ -97,8 +97,13 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 }
 
 func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(issue.Number) {
+		return nil
+	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
-	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -117,6 +122,9 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		}
 		return r.reconcileStrandedMergedPR(ctx, issue, prefix)
 	}
+	// Latch a loop-driven branch update's new head now, before CI on it is
+	// green, so slow CI does not void the review approval (#1596).
+	r.observeApprovalAdvance(issue.Number, found)
 	detail, err := r.getPRDetailPrefetched(ctx, found.Number)
 	if err != nil {
 		return err
@@ -289,7 +297,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// cost of being wrong in the other direction is only that a human merges it.
 	// Placed after the CI and conflict handling above so a PR still gets healed
 	// while it waits — only the merge itself is withheld.
-	if blocked, why, err := r.reviewGateBlocks(p, issue); err != nil {
+	if blocked, why, err := r.reviewGateBlocks(ctx, p, issue, found); err != nil {
 		return err
 	} else if blocked {
 		slog.WarnContext(ctx, "auto-merge declined: the pull request has no recorded review approval",
@@ -329,7 +337,17 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return r.setWaitingForReview(ctx, p, detail)
 	}
 
-	if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
+	// Pin the merge to the head this tick decided on — the commit whose CI
+	// is green and that the review gate checked. found.HeadSHA can lag the
+	// forge (mirror / cached listing), so without the pin a commit pushed
+	// after the decision would be merged unseen (#1596). A moved head is not
+	// an error: the next tick re-evaluates against the new head.
+	err = r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod, found.HeadSHA)
+	if errors.Is(err, tracker.ErrMergeHeadMoved) {
+		return r.noteMergeHeadMoved(ctx, issue, detail.Number, found.HeadSHA)
+	}
+	_ = st.Delete(mergeHeadMovedKey)
+	if err != nil {
 		if tracker.IsMergeRuleViolation(err) {
 			return r.handleMergeRuleViolation(ctx, p, issue, found, detail)
 		}
@@ -341,6 +359,40 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	return r.closeMergedIssue(ctx, issue, detail)
+}
+
+// mergeHeadMovedKey counts consecutive pinned merges the forge refused because
+// the PR head had moved past the SHA this tick decided on (#1596). One miss is
+// normal — a push raced the tick, and the next tick re-evaluates — but a
+// lookup that keeps reporting a stale head would otherwise stall the PR
+// silently forever.
+const mergeHeadMovedKey = "merge-head-moved-misses"
+
+// maxMergeHeadMoved is how many consecutive head-moved misses escalate.
+const maxMergeHeadMoved = 3
+
+// noteMergeHeadMoved books one head-moved miss and escalates once they reach
+// maxMergeHeadMoved in a row.
+func (r *Runner) noteMergeHeadMoved(ctx context.Context, issue forges.Issue, prNum int, decided string) error {
+	st := r.store(issue.Number)
+	misses, err := readCounter(st, mergeHeadMovedKey)
+	if err != nil {
+		return err
+	}
+	misses++
+	slog.InfoContext(ctx, "auto-merge skipped: the PR head moved since this tick's decision; re-evaluating next tick",
+		"component", "automerge", "loop", r.Repo.Name, "issue", issue.Number,
+		"pr", prNum, "decided_sha", decided, "consecutive", misses)
+	if misses < maxMergeHeadMoved {
+		return st.Set(mergeHeadMovedKey, strconv.Itoa(misses))
+	}
+	_ = st.Delete(mergeHeadMovedKey)
+	msg := fmt.Sprintf("auto-merge of PR #%d was refused %d times in a row because the PR head was not the commit agentloop checked (last: %s); "+
+		"agentloop's view of the PR head looks stale, so a human needs to look.", prNum, misses, shortSHA(decided))
+	if err := r.postRunStatus(issue.Number, "automerge-head-moved", msg); err != nil {
+		return err
+	}
+	return r.fail(ctx, issue, "agentloop: "+msg)
 }
 
 // updateBranchBehind heals a PR that is mergeable but behind its base (issue
@@ -357,6 +409,9 @@ func (r *Runner) updateBranchBehind(ctx context.Context, p *config.Prompt, issue
 	}
 	err := r.Tracker.UpdatePRBranch(ctx, detail.Number)
 	if err == nil {
+		// The forge merged base into the head on the loop's request, so a
+		// review approval bound to the old head carries over (#1596).
+		r.noteLoopAdvancesReviewedHead(issue.Number, found)
 		slog.InfoContext(ctx, "updated PR branch behind base",
 			"component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "pr", detail.Number)
 		note := fmt.Sprintf(
@@ -437,7 +492,7 @@ func (r *Runner) stackedPRParentIsOpen(ctx context.Context, detail *tracker.PRDe
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
-	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base, r.acceptPR)
 	if err != nil {
 		return false, err
 	}
@@ -466,7 +521,7 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
-	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base, r.acceptPR)
 	if err != nil {
 		return false, err
 	}
@@ -534,7 +589,7 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 // returned from GetPR whose Merged flag is false is defensively skipped to
 // tolerate a forge that reports a State=merged filter loosely.
 func (r *Runner) reconcileStrandedMergedPR(ctx context.Context, issue forges.Issue, prefix string) error {
-	merged, err := r.Tracker.FindMergedPRByBranchPrefix(ctx, prefix)
+	merged, err := r.Tracker.FindMergedPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}

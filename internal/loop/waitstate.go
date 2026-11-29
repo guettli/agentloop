@@ -38,6 +38,8 @@ const seenMarker = "agentloop:seen"
 type waitStateCooldown struct {
 	Until  time.Time
 	Reason string
+	// Kind is cooldownFile.Kind (the model-proxy hold's kind).
+	Kind string
 }
 
 // renderWaitStateNote returns the markdown body for the
@@ -148,6 +150,13 @@ func renderCooldownChip(cd waitStateCooldown) string {
 		// release signal — a review run that starts is — so a pinned deadline
 		// would read as a promise the loop has not made (issue #1411).
 		return "🔧 paused — the reviewing agent cannot start"
+	case cooldownReasonModelProxy:
+		// No timestamp: a changed key is the release signal, not the
+		// backstop (#1591).
+		if cd.Kind == modelProxyKindCredit {
+			return "💳 paused — the model provider reports no credit"
+		}
+		return "🔑 paused — the model provider refused the daemon's API key"
 	case cooldownReasonProbeDown:
 		// No timestamp either: the backstop only schedules a re-probe; a run
 		// that passes the probes is the release signal (issue #1481).

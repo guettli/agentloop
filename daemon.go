@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgetoken"
@@ -21,6 +23,7 @@ import (
 	"github.com/guettli/agentloop/internal/installhist"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/modelproxy"
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/webhook"
@@ -49,9 +52,14 @@ func newDaemonCmd() *cobra.Command {
 		runstoreAddr   string
 		debugAddr      string
 		workspaces     bool
+		wsOwner        string
+		wsStorage      k8s.WorkspaceStorage
+		wsIdle         time.Duration
+		sshAliasPrefix string
 		prebuild       bool
 		cacheRepo      string
 		cacheSecret    string
+		modelProxy     modelProxyFlags
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -61,6 +69,18 @@ func newDaemonCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logStartupBuildInfo()
+			if err := wsStorage.Validate(); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			if workspaces && wsOwner == "" {
+				return fmt.Errorf("daemon: --workspace-templates needs --workspace-owner-deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT), the daemon's own Deployment, which owns the templates")
+			}
+			if err := validatePrebuildCacheRepo(prebuild, cacheRepo); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			if err := modelProxy.validate(); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
 			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
@@ -79,6 +99,17 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 			recordInstallHistory(resolvedData)
+
+			// Run database (agentloop#1516 C2): with AGENTLOOP_PG_DSN set,
+			// every RunStore write is also copied to Postgres, and run files
+			// missing from the volume are restored from there before anything
+			// reads them. Without it the run files live on the volume only.
+			runStore, closeRunDB, err := openRunDB(cmd.Context(), os.Getenv(runDBDSNEnv), resolvedData)
+			if err != nil {
+				return err
+			}
+			defer closeRunDB()
+			agent.SetStore(runStore)
 
 			// RunStore gRPC server: PV-free workers dial the leader, which hosts
 			// the RunStore and writes their bytes to its own PVC (issue #1089).
@@ -167,6 +198,16 @@ func newDaemonCmd() *cobra.Command {
 				queueTick()
 			}
 
+			// One registry per process is shared between the tick worker and
+			// the Web UI handler, so /metrics and the dashboard health card
+			// observe the same numbers. Created before the model proxy, which
+			// meters usage into it.
+			reg := metrics.NewRegistry()
+			// Detached from cmd.Context(): that context is already cancelled by
+			// the time this defer runs on SIGTERM, and the OTLP push exporter
+			// has a batch worth keeping at exactly that moment.
+			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
+
 			// Start the runstore gRPC server now that the wake machinery exists.
 			// Its output-close callback fires when a PV-free worker finishes
 			// writing output.json; for a repo-chat run (a synthetic key at or
@@ -186,23 +227,41 @@ func newDaemonCmd() *cobra.Command {
 					hints.markChatFinalize(ref.Loop)
 					queueTick()
 				}
+				// Every RunStore caller is a worker Pod with a pod-bound token
+				// limited to its own run (#1540). The shared RUNSTORE_TOKEN is
+				// gone; say so if the deployment still sets it.
+				if os.Getenv("RUNSTORE_TOKEN") != "" {
+					slog.Warn("RUNSTORE_TOKEN is set but no longer used: the RunStore accepts only Pod-bound worker tokens (#1540); remove it from the deployment",
+						"component", "daemon")
+				}
+				podAuthClient, err := k8s.NewInClusterClient()
+				if err != nil {
+					return fmt.Errorf("daemon: runstore token review client: %w", err)
+				}
+				podAuth := func(ctx context.Context, token string) (runstore.PodCaller, error) {
+					run, err := podAuthClient.ReviewWorkerToken(ctx, token)
+					if err != nil {
+						return runstore.PodCaller{}, err
+					}
+					return runstore.PodCaller{Pod: run.Pod, Loop: run.Loop, Issue: run.Issue,
+						RunTS: run.RunTS, Session: run.Session}, nil
+				}
+				if modelProxy.enabled() {
+					if err := startModelProxy(modelProxy, podAuth, modelUsageSink(resolvedData, runStore, reg)); err != nil {
+						return fmt.Errorf("daemon: %w", err)
+					}
+				}
 				go func() {
 					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
-						os.Getenv("RUNSTORE_TOKEN"), runstore.WithOutputClosed(onOutputClosed)); serveErr != nil {
+						runstore.WithCredentialRPCs(!modelProxy.forAllWorkers()),
+						runstore.WithStore(runStore),
+						runstore.WithOutputClosed(onOutputClosed),
+						runstore.WithPodAuthenticator(podAuth)); serveErr != nil {
 						slog.Error("runstore gRPC server stopped", "err", serveErr)
 					}
 				}()
 				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
-
-			// One registry per process is shared between the tick worker and
-			// the Web UI handler, so /metrics and the dashboard health card
-			// observe the same numbers.
-			reg := metrics.NewRegistry()
-			// Detached from cmd.Context(): that context is already cancelled by
-			// the time this defer runs on SIGTERM, and the OTLP push exporter
-			// has a batch worth keeping at exactly that moment.
-			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
 
 			// One rate-limit tracker per process, shared the same way so
 			// every loop reports into it and the Web UI banner + per-loop
@@ -389,7 +448,11 @@ func newDaemonCmd() *cobra.Command {
 			if declFile != "" {
 				bootstrapOpt = store.WithBootstrapTokenFile(time.Now(), declFile)
 			}
-			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName), bootstrapOpt)
+			webuiStore, err := openWebUIStore(resolvedData, repoStore, bootstrapOpt)
+			if err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			go runWebUICleanup(cmd.Context(), webuiStore)
 			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
 				return fmt.Errorf("bootstrap tokens: %w", err)
 			}
@@ -409,6 +472,7 @@ func newDaemonCmd() *cobra.Command {
 				RPID:                  rpID,
 				RPDisplayName:         rpName,
 				Origins:               originList,
+				SSHAliasPrefix:        sshAliasPrefix,
 				Data:                  uiData,
 				Store:                 webuiStore,
 				OnWebhook:             wake,
@@ -443,10 +507,13 @@ func newDaemonCmd() *cobra.Command {
 				// but never fails the delete.
 				RepoOffboarder: newRepoOffboarder(webhookBaseURL, webhookSecret),
 				Workspaces:     workspaceMgr,
+				// Pause workspaces without an SSH tunnel (#1551 stage C).
+				WorkspaceIdleTimeout: wsIdle,
 			})
 			if err != nil {
 				return err
 			}
+			go s.RunWorkspaceIdle(ctx)
 
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
@@ -518,14 +585,18 @@ func newDaemonCmd() *cobra.Command {
 				Mirrors:      mirrors,
 				// PV-free worker dispatch (issue #1089). The leader hosts the
 				// RunStore server and tells each worker how to reach it:
-				// RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS,
-				// RUNSTORE_TOKEN the shared bearer token — both from the daemon's env
-				// (the same token the server above authenticates with).
+				// RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS, from
+				// the daemon's env. Workers no longer get RUNSTORE_TOKEN: they
+				// present a Pod-bound token (#1540).
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
-				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
+				// Every worker sends model requests through the model proxy
+				// (#1585) when --model-proxy-worker-url is set.
+				ModelProxyURL: modelProxy.workerURL,
 				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
 				// in step with its worker environment.
-				WorkspaceTemplates: workspaces,
+				WorkspaceTemplates:       workspaces,
+				WorkspaceOwnerDeployment: wsOwner,
+				WorkspaceStorage:         wsStorage,
 				// Prebuilt devcontainer images (#1516, A3) and the registry
 				// envbuilder caches and pushes to.
 				DevcontainerPrebuild:  prebuild,
@@ -589,9 +660,26 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on (PV-free workers dial it; issue #1089)")
+	cmd.Flags().StringVar(&modelProxy.addr, "model-proxy-addr", "",
+		"TCP address of the model proxy (e.g. 0.0.0.0:8091): workers send model requests here, and it forwards them to --model-proxy-upstream with the API key from "+modelproxy.APIKeyEnv+", so the key never enters a worker Pod (#1585). Empty: off")
+	cmd.Flags().StringVar(&modelProxy.upstream, "model-proxy-upstream", "",
+		"provider base URL the model proxy forwards to, without /v1: https://api.anthropic.com or https://openrouter.ai/api. Required with --model-proxy-addr")
+	cmd.Flags().StringVar(&modelProxy.workerURL, "model-proxy-worker-url", "",
+		"URL workers reach the model proxy at (e.g. http://agentloop-runstore.agentloop.svc:8091). Set: every worker uses the proxy and none gets the leader's Claude subscription credential. Empty: only workers whose -env Secret sets "+k8s.ModelProxyURLEnv+" use it. Needs --model-proxy-addr")
 	cmd.Flags().BoolVar(&prebuild, "devcontainer-prebuild", false, "build each devcontainer-mode loop's devcontainer once in a prebuild Job, tag the image in the envbuilder cache repo, and run workers and IDE workspaces from it instead of building with envbuilder on every start. Needs pods/log and the cache Secret readable by the daemon")
-	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) for envbuilder's layer cache and prebuilt devcontainer images; empty means "+k8s.DefaultEnvbuilderCacheRepo)
+	cmd.Flags().StringVar(&cacheRepo, "envbuilder-cache-repo", "", "registry repo (host/path, no tag) you own and can push to, for envbuilder's layer cache and prebuilt devcontainer images; empty means no layer cache (envbuilder builds from scratch every run). Required by --devcontainer-prebuild")
 	cmd.Flags().StringVar(&cacheSecret, "envbuilder-cache-secret", "", "kubernetes.io/dockerconfigjson Secret with push access to --envbuilder-cache-repo; empty means ghcr-pull")
+	cmd.Flags().StringVar(&sshAliasPrefix, "ssh-alias-prefix", os.Getenv("AGENTLOOP_SSH_ALIAS_PREFIX"),
+		"prefix of ssh host aliases for IDE workspaces (<prefix>--<repo>--<workspace>); default: the public origin's host, e.g. agentloop.example.com (env AGENTLOOP_SSH_ALIAS_PREFIX)")
+	cmd.Flags().StringVar(&wsStorage.Class, "workspace-storage-class", "",
+		"StorageClass of the PVC that keeps a workspace's /data (checkout and HOME) across Pods; default: the cluster's default StorageClass; on Liqo virtual nodes use liqo")
+	cmd.Flags().StringVar(&wsStorage.DataSize, "workspace-data-size", "10Gi", "size of a workspace's /data PVC (checkout and HOME)")
+	cmd.Flags().DurationVar(&wsIdle, "workspace-idle-timeout", 2*time.Hour,
+		"pause an IDE workspace after this long without an open SSH tunnel; it resumes on the next connect (0: never)")
+	cmd.Flags().BoolVar(&wsStorage.Disabled, "workspace-ephemeral", false,
+		"keep workspaces' /data on emptyDir (lost with the Pod), as before #1551")
+	cmd.Flags().StringVar(&wsOwner, "workspace-owner-deployment", os.Getenv("AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT"),
+		"the daemon's own Deployment (in its namespace); it owns the SandboxTemplates, so they are deleted with agentloop. Required with --workspace-templates; needs get on that Deployment (env AGENTLOOP_WORKSPACE_OWNER_DEPLOYMENT)")
 	cmd.Flags().BoolVar(&workspaces, "workspace-templates", false, "keep one agent-sandbox SandboxTemplate per loop (agentloop-workspace-<loop>) in step with the loop's worker Pod environment, for IDE workspaces. Needs the agent-sandbox CRDs in the daemon's cluster and sandboxtemplates RBAC")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
@@ -625,9 +713,9 @@ func recordInstallHistory(dataDir string) {
 }
 
 // openOTelStore returns the ClickHouse-backed otelstore the CI trace/log viewer
-// renders from. CLICKHOUSE_DSN is mandatory: agentloop depends on the otelhouse
-// ClickHouse infra and has no fallback (issue #646), so an empty DSN or an
-// unreachable ClickHouse is a hard startup failure. Retention is handled by
+// renders from. The caller treats ClickHouse as a soft dependency (issue
+// #1036): an empty DSN or an unreachable ClickHouse disables these surfaces
+// instead of failing startup. Retention is handled by
 // otelhouse's ClickHouse TTL, not by the daemon.
 //
 // The forge API usage panel no longer shares this store: its metric counter
@@ -842,4 +930,14 @@ func drainLoop(ctx context.Context, countActive func(context.Context) (int, erro
 		slog.Info("runstore drain: waiting for in-flight workers", "active", active)
 		time.Sleep(poll)
 	}
+}
+
+// validatePrebuildCacheRepo refuses --devcontainer-prebuild without
+// --envbuilder-cache-repo: prebuilt images are pushed to and tagged in that
+// repo, and there is no default repo to guess (#1012).
+func validatePrebuildCacheRepo(prebuild bool, cacheRepo string) error {
+	if prebuild && cacheRepo == "" {
+		return errors.New("--devcontainer-prebuild needs --envbuilder-cache-repo, a registry repo (host/path) you own and can push to, where prebuilt devcontainer images are stored")
+	}
+	return nil
 }

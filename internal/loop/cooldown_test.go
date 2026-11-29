@@ -320,7 +320,7 @@ func TestRateLimitFinishNoComment(t *testing.T) {
 	defer func() { _ = os.RemoveAll(tmp) }()
 	_ = os.Setenv("HOME", tmp)
 
-	const email = "tilldu@googlemail.com"
+	const email = "user@example.com"
 	mockConfig := `{"oauthAccount":{"emailAddress":"` + email + `"}}`
 	if err := os.WriteFile(filepath.Join(tmp, ".claude.json"), []byte(mockConfig), 0o644); err != nil {
 		t.Fatal(err)

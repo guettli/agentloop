@@ -283,6 +283,7 @@ func TestChatPingResolvesLastCommenter(t *testing.T) {
 	r := newRunner(t, f, "")
 	r.Repo.Config.BotUsernames = []string{"github-actions[bot]"}
 	r.Repo.Config.BotUsername = "loopbot"
+	r.Repo.Config.Usernames = []string{"guettli", "alice"}
 
 	if got := r.resolveChatPingMention(context.Background(), *f.issues[1]); got != "alice" {
 		t.Fatalf("resolveChatPingMention = %q; want alice", got)
@@ -296,5 +297,31 @@ func TestChatPingResolvesLastCommenter(t *testing.T) {
 	f.issues[1].Author = forges.User{Login: "loopbot"}
 	if got := r.resolveChatPingMention(context.Background(), *f.issues[1]); got != "" {
 		t.Fatalf("bot-author = %q; want empty", got)
+	}
+}
+
+// TestChatPingSkipsNonAllowlisted proves the chat ping never @-mentions a
+// login outside the allowlist (#1596): a stranger's later comment is skipped
+// in favour of an allowlisted commenter, and a stranger issue author is not
+// used as the fallback.
+func TestChatPingSkipsNonAllowlisted(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "Alice"}, Body: "hello"},
+		{ID: 11, Author: forges.User{Login: "stranger"}, Body: "me too"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Config.Usernames = []string{"guettli", "alice"}
+
+	if got := r.resolveChatPingMention(context.Background(), *f.issues[1]); got != "Alice" {
+		t.Fatalf("resolveChatPingMention = %q; want Alice (stranger skipped)", got)
+	}
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 11, Author: forges.User{Login: "stranger"}, Body: "me too"},
+	}
+	f.issues[1].Author = forges.User{Login: "outsider"}
+	if got := r.resolveChatPingMention(context.Background(), *f.issues[1]); got != "" {
+		t.Fatalf("stranger-only thread = %q; want empty", got)
 	}
 }

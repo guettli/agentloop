@@ -1189,6 +1189,61 @@ export interface paths {
         patch: operations["updateRepoWebhook"];
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether a developer has taken the issue over.
+         * @description The issue's developer takeover (#1516 B3): `hold` while a developer
+         *     has it, `handback` while a handback waits for the agent's next run.
+         */
+        get: operations["getIssueTakeover"];
+        put?: never;
+        /**
+         * Take an issue over from the agent and open its PR branch in a workspace.
+         * @description Pauses the agent on the issue and creates an IDE workspace for the
+         *     caller with a checkout of the issue's PR branch (#1516 B3). Only
+         *     possible when the agent's last run ended cleanly: no run is active,
+         *     the issue is not on an in-process label, and its code PR is open.
+         *     While the developer has the issue, the loop starts no run on it and
+         *     does not merge, update or retarget its PR. Push to the PR branch
+         *     with your own credentials, then hand the issue back.
+         */
+        post: operations["takeOverIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/handback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hand a taken-over issue back to the agent.
+         * @description Ends the developer's takeover (#1516 B3). The loop's next PR-feedback
+         *     poll resumes the agent's coding session on the PR branch's current
+         *     head, with a note naming the developer's commits and `message`.
+         *     Commits that were not pushed do not reach the agent. With
+         *     `deleteWorkspace` the takeover's workspace is deleted as well.
+         */
+        post: operations["handBackIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}/workspaces": {
         parameters: {
             query?: never;
@@ -1234,6 +1289,123 @@ export interface paths {
          *     it. Everything in the workspace that was not pushed is lost.
          */
         delete: operations["deleteRepoWorkspace"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/workspaces/{workspace}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause an IDE workspace (#1551).
+         * @description Stops the workspace's Pod; its PVC keeps the checkout and HOME until
+         *     the workspace is resumed. Only for workspaces whose /data is on a PVC
+         *     (created since #1551); suspending a paused workspace does nothing.
+         */
+        post: operations["suspendRepoWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/workspaces/{workspace}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume a paused IDE workspace (#1551).
+         * @description Starts a new Pod for the workspace on the node of its PVC, with the
+         *     owner's current SSH keys and a fresh clone token. The workspace is
+         *     ready a few seconds later (`Workspace.ready`); resuming a running
+         *     workspace does nothing. `agentloop ssh-proxy` resumes a paused
+         *     workspace by itself.
+         */
+        post: operations["resumeRepoWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/workspaces/{workspace}/ssh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tunnel an SSH connection to the workspace (WebSocket).
+         * @description Upgrades to a WebSocket and relays its binary messages to and from
+         *     the workspace's sshd (port 2222). The SSH session itself runs
+         *     end-to-end between the client and that sshd, which accepts the keys
+         *     its owner had stored when the workspace was created. Meant as an
+         *     OpenSSH `ProxyCommand`: `agentloop ssh-proxy <repo> <workspace>`.
+         *
+         *     Only an API token of the workspace's owner with the `ssh` scope (or
+         *     `act`, which implies it) may connect; a browser session cookie is
+         *     refused (403), so no web page can open the tunnel with a user's
+         *     cookie.
+         */
+        get: operations["connectRepoWorkspaceSSH"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the caller's SSH public keys. */
+        get: operations["listSSHKeys"];
+        put?: never;
+        /**
+         * Store an SSH public key for the caller.
+         * @description Workspaces created afterwards accept the key; running workspaces
+         *     keep the keys they started with.
+         */
+        post: operations["addSSHKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ssh-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove one of the caller's SSH public keys.
+         * @description Running workspaces keep accepting it until they are stopped.
+         */
+        delete: operations["deleteSSHKey"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1603,6 +1775,80 @@ export interface components {
             message: string;
             /** @description Name of the Sandbox and its Pod; empty until created. */
             sandbox: string;
+            /** @description Number of the owner's SSH keys the workspace accepts (set at creation). */
+            sshKeys?: number;
+            /**
+             * @description Login name for SSH, read from the workspace's sshd. Absent while
+             *     the workspace is not ready, or when its image predates SSH access.
+             */
+            sshUser?: string;
+            /** @description The workspace is paused (no Pod); its PVC keeps its state (#1551). */
+            suspended?: boolean;
+        };
+        /** @description An SSH public key of the caller (#1516 B2). */
+        SSHKey: {
+            /** @description Key id for `DELETE /api/v1/ssh-keys/{id}`. */
+            id: string;
+            /** @description SHA256 fingerprint as `ssh-keygen -l` prints it. */
+            fingerprint: string;
+            /** @description The key as one authorized_keys line. */
+            authorizedKey: string;
+            comment?: string;
+            /** Format: date-time */
+            addedAt: string;
+        };
+        /** @description Body of `POST /api/v1/ssh-keys`. */
+        SSHKeyCreate: {
+            /** @description One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`. */
+            key: string;
+        };
+        /** @description A developer's takeover of an issue (#1516 B3). */
+        DevHold: {
+            /** @description User who took the issue over. */
+            owner: string;
+            /** @description The takeover's workspace (`Workspace.name`). */
+            workspace?: string;
+            /** @description The issue's PR branch. */
+            branch: string;
+            /** @description Head of the PR branch when the issue was taken over. */
+            headSha?: string;
+            /** Format: date-time */
+            since: string;
+        };
+        /** @description A handback waiting for the agent's next run (#1516 B3). */
+        DevHandback: {
+            by: string;
+            /** Format: date-time */
+            at: string;
+            /**
+             * Format: date-time
+             * @description When the takeover began.
+             */
+            since: string;
+            branch: string;
+            fromSha?: string;
+            toSha?: string;
+            message?: string;
+        };
+        /** @description Result of `POST .../takeover`. */
+        IssueTakeover: {
+            hold: components["schemas"]["DevHold"];
+            workspace: components["schemas"]["Workspace"];
+        };
+        /** @description Result of `GET .../takeover`; both absent when no developer has the issue. */
+        IssueTakeoverState: {
+            hold?: components["schemas"]["DevHold"];
+            handback?: components["schemas"]["DevHandback"];
+        };
+        /** @description Body of `POST .../handback`. */
+        IssueHandbackRequest: {
+            /** @description What the agent should know or do next. */
+            message?: string;
+            /**
+             * @description Also delete the takeover's workspace; whatever was not pushed is
+             *     lost. Honoured only for the user who took the issue over.
+             */
+            deleteWorkspace?: boolean;
         };
         /** @description Body of `POST /api/v1/repos/{name}/workspaces`. */
         WorkspaceCreate: {
@@ -3249,7 +3495,8 @@ export interface components {
         /**
          * @description `read` covers every safe GET on `/api/v1`; `act` is additionally
          *     required for any mutating endpoint. New tokens always include
-         *     `read`; the operator opts in to the rest.
+         *     `read` (except an `ssh`-only token, below); the operator opts in to
+         *     the rest.
          *
          *     `config` is a narrow slice of `act`, for automation that should edit
          *     loop configuration and nothing else: it covers the acpx-config and
@@ -3263,9 +3510,15 @@ export interface components {
          *     environment of the process a worker runs — so writing one is indirect
          *     code execution in a Pod with that repo's Secret mounted, one tick
          *     later. It bounds the blast radius substantially; it does not remove it.
+         *
+         *     `ssh` opens the SSH tunnel to the token owner's IDE workspaces
+         *     (`connectRepoWorkspaceSSH`), for the token `agentloop ssh-proxy`
+         *     keeps on a developer's machine. A token requested with `ssh` alone
+         *     gets no `read` and is refused (401) everywhere but that endpoint.
+         *     `act` implies `ssh`.
          * @enum {string}
          */
-        TokenScope: "read" | "act" | "config";
+        TokenScope: "read" | "act" | "config" | "ssh";
         /**
          * @description Metadata for one persisted API token. The plaintext is never echoed —
          *     only the hash is stored, and only `TokenCreated` surfaces the
@@ -5615,6 +5868,117 @@ export interface operations {
             503: components["responses"]["RepoStoreUnavailable"];
         };
     };
+    getIssueTakeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The takeover state. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTakeoverState"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    takeOverIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issue is taken over; the workspace is starting. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTakeover"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /**
+             * @description The issue cannot be taken over now: an agent run is active, it
+             *     is on an in-process label, it has no open code PR, it is already
+             *     taken over, or the loop's workspace pool is not set up yet.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    handBackIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueHandbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Handed back; the agent continues on the loop's next tick. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DevHandback"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The issue is not taken over. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listRepoWorkspaces: {
         parameters: {
             query?: never;
@@ -5727,6 +6091,228 @@ export interface operations {
             404: components["responses"]["NotFound"];
             502: components["responses"]["WorkspacesBackendError"];
             503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    suspendRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suspended (or already suspended). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The workspace keeps its state on emptyDir (created before */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    resumeRepoWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resuming (or already running). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The workspace has no Sandbox yet. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    connectRepoWorkspaceSSH: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /** @description Workspace name (`Workspace.name`). */
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switched to the WebSocket protocol; the tunnel is open. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a WebSocket upgrade request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /**
+             * @description The workspace is not ready yet. For a paused workspace the
+             *     request resumes it first (code `workspace-starting`); retry.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            502: components["responses"]["WorkspacesBackendError"];
+            503: components["responses"]["WorkspacesUnavailable"];
+        };
+    };
+    listSSHKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's keys, oldest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SSHKey"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    addSSHKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SSHKeyCreate"];
+            };
+        };
+        responses: {
+            /** @description The stored key. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SSHKey"];
+                };
+            };
+            /** @description Not one OpenSSH public key line, or it carries options. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description The key is already stored, or the caller has the maximum number of keys. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteSSHKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Key id (`SSHKey.id`). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listRepoPrompts: {

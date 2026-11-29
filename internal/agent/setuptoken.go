@@ -138,6 +138,10 @@ const (
 	// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL). agentloop knows nothing about
 	// its expiry, so no preflight and no expiry reporting apply.
 	ClaudeCredentialModeOperatorEnv = "operator-env"
+	// ClaudeCredentialModeModelProxy means the run used no Claude credential:
+	// the daemon's model proxy put in MODEL_PROXY_API_KEY (#1585). It is only
+	// recorded on a model-proxy hold (#1591), never derived from $HOME.
+	ClaudeCredentialModeModelProxy = "model-proxy"
 )
 
 // ClaudeSetupToken is the agentloop-managed long-lived setup-token record.

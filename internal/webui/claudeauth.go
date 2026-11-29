@@ -21,6 +21,7 @@ import (
 	"github.com/creack/pty"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // Claude Code (the agent acpx launches for `agent: claude`) authenticates with
@@ -1021,8 +1022,7 @@ func stripANSI(s string) string {
 // handleClaudeAuthStatus (GET /api/v1/claude-auth) reports the credential
 // health so the SPA can show the reconnect banner and page.
 func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeRead); !ok {
 		return
 	}
 	st := s.claudeAuth.Status()
@@ -1048,8 +1048,7 @@ func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) 
 // handleClaudeAuthStart (POST /api/v1/claude-auth/start) launches the login flow
 // and returns the authorize URL for the operator to open.
 func (s *Server) handleClaudeAuthStart(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeAct); !ok {
 		return
 	}
 	url, err := s.claudeAuth.Start()
@@ -1096,8 +1095,7 @@ func decodeAuthCode(w http.ResponseWriter, r *http.Request) (string, bool) {
 // handleClaudeAuthCode (POST /api/v1/claude-auth/code) submits the pasted
 // authorization code and returns the refreshed status on success.
 func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticatedPrincipal(r); !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if _, ok := s.requireScope(w, r, store.TokenScopeAct); !ok {
 		return
 	}
 	code, ok := decodeAuthCode(w, r)

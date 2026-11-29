@@ -556,3 +556,27 @@ func TestRunDoesNotStackWhenCycleReachesSelf(t *testing.T) {
 		t.Fatalf("cycle must not record a stack parent, got %q", v)
 	}
 }
+
+// TestRunStacksDespiteStrangerClaimedCycle (#1596 gap 2): #1 was filed by a
+// stranger and declares "Depends on #2"; #2 (allowlisted) depends on #1,
+// which has an allowlisted PR. The stranger's line must not count as a
+// cycle, so #2 still stacks on #1's PR.
+func TestRunStacksDespiteStrangerClaimedCycle(t *testing.T) {
+	f := newFake()
+	f.add(1, "stranger", "open")
+	f.issues[1].Body = "Depends on #2"
+	f.prsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 7, Head: "issue-1-foo", HeadSHA: "a",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	f.add(2, "guettli", "open", "loop/plan")
+	f.issues[2].Body = "Depends on #1"
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(2).Get(stackParentKey); !ok || v != "1" {
+		t.Fatalf("issue 2 stackParentKey = (%q, %v), want (\"1\", true)", v, ok)
+	}
+}

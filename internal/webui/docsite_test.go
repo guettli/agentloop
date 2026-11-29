@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
@@ -24,7 +23,7 @@ func newDocsServer(t *testing.T, docs http.Handler) *Server {
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
-		Store:     store.New(t.TempDir()),
+		Store:     newTestStore(),
 		OTelStore: otelstore.NewMemoryStore(),
 		Docs:      docs,
 	})

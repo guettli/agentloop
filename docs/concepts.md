@@ -20,7 +20,12 @@
   reads the issue title, body and comments, but only comments authored
   by the `usernames` / `botUsernames` allowlist are forwarded — random
   commenters (and agentloop's own automated notes) are filtered out —
-  so the trust boundary stays at the issue-author allowlist.
+  so the trust boundary stays at the issue-author allowlist. The same
+  allowlist (matched case-insensitively) decides which PR is an issue's
+  code PR: a PR on an `issue-<N>-*` branch only counts when an
+  allowlisted account opened it, so a stranger's fork PR on a matching
+  branch never reaches the CI gate, review, or auto-merge. A review
+  approval covers the PR and head commit it reviewed, not later pushes.
 - **Prompt** — a record in the config DB carrying a YAML front-matter
   block and a markdown body. The front-matter declares the three labels
   (`InputLabel`, `InProcessLabel`, `OutputLabel`), concurrency, timeout,

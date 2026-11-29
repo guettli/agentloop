@@ -783,6 +783,7 @@ func (r *mirrorRegistry) prForIssue(loop string, number int) (webui.PRInfo, bool
 		HeadBranch: row.HeadBranch,
 		HeadSHA:    row.HeadSHA,
 		HTMLURL:    row.HTMLURL,
+		Author:     row.Author,
 	}, true
 }
 

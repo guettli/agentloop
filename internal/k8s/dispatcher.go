@@ -21,28 +21,14 @@ import (
 // devcontainer worker mode when the dispatcher's EnvbuilderImage is empty.
 const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 
-// DefaultEnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
-// devcontainer layers to when the dispatcher's EnvbuilderCacheRepo is empty.
-// Envbuilder's cache keys are content-addressed over the .devcontainer
-// definition, so a single shared repo is safe across source repos: identical
-// layers dedupe and differing definitions never collide. Caching is on
-// cluster-wide out of the box; bump the ref to force a fresh build. See issue
-// #1189.
-//
-// The namespace MUST be the one the ghcr-pull push credential owns. The token
-// is guettlibot's, and GHCR only lets an account create packages under its own
-// namespace: pushing to ghcr.io/guettli/… returned "DENIED: create_package" on
-// every build for weeks (the push is best-effort in envbuilder, so it was
-// swallowed as a warning — issue #1360), silently disabling the cache and
-// forcing a full ~2min rebuild per run. Keep this under guettlibot/.
-const DefaultEnvbuilderCacheRepo = "ghcr.io/guettlibot/agentloop-devcontainer-cache"
-
 // ghcrPullSecretName is the kubernetes.io/dockerconfigjson Secret the operator
 // creates for private-registry pulls (imagePullSecrets). Its .dockerconfigjson
 // key is reused as envbuilder's push/pull credential for the layer cache, so no
 // second credential exists to rotate — the token must carry write:packages AND
-// own the cache repo's namespace (see DefaultEnvbuilderCacheRepo). See issue
-// #1189.
+// own the cache repo's namespace: GHCR only lets an account create packages
+// under its own namespace, and envbuilder's push is best-effort by default, so
+// a push to a foreign namespace ("DENIED: create_package") silently disabled
+// the cache for weeks (issue #1360). See issue #1189.
 const ghcrPullSecretName = "ghcr-pull"
 
 // envbuilderDockerConfigDir is the directory on the writable /data volume where
@@ -122,9 +108,12 @@ type GRPCWorkerConfig struct {
 	CredentialHelper string
 	// Endpoint is the RunStore gRPC address the worker dials — the leader's
 	// in-cluster Service, reached from a virtual node via Liqo service reflection.
+	// The worker authenticates with its Pod-bound token (runstoretoken.go).
 	Endpoint string
-	// Token is the bearer token the worker presents to the RunStore.
-	Token string
+	// ModelProxyURL, when set, is the daemon's model proxy (#1585). Every
+	// worker gets it as AGENTLOOP_MODEL_PROXY_URL and sends its model
+	// requests there instead of using a credential of its own.
+	ModelProxyURL string
 }
 
 type JobDispatcher struct {
@@ -186,9 +175,13 @@ type JobDispatcher struct {
 
 	// EnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
 	// devcontainer layers to, so warm runs reuse layers instead of rebuilding
-	// from scratch (issue #1189). Empty falls back to DefaultEnvbuilderCacheRepo,
-	// so the layer cache is on cluster-wide out of the box. Bump the ref to force
-	// a fresh build.
+	// from scratch (issue #1189). Envbuilder's cache keys are content-addressed
+	// over the .devcontainer definition, so one repo is safe across source
+	// repos. Empty disables the layer cache: envbuilder builds from scratch
+	// every run and needs no push credential. There is no default; a
+	// self-hoster sets a registry repo they own. Change the ref to force a
+	// fresh build. Prebuilds need it set (the daemon refuses
+	// --devcontainer-prebuild without it).
 	EnvbuilderCacheRepo string
 
 	// EnvbuilderCacheSecret is the kubernetes.io/dockerconfigjson Secret with
@@ -233,9 +226,11 @@ type JobDispatcher struct {
 	liveCache *liveCache
 }
 
-// NewJobDispatcher wires a JobDispatcher with the operator-supplied template.
-// The template is fetched once at scheduler startup so a misconfigured
-// ConfigMap fails fast rather than on first dispatch.
+// NewJobDispatcher wires a JobDispatcher with the operator-supplied template,
+// read from the ConfigMap on every call. The scheduler's dispatcherFactory
+// calls it once per loop per tick, so a ConfigMap edit reaches the next
+// dispatch without a daemon restart; a broken template fails that loop's tick
+// rather than dispatching from a stale copy.
 func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary, workerImage string, devcontainer bool) (*JobDispatcher, error) {
 	tmpl, err := loadJobTemplate(ctx, client, namespace, templateConfigMap)
 	if err != nil {
@@ -299,6 +294,16 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	jobName := SafeJobName("agentloop", d.LoopName,
 		fmt.Sprintf("issue-%d", issue.Number),
 		filepath.Base(filepath.Dir(spec.PromptPath)))
+	// A gRPC worker's RunStore token is bound to this run and session, not
+	// only to the issue (#1540). Checked before anything is staged.
+	var annotations map[string]string
+	if d.GRPC != nil {
+		var err error
+		annotations, err = workerRunAnnotations(spec)
+		if err != nil {
+			return lock.Info{}, err
+		}
+	}
 
 	// Stage the loop's acpx-config next to the rendered prompt on the shared
 	// volume so the worker can load it with --acpx-config. The worker Pod
@@ -321,13 +326,6 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, err
 	}
 
-	podSpec, err := buildWorkerPodSpec(ctx, d.podInput(acpxConfigPath, issue, spec))
-	if err != nil {
-		return lock.Info{}, err
-	}
-	if d.Devcontainer {
-		d.warnUndeliveredFileSecrets(ctx, issue.Number)
-	}
 	// The Job's hard deadline is the agent's own budget plus the very same
 	// startup and wind-down allowance the leader's watchdog grants
 	// (WatchdogGrace), plus watchdogHardKillLeadSecs so the two are ordered
@@ -335,6 +333,15 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// is what keeps them from drifting apart, which is exactly how #1327
 	// happened: the deadline grew a devcontainer margin the watchdog never got.
 	timeoutSecs := agentBudgetSecs(spec) + int64(d.WatchdogGrace()/time.Second) + watchdogHardKillLeadSecs
+	in := d.podInput(acpxConfigPath, issue, spec)
+	in.RunStoreTokenSecs = runStoreTokenSecs(timeoutSecs)
+	podSpec, err := buildWorkerPodSpec(ctx, in)
+	if err != nil {
+		return lock.Info{}, err
+	}
+	if d.Devcontainer {
+		d.warnUndeliveredFileSecrets(ctx, issue.Number)
+	}
 	ttl := int32(3600)
 	backoff := int32(0)
 	kind := spec.Kind
@@ -361,7 +368,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 			ActiveDeadlineSeconds:   &timeoutSecs,
 			TTLSecondsAfterFinished: &ttl,
 			Template: PodTemplateSpec{
-				Metadata: ObjectMeta{Name: jobName, Labels: labels},
+				Metadata: ObjectMeta{Name: jobName, Labels: labels, Annotations: annotations},
 				Spec:     podSpec,
 			},
 		},
@@ -1381,12 +1388,37 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 				shellQuote(run.Spec.CloneDir),
 			)
 		}
+		if run.CloneBranchEnv != "" {
+			// A workspace claim may carry the daemon's git proxy URL and a
+			// short-lived token for it (#1516 B3): clone through the proxy
+			// (which can read private repos) and point origin back at the
+			// forge, where the developer pushes with their own credentials.
+			// The token goes in via GIT_CONFIG_* for this one command, so it
+			// is neither in argv nor in .git/config. A failed proxy clone
+			// (the token lasts an hour; a Pod recreated later still has it)
+			// falls back to the direct clone, which works for public repos.
+			dir := shellQuote(run.Spec.CloneDir)
+			viaProxy := fmt.Sprintf(`GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $%s" `+
+				`git -c credential.helper= clone --branch "$branch" -- "$%s" %s && git -C %s remote set-url origin %s`,
+				WorkspaceGitTokenEnv, WorkspaceGitURLEnv, dir, dir, shellQuote(grpc.RepoURL))
+			cloneCmd = fmt.Sprintf(`if [ -n "${%s:-}" ] && { %s; }; then :; else rm -rf %s && %s; fi`, WorkspaceGitURLEnv, viaProxy, dir, cloneCmd)
+		}
 		cloneCmd = prefix + cloneCmd
 		if run.CloneCommit != "" {
 			// Build exactly the commit the caller keyed the build on, not
 			// whatever the branch points at by the time this Pod starts.
 			cloneCmd += fmt.Sprintf(" && git -C %s checkout -q --detach %s",
 				shellQuote(run.Spec.CloneDir), shellQuote(run.CloneCommit))
+		}
+		if run.CloneBranchEnv != "" {
+			// A workspace's checkout lives on a PVC and outlives its Pod
+			// (#1551): a new Pod (resume, eviction) keeps it, unpushed work
+			// included, instead of cloning again (which would rm -rf it once
+			// the clone token has expired). The marker is written only after a
+			// complete clone, so a clone killed halfway is retried.
+			marker := shellQuote(run.Spec.CloneDir + "/.git/" + workspaceCloneMarker)
+			cloneCmd = fmt.Sprintf(`if [ -f %s ]; then echo "agentloop: keeping the existing checkout in %s" >&2; else %s && touch %s; fi`,
+				marker, run.Spec.CloneDir, cloneCmd, marker)
 		}
 		cloneImage := templateImage
 		if cloneImage == "" {
@@ -1409,12 +1441,9 @@ func overlayDevcontainer(ctx context.Context, base PodSpec, img devcontainerImag
 			},
 			"terminationMessagePolicy": "FallbackToLogsOnError",
 		}
-		if len(run.CloneEnv) > 0 {
-			cloneInit["env"] = run.CloneEnv
-		}
-		if envFrom, ok := c0["envFrom"]; ok {
-			cloneInit["envFrom"] = envFrom
-		}
+		// Its forge credentials (envFrom and the forge-token env vars) are
+		// copied from the worker container by shareCloneCredentials, after
+		// buildPodSpec has added the "-env" Secrets.
 		initContainers, _ := clone["initContainers"].([]any)
 		initContainers = append(initContainers, cloneInit)
 		clone["initContainers"] = initContainers
@@ -1518,15 +1547,6 @@ func (d *JobDispatcher) envbuilderImage() string {
 	return DefaultEnvbuilderImage
 }
 
-// envbuilderCacheRepo returns the configured envbuilder layer-cache repo or the
-// shared default. Non-empty enables the layer cache in overlayDevcontainer.
-func (d *JobDispatcher) envbuilderCacheRepo() string {
-	if d.EnvbuilderCacheRepo != "" {
-		return d.EnvbuilderCacheRepo
-	}
-	return DefaultEnvbuilderCacheRepo
-}
-
 // runIssueArgs is the shared "run-issue" argument vector for both worker modes.
 // When acpxConfigPath is non-empty it appends --acpx-config so the worker can
 // load the loop's acpx-config staged on the shared volume (issue #687 removed
@@ -1550,7 +1570,7 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 	if grpc != nil {
 		// PV-free worker: it fetches the prompt + acpx-config from the RunStore
 		// (so no --acpx-config path) and clones the repo itself. RUNSTORE_ENDPOINT
-		// / RUNSTORE_TOKEN arrive via env (runstoreEnv).
+		// / RUNSTORE_TOKEN_FILE arrive via env (runstoreEnv).
 		return append(args,
 			"--repo-url", grpc.RepoURL,
 			"--head-branch", grpc.HeadBranch,
@@ -1563,13 +1583,22 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 	return args
 }
 
-// runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore.
+// runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore:
+// the endpoint and the file holding its Pod-bound token (injectRunStoreToken).
 func runstoreEnv(grpc *GRPCWorkerConfig) []any {
-	return []any{
+	env := []any{
 		envVar("RUNSTORE_ENDPOINT", grpc.Endpoint),
-		envVar("RUNSTORE_TOKEN", grpc.Token),
+		envVar("RUNSTORE_TOKEN_FILE", RunStoreTokenFile),
 	}
+	if grpc.ModelProxyURL != "" {
+		env = append(env, envVar(ModelProxyURLEnv, grpc.ModelProxyURL))
+	}
+	return env
 }
+
+// ModelProxyURLEnv tells a worker to send its model requests to the daemon's
+// model proxy (#1585), authenticated with its Pod-bound RunStore token.
+const ModelProxyURLEnv = "AGENTLOOP_MODEL_PROXY_URL"
 
 // issueEnv is the per-issue env every worker gets, in PodSpec map form.
 func issueEnv(issue agent.Issue) []any {

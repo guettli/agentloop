@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -28,12 +29,22 @@ func TestRunSurfacesResultErrorToStderrGRPC(t *testing.T) {
 	// Leader-side PVC root the RunStore server persists onto.
 	base := t.TempDir()
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = runstore.Serve(lis, base, base, "") }()
+	// The worker of loop "demo" issue 1 with its Pod-bound token, as a
+	// TokenReview would vouch for it: the worker reads its own output back
+	// (GetOutput), which a Pod-bound token must allow.
+	podAuth := runstore.WithPodAuthenticator(func(_ context.Context, token string) (runstore.PodCaller, error) {
+		if token != "worker-token" {
+			return runstore.PodCaller{}, errors.New("unknown token")
+		}
+		return runstore.PodCaller{Pod: "w", Loop: "demo", Issue: 1}, nil
+	})
+	go func() { _ = runstore.Serve(lis, base, base, podAuth) }()
 	t.Cleanup(func() { _ = lis.Close() })
 
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithPerRPCCredentials(workerBearer{}),
 	)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -121,6 +132,11 @@ exit 1
 	if !strings.Contains(got, "agent needs reconnect") {
 		t.Errorf("leader stderr missing the streamed acpx banner (stream + diagnostic must share one file):\n%s", got)
 	}
+	// The worker records the agent that finally ran in its own acpx-config
+	// (PutConfig), which a Pod-bound token must allow too.
+	if _, err := os.Stat(filepath.Join(base, ref.Path(), AcpxConfigFile)); err != nil {
+		t.Errorf("worker's final acpx-config did not reach the leader: %v", err)
+	}
 
 	// The acceptance criterion: no dropped diagnostic, no "no such file" WARN.
 	if strings.Contains(logBuf.String(), "no such file or directory") {
@@ -130,3 +146,12 @@ exit 1
 		t.Errorf("run logged the result-error write-failure WARN:\n%s", logBuf.String())
 	}
 }
+
+// workerBearer presents the fake worker token of TestRunSurfacesResultErrorToStderrGRPC.
+type workerBearer struct{}
+
+func (workerBearer) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"authorization": "Bearer worker-token"}, nil
+}
+
+func (workerBearer) RequireTransportSecurity() bool { return false }

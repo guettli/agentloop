@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -21,7 +23,7 @@ func TestRenovateSingleConfigFile(t *testing.T) {
 	}
 }
 
-// The Dagger CLI in CI must equal the shared engine on tc. Renovate bumps it
+// DAGGER_VERSION pins the Dagger CLI (and so the engine CI provisions). Renovate bumps it
 // via the `# renovate:` comment directly above DAGGER_VERSION and the
 // "dagger lock-step" rule (semver versioning for -beta.N, an allowedVersions
 // filter against the registry's -gpu tags, never automerged, last rule).
@@ -59,5 +61,25 @@ func TestRenovateDaggerLockStep(t *testing.T) {
 	}
 	if !strings.Contains(cfg, `fileMatch: ["^\\.github/workflows/ci\\.yml$"]`) {
 		t.Error("renovate.json5: no regex customManager reads .github/workflows/ci.yml")
+	}
+}
+
+// Every client of the shared Dagger engine runs a 1.0 CLI (2026-11-18), which
+// selects the engine with DAGGER_ENGINE; the old runner-host variable is a
+// deprecated fallback. Lines that say "deprecated" may still name it.
+func TestNoDeprecatedDaggerRunnerHost(t *testing.T) {
+	old := "_EXPERIMENTAL_DAGGER_" + "RUNNER_HOST" // split so this file does not match itself
+	out, err := exec.Command("git", "grep", "-n", "-F", old).Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() == 1 {
+			return
+		}
+		t.Fatalf("git grep: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if !strings.Contains(strings.ToLower(line), "deprecated") {
+			t.Errorf("%s: use DAGGER_ENGINE (the Dagger 1.0 name)", line)
+		}
 	}
 }

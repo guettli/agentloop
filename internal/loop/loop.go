@@ -201,6 +201,12 @@ type Runner struct {
 	// nil-method-set deref later in the loop.
 	Dispatcher agent.Dispatcher
 
+	// ModelProxy is true when every worker sends its model requests through
+	// the daemon's model proxy (--model-proxy-worker-url, #1585). An auth or
+	// credit failure then parks the loop in a model-proxy hold instead of the
+	// Claude auth hold, even without the proxy's marker (#1591).
+	ModelProxy bool
+
 	// Metrics receives the per-tick counters at the end of each Run. nil
 	// disables recording — the cron entrypoint and most tests leave it unset.
 	// The daemon shares one Registry across every loop so /metrics serves a
@@ -407,7 +413,22 @@ func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.Sta
 	if spec.PreflightCommands == nil {
 		spec.PreflightCommands = r.Repo.Config.PreflightCommands
 	}
-	return r.dispatcher().Start(ctx, issue, spec)
+	// Backstop for a lane that does not check the developer hold itself
+	// (#1516 B3); the lanes return early so they leave no half-started run.
+	// The gate orders this against a takeover in the web UI: either the
+	// hold is written first and this refuses, or the dispatch is recorded
+	// first and the takeover refuses.
+	g := issueGate(r.Repo.Name, issue.Number)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r.devHeld(issue.Number) {
+		return lock.Info{}, fmt.Errorf("issue %d: %w", issue.Number, ErrDevHeld)
+	}
+	info, err := r.dispatcher().Start(ctx, issue, spec)
+	if err == nil {
+		g.lastDispatch = time.Now()
+	}
+	return info, err
 }
 
 // acpxFor resolves the acpx-config to run for a specific issue. When the
@@ -1936,7 +1957,7 @@ func (r *Runner) runOnDefaultBranch(run tracker.WorkflowRun) bool {
 // free on a tick that already listed PRs. An error is returned rather than
 // swallowed: the caller must not close the issue on a lookup it could not make.
 func (r *Runner) openLoopFixPRFor(ctx context.Context, issueNum int) (tracker.PR, bool, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return tracker.PR{}, false, fmt.Errorf("list open PRs: %w", err)
 	}
@@ -2085,7 +2106,67 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
+	if err := r.sweepDeadLocks(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("reconcile", 0, "sweep dead locks", reset, kind)
+			return errors.Join(errs...)
+		}
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// deadLockGrace is how long a lock whose worker is gone may stay before
+// sweepDeadLocks looks at it: finish normally handles it within a tick.
+const deadLockGrace = 10 * time.Minute
+
+// sweepDeadLocks removes agent locks that nothing else will ever remove
+// (#1537): the worker is gone (Job finished or deleted), and finish will not
+// visit the issue because it is closed, deleted, or no longer carries this
+// loop's in-process label. Such a lock would otherwise show the issue as
+// running forever in the Web UI and make chat accept messages no run picks
+// up. Locks on issues finish still visits (in-process, NeedSupervisor,
+// developer hold) are left to it.
+func (r *Runner) sweepDeadLocks(ctx context.Context) error {
+	entries, err := os.ReadDir(r.IssuesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		n, ok := metaDirNumber(e.Name())
+		if !e.IsDir() || !ok {
+			continue
+		}
+		lockPath := r.lockPath(n)
+		fi, err := os.Stat(lockPath)
+		if err != nil || r.now().Sub(fi.ModTime()) < deadLockGrace {
+			continue
+		}
+		info, live, err := r.isHeldLive(lockPath)
+		if err != nil {
+			return err
+		}
+		if live || r.devHeld(n) {
+			continue
+		}
+		prompt, _, _ := r.store(n).Get(promptKey)
+		lk := liveLock{number: n, info: info, prompt: prompt}
+		issue, err := r.Tracker.GetIssue(ctx, n)
+		switch {
+		case errors.Is(err, forges.ErrNotFound):
+		case err != nil:
+			return fmt.Errorf("issue %d: %w", n, err)
+		case issue.State == "closed":
+		case hasLabel(issue, SupervisorLabel) || r.lockMatchesLabels(lk, issue):
+			continue // finish handles it (or will, once the supervisor is done)
+		}
+		slog.Info("agentloop: removing a dead agent lock nothing else would remove", "issue", n, "match", info.Match)
+		r.dropOrphan(lk)
+	}
+	return nil
 }
 
 func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[string]*config.Prompt) error {
@@ -2457,6 +2538,11 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
+		// A developer has the issue (#1516 B3): a run refused by the
+		// dispatch backstop has no output to finish yet.
+		if r.devHeld(issue.Number) {
+			continue
+		}
 		info, live, err := r.isHeldLive(r.lockPath(issue.Number))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
@@ -2545,7 +2631,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			attribute.Bool("claude.refreshTokenPresent", cred.RefreshTokenPresent),
 			attribute.Int64("claude.refreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw),
 			attribute.Bool("claude.refreshable", cred.Refreshable),
-			attribute.String("claude.credentialMode", cred.Mode))
+			attribute.String("claude.credentialMode", cred.Mode),
+			attribute.Bool("run.modelProxy", r.ModelProxy))
 		slog.InfoContext(ctx, "run outcome",
 			"component", "loop", "issue", issue.Number, "branch", runBranch,
 			"errorKind", runErrorKind, "authIsError", authIsError,
@@ -2555,7 +2642,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
 			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
 			"claudeRefreshable", cred.Refreshable,
-			"claudeCredentialMode", cred.Mode)
+			"claudeCredentialMode", cred.Mode,
+			// With every worker on the model proxy (#1585), the claude.*
+			// fields describe a credential no run uses.
+			"modelProxy", r.ModelProxy)
 		// A non-empty errorKind means this run finished as a failure: runErrorKind
 		// is assigned only on the failure branches above, each of which returns
 		// before the success path, so on success it keeps its "" zero value and is
@@ -2805,7 +2895,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 			return r.armReviewerHold(ctx, p, issue, cause)
 		}
-		if errMsg, ok := authFailure(res, runDir); ok && r.runsOnClaude(ctx, p, issue) {
+		// The model provider refused the daemon's key or reports no credit
+		// (#1591). Checked before the Claude auth branch: the Claude credential
+		// file is not involved, so the Claude hold would ask for the wrong fix
+		// and never release. With every worker on the proxy the loop parks;
+		// a loop that only opted in through an -env Secret fails this issue
+		// with the classified kind instead, without touching the Claude hold.
+		proxyKind, proxyDetail, proxyFailed := r.modelProxyFailure(res, runDir)
+		if proxyFailed && r.ModelProxy {
+			runBranch, runErrorKind = "model-"+proxyKind, modelProxyErrorKind(proxyKind)
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			return r.handleModelProxyHold(ctx, p, issue, proxyKind, proxyDetail)
+		}
+		// On a proxy fleet no run uses the Claude subscription, so its hold is
+		// never the answer, not even for the proxy's own token refusal.
+		if errMsg, ok := authFailure(res, runDir); ok && !proxyFailed && !r.ModelProxy && r.runsOnClaude(ctx, p, issue) {
 			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			// If .credentials.json was replaced AFTER this run was dispatched with
@@ -2966,6 +3070,16 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	runBranch = "success"
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
+	if res.Route == "" && p.ReviewsPR {
+		// A review whose verdict marker is on its own line but not last
+		// (findings written below it, issue #1572) is still a decision; only
+		// a declared route counts, so an echoed example cannot route.
+		if rt, rest := agent.OwnLineRoute(res.Text); rt != "" {
+			if _, declared := p.Routes[rt]; declared {
+				res.Route, res.Text = rt, rest
+			}
+		}
+	}
 	res.Route = normalizeRoute(p, res.Route)
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
@@ -4346,7 +4460,7 @@ func (r *Runner) openCodePRNote(ctx context.Context, p *config.Prompt, n int) st
 	if p.CIGateLabel == "" || p.ReviewsPR {
 		return ""
 	}
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n))
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, fmt.Sprintf("issue-%d-", n), r.acceptPR)
 	if err != nil {
 		slog.ErrorContext(ctx, "look up the run's PR for an escalation note failed", "component", "loop", "issue", n, "err", err)
 		return ""
@@ -4529,6 +4643,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
+	_ = r.store(n).Delete(mergeHeadMovedKey)
 	// A queued "answer & advance" handoff (issue #775) is consumed by
 	// finishOne's success path before cleanup runs; clearing it here covers the
 	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
@@ -4742,8 +4857,13 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 //     (relaunchForCIFix), or escalate to NeedSupervisor when the budget is
 //     exhausted.
 func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A developer has taken the issue over (#1516 B3): leave it alone until
+	// they hand it back.
+	if r.devHeld(issue.Number) {
+		return nil
+	}
 	prefix := fmt.Sprintf("issue-%d-", issue.Number)
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 	if err != nil {
 		return err
 	}
@@ -4849,6 +4969,11 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		// Forge hiccup (or the PR was deleted): do not escalate on a
 		// transient error — retry next tick.
 		return nil
+	}
+	if r.forgetStrangerCodePR(issue.Number, detail) {
+		// A record from before the author check named a stranger's PR; it
+		// was never this issue's PR, so this is the "no PR yet" shape.
+		return r.handleNoCodePRTick(ctx, p, issue)
 	}
 	if detail.Merged || detail.State == "merged" {
 		// The PR was merged out from under the gate (e.g. a human merged it
@@ -4999,7 +5124,7 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 // issue numbers; heads in notCodePRBranchPrefixes are never an agent's code PR.
 // Only called once the prefix lookup has come back empty (issue #1499).
 func (r *Runner) misnamedCodePR(ctx context.Context, n int) (*tracker.PR, error) {
-	prs, err := r.Tracker.ListOpenPRs(ctx)
+	prs, err := r.allowedOpenPRs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list open PRs for issue #%d: %w", n, err)
 	}
@@ -5200,11 +5325,52 @@ func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issu
 	if elapsed < p.CIPendingTimeout {
 		return nil
 	}
+	// Issue #1574: the short deadline is for CI that never got going (no check
+	// queued, runner stuck, workflow misconfigured). A workflow run that is
+	// actively executing is healthy and bounded by its own timeout-minutes, so
+	// it only escalates once ciRunningTimeout has passed as well.
+	if running := r.ciRunning(ctx, pr); running {
+		limit := max(p.CIPendingTimeout, ciRunningTimeout)
+		if elapsed < limit {
+			return nil
+		}
+		r.stats.ciPendingTimedOut++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: CI on PR #%d has been running for %s (limit for running CI: %s). "+
+				"A workflow may be hung. Escalating.",
+			pr.Number, elapsed.Truncate(time.Second), limit))
+	}
 	r.stats.ciPendingTimedOut++
 	return r.fail(ctx, issue, fmt.Sprintf(
 		"agentloop: CI on PR #%d has stayed pending for %s (ciPendingTimeout %s). "+
 			"The workflow may be misconfigured, the runner stuck, or no required check has been queued. Escalating.",
 		pr.Number, elapsed.Truncate(time.Second), p.CIPendingTimeout))
+}
+
+// ciRunningTimeout bounds a CI-pending streak while at least one workflow run
+// is actively executing (issue #1574). 6h mirrors GitHub-hosted runners' job
+// limit; self-hosted runners and GitLab have no such limit, so this is a
+// policy choice that makes a hung workflow escalate in the end. The streak is
+// measured from when CI first reported pending (queued time included). When a
+// prompt's CIPendingTimeout is longer, that longer value applies instead.
+// Pending without a running workflow keeps the prompt's CIPendingTimeout.
+const ciRunningTimeout = 6 * time.Hour
+
+// ciRunning reports whether the PR's CI has a workflow run executing right
+// now. It returns false when the tracker cannot tell (no CIRunningReporter)
+// or the lookup fails, which keeps the old escalation behaviour.
+func (r *Runner) ciRunning(ctx context.Context, pr *tracker.PR) bool {
+	rr, ok := r.Tracker.(tracker.CIRunningReporter)
+	if !ok || pr == nil {
+		return false
+	}
+	running, err := rr.IsCIRunning(ctx, pr.Head, pr.HeadSHA)
+	if err != nil {
+		slog.WarnContext(ctx, "CI running check failed; treating CI as not running",
+			"component", "loop", "pr", pr.Number, "err", err)
+		return false
+	}
+	return running
 }
 
 // readCIPendingSince parses the persisted CI-pending streak start timestamp.
@@ -5513,6 +5679,18 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if issue.State == "closed" {
 		return nil
 	}
+	// A developer has the issue (#1516 B3): their PR comments wait for the
+	// handback, which forwards them together with the handback note.
+	if r.devHeld(n) {
+		return nil
+	}
+	handback, handbackRaw, err := readDevHandbackRaw(r.store(n))
+	if err != nil {
+		return err
+	}
+	if p.UpdateIssueBody {
+		handback = nil // a takeover is of a code PR, never of a plan
+	}
 
 	// A queued "answer & advance" handoff (issue #775) means the user has
 	// already committed to advancing to the next stage. Resuming the session
@@ -5547,7 +5725,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	var pr *tracker.PR
 	if !p.UpdateIssueBody {
 		prefix := fmt.Sprintf("issue-%d-", n)
-		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix, r.acceptPR)
 		if err != nil {
 			return err
 		}
@@ -5561,6 +5739,11 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			}
 		}
 		if pr == nil {
+			if handback != nil {
+				// The PR was merged or closed while the developer had the
+				// issue: there is no session work left to hand back to.
+				r.dropDevHandback(ctx, n, handbackRaw, "the issue's PR is no longer open")
+			}
 			return nil // no PR yet
 		}
 	}
@@ -5604,7 +5787,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if err != nil {
 		return err
 	}
-	if count >= p.MaxPRFeedback {
+	// A handback is a deliberate request to continue, so the feedback budget
+	// does not hold it back; the cost cap below still does.
+	if count >= p.MaxPRFeedback && handback == nil {
 		return r.baselinePRReviewsIfUnset(ctx, st, pr) // budget exhausted; human must intervene
 	}
 	// Per-issue cost cap: stop resuming to forward PR feedback once the issue's
@@ -5627,7 +5812,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			return err
 		}
 	}
-	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 {
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 && len(reviews.fresh) == 0 && handback == nil {
 		return nil
 	}
 
@@ -5687,6 +5872,15 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	currRun := filepath.Base(runDir)
 
 	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments, reviews.fresh)
+	if handback != nil {
+		// The forge's head, not the mirror's the web UI saw at handback.
+		handback.ToSHA = pr.HeadSHA
+		if len(prNewComments)+len(issueNewComments)+len(reviews.fresh) == 0 {
+			body = devHandbackSection(handback)
+		} else {
+			body = devHandbackSection(handback) + "\n" + body
+		}
+	}
 	promptPath, err := writeRunPrompt(runDir, body, issue)
 	if err != nil {
 		return err
@@ -5697,6 +5891,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// conversational follow-up on the coding work, so it resumes the same
 	// coding-scoped session (p.Name) rather than starting fresh.
 	session := r.sessionName(n, p.Name)
+	if handback != nil {
+		// The branch carries the developer's commits; an older agent code
+		// delta in the session snapshot must not be replayed over them.
+		// Only the conversation is resumed.
+		if err := r.stripSessionSnapshotCode(n, session); err != nil {
+			return err
+		}
+	}
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.acpxFor(ctx, p, issue),
@@ -5707,6 +5909,11 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		StderrPath:  filepath.Join(runDir, agent.StderrFile),
 		TimeoutSecs: promptTimeoutSecs(p),
 	})
+	if errors.Is(err, ErrDevHeld) {
+		// Taken over between this lane's hold check and the dispatch: put
+		// the issue back where the developer found it.
+		return r.moveLoopLabel(ctx, p, issue, p.OutputLabel)
+	}
 	if err != nil {
 		return err
 	}
@@ -5741,6 +5948,13 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	next := count + 1
 	if err := st.Set(prFeedbackAttemptsKey, strconv.Itoa(next)); err != nil {
 		return err
+	}
+	if handback != nil {
+		if err := consumeDevHandback(st, handbackRaw); err != nil {
+			return err
+		}
+		slog.InfoContext(ctx, "developer handback delivered to the agent",
+			"component", "loop", "loop", r.Repo.Name, "issue", n, "prompt", p.Name, "session", session, "by", handback.By)
 	}
 
 	// For plan prompts only: persist the exact feedback comments forwarded
@@ -6448,9 +6662,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	r.stats.inputs[p.InputLabel] += len(inputs)
 	sortByPriority(inputs, r.PriorityIssues)
 	// Process every eligible issue; collect per-issue errors so one issue that
-	// fails to start does not block the rest. A failed start still consumed a
-	// concurrency slot (the issue was moved to InProcessLabel, or its state is
-	// now uncertain), so count it as active.
+	// fails to start does not block the rest. A start that failed after the
+	// issue was moved to InProcessLabel (or whose label state is uncertain)
+	// still holds a concurrency slot; one that failed before dispatch
+	// (errNotDispatched) holds none (issue #1576).
 	//
 	// Urgent-labelled issues — and per-tick wake-hinted issues (issue #448) —
 	// bypass the per-prompt Concurrency cap (issue #330): they start immediately
@@ -6576,10 +6791,27 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 				return nil
 			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			// A start that failed before the issue left the input label did
+			// not dispatch anything, so it holds no slot. Counting it used to
+			// let one broken issue fill Concurrency=1 on every tick and starve
+			// all issues queued behind it (issue #1576).
+			if errors.Is(err, errNotDispatched) {
+				continue
+			}
 		}
 		active++
 	}
 	return errors.Join(errs...)
+}
+
+// errNotDispatched marks a startOne failure that happened before the issue was
+// moved to its in-process label: no agent runs and no concurrency slot is held.
+var errNotDispatched = errors.New("not dispatched")
+
+// notDispatched wraps err so start() can tell it apart from a failure after
+// dispatch began.
+func notDispatched(err error) error {
+	return fmt.Errorf("%w (%w)", err, errNotDispatched)
 }
 
 // eligible reports whether an input issue may be started this tick. When it
@@ -6597,6 +6829,14 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	}
 	if hasAny(issue, r.excluded()) {
 		return false, "carries an excluded label", false, nil
+	}
+	if r.devHeld(issue.Number) {
+		return false, "a developer has taken this issue over", false, nil
+	}
+	// A handback goes to the coding session first (pollPRFeedbackOne), before
+	// a next prompt whose input label is the code prompt's output label.
+	if r.handbackPendingOn(issue) {
+		return false, "a developer's handback waits for the coding session", false, nil
 	}
 	cd, err := r.getCooldownFile()
 	if err != nil {
@@ -6755,20 +6995,20 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			// run (a later tick or webhook redelivery retries).
 			return nil
 		}
-		return err
+		return notDispatched(err)
 	}
 	// Make the clone push-capable: install a credential helper that resolves the
 	// forge token at push time (see internal/gitcred). Skipped when HelperCmd is
 	// empty (tests use file:// origins).
 	if r.HelperCmd != "" {
 		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
-			return err
+			return notDispatched(err)
 		}
 	}
-	// Activate pre-commit hooks if the clone ships a .pre-commit-config.yaml,
+	// Activate pre-commit hooks if the clone ships a prek.toml or .pre-commit-config.yaml,
 	// so commits the agent makes run the same checks a developer would locally.
 	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
-		return err
+		return notDispatched(err)
 	}
 	// Move input -> in-process before starting the agent (README order). Via
 	// moveLoopLabel so a label a human added since this tick listed the issue
@@ -6834,6 +7074,11 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 				p.Name, err))
 		}
 		promptText += section
+		// Remember exactly what the reviewer is handed: an approval is bound
+		// to this PR and head, not to whatever the branch holds later (#1596).
+		if err := st.Set(reviewTargetKey, reviewTarget(pr)); err != nil {
+			return err
+		}
 		slog.InfoContext(ctx, "dispatching PR review", "component", "review",
 			"issue", n, "pr", pr.Number, "prompt", p.Name, "tool", p.Tool)
 	}
@@ -7327,8 +7572,14 @@ type cooldownFile struct {
 	// that actually applies — and so the reason stays truthful if the mode has
 	// changed since the hold armed. Empty on rate-limit cooldowns and on auth
 	// files written before the field existed, which read as OAuth mode (the
-	// only mode that existed then).
+	// only mode that existed then). A model-proxy hold records
+	// agent.ClaudeCredentialModeModelProxy.
 	Mode string `json:"mode,omitempty"`
+
+	// Kind tells the two model-proxy holds apart: modelProxyKindAuth (the
+	// provider refused the key) or modelProxyKindCredit (no credit) (#1591).
+	// Empty on every other cooldown.
+	Kind string `json:"kind,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -7395,7 +7646,7 @@ func (r *Runner) getCooldownFile() (cooldownFile, error) {
 	if err != nil {
 		return cooldownFile{}, err
 	}
-	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+	if (cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd)) || modelProxyHoldReleased(cd) {
 		if err := r.clearCooldown(); err != nil {
 			return cooldownFile{}, err
 		}
@@ -7432,6 +7683,9 @@ func cooldownSkipReason(cd cooldownFile) string {
 		return fmt.Sprintf("loop parked by a Claude auth hold — %s. %s; the loop "+
 			"auto-resumes once the credential is valid again (backstop %s)",
 			detail, cooldownAuthRemediation(cd.Mode), until)
+	case cd.Reason == cooldownReasonModelProxy:
+		return fmt.Sprintf("loop parked by a model-proxy hold — %s: %s. %s (backstop %s)",
+			modelProxyHoldTitle(cd.Kind), cd.Detail, modelProxyRemediation(cd.Kind), until)
 	case cd.Message != "" || cd.Scope != "":
 		// A quota cooldown, reached only when Reason != auth. Message can be
 		// empty when the hit was classified by errorKind alone (rateLimitWait
@@ -7590,7 +7844,7 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
 		cd = cooldownFile{}
 	}
-	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+	if (cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd)) || modelProxyHoldReleased(cd) {
 		cd = cooldownFile{}
 	}
 	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
@@ -7606,7 +7860,7 @@ func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	if cd.Until.IsZero() {
 		return waitStateCooldown{}
 	}
-	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason}
+	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason, Kind: cd.Kind}
 }
 
 func (r *Runner) now() time.Time {
@@ -7897,18 +8151,11 @@ func (r *Runner) lockPath(n int) string {
 	return filepath.Join(r.metaDir(n), lockFile)
 }
 
+// loginAllowed reports whether login is on the loop's allowlist (Usernames ∪
+// BotUsernames), case-insensitively — see config.Config.AllowsLogin, which the
+// Web UI uses too.
 func (r *Runner) loginAllowed(login string) bool {
-	for _, u := range r.Repo.Config.Usernames {
-		if login == u {
-			return true
-		}
-	}
-	for _, u := range r.Repo.Config.BotUsernames {
-		if login == u {
-			return true
-		}
-	}
-	return false
+	return r.Repo.Config.AllowsLogin(login)
 }
 
 func (r *Runner) authorAllowed(issue forges.Issue) bool {

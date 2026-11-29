@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/guettli/agentloop/internal/runstore"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/runstore"
 
 	"github.com/guettli/agentloop/internal/agent"
 )

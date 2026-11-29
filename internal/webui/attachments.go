@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // Attachments (issue #1318) let a user attach files when creating an issue,
@@ -203,11 +204,11 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 // identity, and that identity's forge login must be in the loop's usernames
 // allowlist. It writes the appropriate error and returns false on any failure.
 func (s *Server) authorizeAttachmentUpload(w http.ResponseWriter, r *http.Request, loopName string) bool {
-	username, ok := s.authenticatedUser(r)
+	p, ok := s.requireScope(w, r, store.TokenScopeAct)
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
+	username := p.username
 	repo, err := s.cfg.Data.FindRepo(loopName)
 	if errors.Is(err, os.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loopName))

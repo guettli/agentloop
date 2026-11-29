@@ -63,14 +63,15 @@ worker image and enforced by `agentloop doctor --profile worker`.
 These are the same systems the weekly `monitoring-report` reviews, but reachable
 live rather than only through a pre-generated report.
 
-## Debugging production (read this before theorising)
+## Debugging production (the maintainer's deployment; read this before theorising)
 
 - **Agent memory doesn't persist; put lessons in the repo.** If an error didn't tell you the cause, fix the error message first, then note the rest here or in `docs/`.
 - **Start from the error string, not from guesses.** Grep the exact text in the source, follow it to the call that failed, and find which credential and component it uses. Then read the prod logs. Never explain a prod error from tokens or config on your own box (a dashboard comment on guettli/sharedinbox#1201 failed with 401; a laptop's hourly `ghs_` token was blamed, but it was the user's revoked PAT).
 - **Prod is the VPS:** `ssh root@vps` (k3s). Namespace `agentloop`, deployment `agentloop`, daemon data under `/data/agentloop` inside the pod. It is managed by Flux from `guettli/gitops`, branch `released`, and secrets are SOPS-encrypted in `k8s/secrets/vps/`. Read with `kubectl`, but change things only through a gitops PR, because Flux reverts direct edits.
+- **Inside an agentloop worker Pod there is no ambient cluster access** (issue #1541). Workers run with no ServiceAccount token, so a bare `kubectl` fails with "unable to load in-cluster configuration" instead of silently using the leader's token. `kubectl` works only when the loop is given a `KUBECONFIG` through `agentloop-repo-<loop>-env` / `-files` (the gitops loop has a read-only one). Without it, use the observability env vars below (ClickHouse, VictoriaMetrics, Parca) for prod data.
 - **Two kinds of forge credentials, which fail independently:**
   - The loops run with the shared bot token `GITHUB_TOKEN` (rotate it with `scripts/rotate-bot-token.sh` in gitops). Its expiry drives the shared banner.
-  - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in `/data/agentloop/webui/forge/<user>.json`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
+  - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in the config DB, table `webui_object`, kind `forge`, key `<user>`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
   - Forge-request log lines carry `credential` (`tracker.WithCredential`), and action errors name the PAT ("post comment on forge as personal github.com token of guettli: …"). Keep both when adding a new forge client or action.
 - **To check a user-facing banner or flow end to end, you need that user's session.** An API token (`AGENTLOOP_TOKEN` / `--token`) acts as its own user, so it never sees another user's personal-token state.
 
@@ -90,7 +91,7 @@ live rather than only through a pre-generated report.
   - `task deadcode` (`scripts/deadcode.sh`) — **fails on any exported func unreachable from `main()`**; test-only helpers must live in `_test.go`, and anything `main()` can't reach must be deleted or wired up.
   - `task generate-check` if you touched API/openapi or other generated sources.
   - or just `task check` for the lot.
-- **Never bump `DAGGER_VERSION` (`.github/workflows/ci.yml`) ahead of the shared engine.** CI has no engine of its own: it tunnels to the one on tc, pinned in gitops (`k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml`), so the engine is bumped there first and this pin second. A CLI the engine cannot match does not fail as a version problem — the handshake succeeds and the run dies later on an API only one side has (a `1.0.0-beta.27` CLI against the `v0.21.11` engine aborted module loading with `Cannot query field "asCollection" on type "TypeDef"`, #1517/#1518). A green local `task ci` proves nothing here, because locally the CLI provisions its own matching engine. See [docs/dagger.md](docs/dagger.md).
+- **A Dagger CLI/engine version mismatch never fails as a version problem.** `DAGGER_VERSION` (`.github/workflows/ci.yml`) pins both ends wherever the CLI provisions its own engine — your laptop, the hosted CI runner — so this only bites when the CLI is pointed at a *shared* engine (`DAGGER_ENGINE`). Then the handshake succeeds and the run dies later on an API only one side has (a `1.0.0-beta.27` CLI against a `v0.21.11` engine aborted module loading with `Cannot query field "asCollection" on type "TypeDef"`, #1517/#1518). Read the `connected` line's `client-version`/`server-version` before believing the error, and move the *engine*, not the pin. See [docs/dagger.md](docs/dagger.md).
 
 ## Architecture quick-map (skip the re-discovery)
 
@@ -98,6 +99,6 @@ live rather than only through a pre-generated report.
 - **Loop config lives in the config DB** (`internal/configdb`, SQLite): one `config.Config` row per loop + side tables, whole-repo `UpsertRepo` full-replace, numbered `schema_vN.sql` migrations (auto-discovered from the embed). Add a field: new `schema_vN.sql` + wire `crud.go` INSERT/`loadRepoRow` + extend `fullyPopulatedRepo()` (round-trip test) + drop the addition in the migration-rewind test.
 - **Mutable per-loop/per-trigger state is files, not the DB**: `internal/meta` (per-issue key/value under `NNNN.meta/`) or a JSON file at the loop root (e.g. `cooldown.json`, `repo-triggers.json`).
 - **Issue-body managed sections**: `<!-- agentloop:<name> -->…<!-- /agentloop:<name> -->`, helpers in `internal/loop/plan.go` (`appendManagedSection`, `extractManagedSection`, …).
-- **Author trust**: only issues from `Config.Usernames`/`BotUsernames` are acted on (`Runner.authorAllowed`).
+- **Author trust**: only issues from `Config.Usernames`/`BotUsernames` are acted on (`Runner.authorAllowed`). The same allowlist gates which PR is an issue's PR: every branch-prefix lookup passes `Runner.acceptPR` (`tracker.PRAcceptFunc`) and open-PR sweeps go through `Runner.allowedOpenPRs` — a new branch→issue lookup must do the same (#1596).
 - **The clone shells out to `git`** (`internal/clone`; no go-git) — `ResolveRef`, `ListTree`, `DiffFiles`.
 - **Injectable hooks on `loop.Runner`** (exported func fields like `SyncBranch`, `DispatchRepoJob`) are set by the scheduler and stubbed in tests — follow that pattern for new tick work.

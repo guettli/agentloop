@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -78,6 +79,45 @@ func (FS) PutSessionSnapshot(runDir string, r io.Reader) error {
 		return err
 	}
 	return f.Close()
+}
+
+// PutModelUsage replaces runDir/ModelUsageFile with data. It writes a
+// temporary file and renames it, so a reader never sees half a ledger.
+func (FS) PutModelUsage(runDir string, data []byte) error {
+	tmp, err := os.CreateTemp(runDir, ModelUsageFile+".tmp-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	// Synced before the rename, so a crash cannot leave a renamed but empty
+	// ledger.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(runDir, ModelUsageFile)); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	d, err := os.Open(runDir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	return errors.Join(err, d.Close())
 }
 
 // GetSessionSnapshot opens runDir/SessionSnapshotFile. The caller closes the

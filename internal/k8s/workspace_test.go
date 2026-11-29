@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -99,7 +100,6 @@ var workspaceTestGRPC = &GRPCWorkerConfig{
 	HeadBranch:       "main",
 	CredentialHelper: "!/agentloop-bin/agentloop git-credential",
 	Endpoint:         "agentloop-runstore.agentloop.svc:9090",
-	Token:            "runstore-token",
 }
 
 func workspaceTestEnvs() map[string]podEnv {
@@ -110,7 +110,7 @@ func workspaceTestEnvs() map[string]podEnv {
 			AgentloopBinary:     "/agentloop-bin/agentloop",
 			DefaultImage:        "ghcr.io/guettli/agentloop:v0.0.1",
 			EnvbuilderImage:     DefaultEnvbuilderImage,
-			EnvbuilderCacheRepo: DefaultEnvbuilderCacheRepo,
+			EnvbuilderCacheRepo: "registry.example/acme/devcontainer-cache",
 		}
 	}
 	envs := map[string]podEnv{}
@@ -156,6 +156,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	}
 	delete(spec, "terminationGracePeriodSeconds")
 	spec["automountServiceAccountToken"] = false
+	// A workspace never talks to the RunStore, so it has none of the worker's
+	// RunStore token plumbing (injectRunStoreToken).
+	stripRunStoreToken(spec)
 	spec["restartPolicy"] = "Always"
 	for i, raw := range spec["volumes"].([]any) {
 		if v := raw.(map[string]any); v["hostPath"] != nil {
@@ -242,22 +245,18 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 	containers := spec["containers"].([]any)
 	c0 := containers[0].(map[string]any)
 	var initContainers []any
+	var cloneInit map[string]any
 	for _, raw := range spec["initContainers"].([]any) {
 		ic := raw.(map[string]any)
 		switch ic["name"] {
 		case "envbuilder-docker-config":
 			continue // layer-cache credential: worker only
 		case "clone-repo":
-			delete(ic, "env") // RunStore endpoint + token: worker only
-			if ef, ok := ic["envFrom"].([]any); ok {
-				var kept []any
-				for _, r := range ef {
-					if r.(map[string]any)["secretRef"] == nil {
-						kept = append(kept, r)
-					}
-				}
-				ic["envFrom"] = kept
-			}
+			// Its env and envFrom are the worker container's forge
+			// credentials (shareCloneCredentials), set from c0 below.
+			delete(ic, "env")
+			delete(ic, "envFrom")
+			cloneInit = ic
 		}
 		initContainers = append(initContainers, ic)
 	}
@@ -319,6 +318,9 @@ func workerAsWorkspace(t *testing.T, worker PodSpec, env podEnv) PodSpec {
 		envFrom = append(envFrom, raw)
 	}
 	c0["envFrom"] = envFrom
+	if cloneInit != nil {
+		shareCloneCredentials(spec)
+	}
 	for _, raw := range spec["volumes"].([]any) {
 		if sec, ok := raw.(map[string]any)["secret"].(map[string]any); ok {
 			sec["secretName"] = asWorkspaceLevel(sec["secretName"].(string))
@@ -407,6 +409,7 @@ func TestWorkspacePodDiffersFromWorkerOnlyAsIntended(t *testing.T) {
 					OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 					StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 				},
+				RunStoreTokenSecs: 3600,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -516,6 +519,8 @@ func TestWorkspaceTemplateGolden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// As Ensure writes it: data and home on PVCs (#1551).
+			WorkspaceStorage{Class: "liqo"}.apply(tmpl)
 			got, err := json.MarshalIndent(tmpl, "", "  ")
 			if err != nil {
 				t.Fatal(err)
@@ -580,6 +585,7 @@ func (f *fakeSandboxTemplateAPI) handler(t *testing.T) http.HandlerFunc {
 			meta := body["metadata"].(map[string]any)
 			f.rv++
 			meta["resourceVersion"] = itoaRV(f.rv)
+			meta["uid"] = "uid-" + itoaRV(f.rv)
 			f.objects[r.URL.Path+"/"+meta["name"].(string)] = body
 			_ = json.NewEncoder(w).Encode(body)
 		case http.MethodPut:
@@ -635,7 +641,7 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	tpl := path + "/" + name
 	pool := pools + "/" + WorkspacePoolName("acme")
 	ctx := context.Background()
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
 		t.Fatalf("first Ensure: %v", err)
@@ -646,6 +652,15 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	poolSpec, _ := json.Marshal(api.objects[pool]["spec"])
 	if string(poolSpec) != `{"replicas":0,"sandboxTemplateRef":{"name":"`+name+`"}}` {
 		t.Errorf("warm pool spec = %s, want no replicas and the loop's template", poolSpec)
+	}
+	ownerJSON := `{"apiVersion":"apps/v1","kind":"Deployment","name":"agentloop","uid":"deploy-uid"}`
+	if owners, _ := json.Marshal(api.objects[tpl]["metadata"].(map[string]any)["ownerReferences"]); string(owners) != "["+ownerJSON+"]" {
+		t.Errorf("template owners = %s, want the daemon's Deployment", owners)
+	}
+	tplUID := api.objects[tpl]["metadata"].(map[string]any)["uid"].(string)
+	wantOwner := `[{"apiVersion":"extensions.agents.x-k8s.io/v1beta1","kind":"SandboxTemplate","name":"` + name + `","uid":"` + tplUID + `"}]`
+	if owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"]); string(owners) != wantOwner {
+		t.Errorf("warm pool owners = %s, want the template %s", owners, wantOwner)
 	}
 
 	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
@@ -673,10 +688,31 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	meta["annotations"] = map[string]any{"example.com/owner": "someone-else"}
 	meta["finalizers"] = []any{"example.com/finalizer"}
 	meta["labels"].(map[string]any)["example.com/team"] = "ide"
+	// A template from before #1553 owned by an earlier Deployment of the same
+	// name gets the current one; other owners stay.
+	meta["ownerReferences"] = []any{
+		map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": "agentloop", "uid": "old-deploy-uid"},
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "cm-uid"},
+	}
 	api.mu.Unlock()
 
-	if err := NewWorkspaceTemplates().Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+	// A pool from before owner references, or owned by an earlier template of
+	// the same name, gets the current template; other owners stay.
+	api.mu.Lock()
+	api.objects[pool]["metadata"].(map[string]any)["ownerReferences"] = []any{
+		map[string]any{"apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxTemplate", "name": name, "uid": "old-uid"},
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "cm-uid"},
+		map[string]any{"apiVersion": "other.example.com/v1", "kind": "SandboxTemplate", "name": name, "uid": "foreign-uid"},
+	}
+	api.mu.Unlock()
+
+	if err := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner).Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
 		t.Fatalf("Ensure after restart: %v", err)
+	}
+	owners, _ := json.Marshal(api.objects[pool]["metadata"].(map[string]any)["ownerReferences"])
+	if want := `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},` +
+		`{"apiVersion":"other.example.com/v1","kind":"SandboxTemplate","name":"` + name + `","uid":"foreign-uid"},` + wantOwner[1:]; string(owners) != want {
+		t.Errorf("pool owners after restart = %s, want %s", owners, want)
 	}
 	if got, want := api.takeRequests(), []string{"GET " + tpl, "PUT " + tpl, "GET " + pool, "PUT " + pool}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("after restart requests = %v, want %v", got, want)
@@ -688,9 +724,114 @@ func TestWorkspaceTemplatesEnsure(t *testing.T) {
 	if fin, _ := meta["finalizers"].([]any); len(fin) != 1 {
 		t.Errorf("update dropped another writer's finalizer: %v", meta)
 	}
+	if owners, _ := json.Marshal(meta["ownerReferences"]); string(owners) != `[{"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"cm-uid"},`+ownerJSON+"]" {
+		t.Errorf("template owners after restart = %s, want the other owner and the current Deployment", owners)
+	}
 	labels := meta["labels"].(map[string]any)
 	if labels["example.com/team"] != "ide" || labels["app.kubernetes.io/name"] != "agentloop-workspace" {
 		t.Errorf("labels after update = %v, want ours plus the foreign one", labels)
+	}
+}
+
+// TestWorkspaceTemplatesEnsureRecreatedTemplate: a template deleted and
+// re-created while the daemon runs has a new UID, and garbage collection took
+// its pool with the old one, so the pool is written again, owned by the new
+// template.
+func TestWorkspaceTemplatesEnsureRecreatedTemplate(t *testing.T) {
+	api := &fakeSandboxTemplateAPI{objects: map[string]map[string]any{}}
+	ts := httptest.NewServer(api.handler(t))
+	defer ts.Close()
+	newDispatcher := func(workerImage string) *JobDispatcher {
+		return &JobDispatcher{
+			Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
+			Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
+			DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", WorkerImage: workerImage, GRPC: workspaceTestGRPC,
+		}
+	}
+	path := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxtemplates"
+	pools := "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentloop/sandboxwarmpools"
+	tpl := path + "/" + WorkspaceTemplateName("acme")
+	pool := pools + "/" + WorkspacePoolName("acme")
+	ctx := context.Background()
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
+	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:1")); err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
+	oldUID := api.objects[tpl]["metadata"].(map[string]any)["uid"]
+
+	// Someone deletes the template; garbage collection deletes the pool.
+	api.mu.Lock()
+	delete(api.objects, tpl)
+	delete(api.objects, pool)
+	api.mu.Unlock()
+	api.takeRequests()
+
+	if err := w.Ensure(ctx, newDispatcher("ghcr.io/acme/dev:2")); err != nil {
+		t.Fatalf("Ensure after the template was deleted: %v", err)
+	}
+	if got, want := api.takeRequests(), []string{"GET " + tpl, "POST " + path, "GET " + pool, "POST " + pools}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("requests = %v, want %v (template and pool re-created)", got, want)
+	}
+	newUID := api.objects[tpl]["metadata"].(map[string]any)["uid"]
+	if newUID == oldUID {
+		t.Fatalf("re-created template kept UID %v", oldUID)
+	}
+	owner := api.objects[pool]["metadata"].(map[string]any)["ownerReferences"].([]any)[0].(map[string]any)
+	if owner["uid"] != newUID {
+		t.Errorf("re-created pool owner UID = %v, want the new template's %v", owner["uid"], newUID)
+	}
+}
+
+var testWorkspaceOwner = OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "agentloop", UID: "deploy-uid"}
+
+// TestResolveWorkspaceOwner: the owner is the named Deployment in the
+// daemon's namespace, with its UID; a missing name, a failed read or a
+// response without UID is an error.
+func TestResolveWorkspaceOwner(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/apps/v1/namespaces/agentloop/deployments/agentloop":
+			_, _ = w.Write([]byte(`{"metadata":{"name":"agentloop","uid":"deploy-uid"}}`))
+		case "/apis/apps/v1/namespaces/agentloop/deployments/no-uid":
+			_, _ = w.Write([]byte(`{"metadata":{"name":"no-uid"}}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":403,"reason":"Forbidden"}`))
+		}
+	}))
+	defer ts.Close()
+	client := newTestClient(t, ts.URL)
+	ctx := context.Background()
+	got, err := ResolveWorkspaceOwner(ctx, client, "agentloop", "agentloop")
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceOwner: %v", err)
+	}
+	if got != testWorkspaceOwner {
+		t.Errorf("owner = %+v, want %+v", got, testWorkspaceOwner)
+	}
+	for _, name := range []string{"", "forbidden", "no-uid"} {
+		if _, err := ResolveWorkspaceOwner(ctx, client, "agentloop", name); err == nil {
+			t.Errorf("ResolveWorkspaceOwner(%q) succeeded, want an error", name)
+		}
+	}
+}
+
+// TestApplySandboxTemplateRequiresUID: a response without metadata.uid is an
+// error, since the warm pool could not be given an owner.
+func TestApplySandboxTemplateRequiresUID(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","code":404,"reason":"NotFound"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"metadata":{"name":"x"}}`))
+	}))
+	defer ts.Close()
+	want := &sandboxTemplate{Metadata: ObjectMeta{Name: "x", Namespace: "agentloop"}}
+	_, err := applySandboxTemplate(context.Background(), newTestClient(t, ts.URL), want)
+	if err == nil || !strings.Contains(err.Error(), "no metadata.uid") {
+		t.Fatalf("err = %v, want a missing-UID error", err)
 	}
 }
 
@@ -708,7 +849,7 @@ func TestWorkspaceTemplatesEnsureReportsAPIError(t *testing.T) {
 		Client: newTestClient(t, ts.URL), Namespace: "agentloop", LoopName: "acme",
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 	if err := w.Ensure(context.Background(), d); err == nil {
 		t.Fatal("expected the 403 to be returned")
 	}
@@ -797,7 +938,7 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 		Template: workspaceTestTemplate(), AgentloopBinary: "/agentloop-bin/agentloop",
 		DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: workspaceTestGRPC,
 	}
-	w := NewWorkspaceTemplates()
+	w := NewWorkspaceTemplates(WorkspaceStorage{}, testWorkspaceOwner)
 	ctx := context.Background()
 	if err := w.Ensure(ctx, d); err == nil {
 		t.Fatal("Ensure without pool RBAC: want an error")
@@ -815,4 +956,100 @@ func TestWorkspaceTemplatesEnsurePoolFailure(t *testing.T) {
 	if err := w.Ensure(ctx, d); err != nil {
 		t.Fatalf("Ensure once the pool may be written: %v", err)
 	}
+}
+
+func TestWorkspaceStorageApply(t *testing.T) {
+	tmpl := func(volumes ...any) *sandboxTemplate {
+		return &sandboxTemplate{Spec: sandboxTemplateSpec{PodTemplate: sandboxPodTemplate{Spec: PodSpec{"volumes": volumes}}}}
+	}
+	emptyDir := func(name string) map[string]any { return map[string]any{"name": name, "emptyDir": map[string]any{}} }
+	names := func(t *sandboxTemplate) []string {
+		var out []string
+		for _, raw := range t.Spec.PodTemplate.Spec["volumes"].([]any) {
+			out = append(out, fmt.Sprint(raw.(map[string]any)["name"]))
+		}
+		return out
+	}
+
+	// data becomes a PVC; home, bin, cache stay; the original slice is not
+	// rewritten in place.
+	orig := []any{emptyDir("home"), emptyDir("data"), emptyDir("bin")}
+	tp := tmpl(orig...)
+	WorkspaceStorage{}.apply(tp)
+	if got := strings.Join(names(tp), ","); got != "home,bin" {
+		t.Errorf("volumes %s", got)
+	}
+	if len(tp.Spec.VolumeClaimTemplates) != 1 || tp.Spec.VolumeClaimTemplates[0].Metadata.Name != "data" {
+		t.Fatalf("vcts %+v", tp.Spec.VolumeClaimTemplates)
+	}
+	spec := tp.Spec.VolumeClaimTemplates[0].Spec
+	if _, ok := spec["storageClassName"]; ok {
+		t.Error("empty class must leave storageClassName unset (cluster default)")
+	}
+	if fmt.Sprint(spec["resources"]) != "map[requests:map[storage:10Gi]]" || tp.Spec.FailedPodPolicy != "Recreate" {
+		t.Errorf("spec %v policy %q", spec, tp.Spec.FailedPodPolicy)
+	}
+	if orig[1].(map[string]any)["name"] != "data" {
+		t.Error("input slice modified")
+	}
+
+	tp = tmpl(emptyDir("data"))
+	WorkspaceStorage{Class: "liqo", DataSize: "20Gi"}.apply(tp)
+	if s := tp.Spec.VolumeClaimTemplates[0].Spec; s["storageClassName"] != "liqo" || fmt.Sprint(s["resources"]) != "map[requests:map[storage:20Gi]]" {
+		t.Errorf("class/size: %v", s)
+	}
+
+	// Disabled, a data volume that is not an emptyDir, no data volume: no PVC.
+	for name, tp := range map[string]*sandboxTemplate{
+		"disabled":  tmpl(emptyDir("data")),
+		"not empty": tmpl(map[string]any{"name": "data", "configMap": map[string]any{"name": "x"}}),
+		"no data":   tmpl(emptyDir("bin")),
+	} {
+		st := WorkspaceStorage{Disabled: name == "disabled"}
+		st.apply(tp)
+		if len(tp.Spec.VolumeClaimTemplates) != 0 || len(names(tp)) != 1 || tp.Spec.FailedPodPolicy != "Recreate" {
+			t.Errorf("%s: vcts %v volumes %v", name, tp.Spec.VolumeClaimTemplates, names(tp))
+		}
+	}
+}
+
+func TestWorkspaceStorageValidate(t *testing.T) {
+	for _, ok := range []string{"", "10Gi", "500M", "1.5Gi", "1e9", "100"} {
+		if err := (WorkspaceStorage{DataSize: ok}).Validate(); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"10G i", "10GB", "ten", "-1Gi", "10gi"} {
+		if err := (WorkspaceStorage{DataSize: bad}).Validate(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// stripRunStoreToken removes what injectRunStoreToken adds: both volumes, the
+// copying init container and container 0's mount.
+func stripRunStoreToken(spec PodSpec) {
+	isTokenVolume := func(name any) bool { return name == runStoreTokenVolume || name == runStoreTokenSourceVolume }
+	var vols []any
+	for _, raw := range spec["volumes"].([]any) {
+		if !isTokenVolume(raw.(map[string]any)["name"]) {
+			vols = append(vols, raw)
+		}
+	}
+	spec["volumes"] = vols
+	var inits []any
+	for _, raw := range spec["initContainers"].([]any) {
+		if raw.(map[string]any)["name"] != "runstore-token" {
+			inits = append(inits, raw)
+		}
+	}
+	spec["initContainers"] = inits
+	c0 := spec["containers"].([]any)[0].(map[string]any)
+	var mounts []any
+	for _, raw := range c0["volumeMounts"].([]any) {
+		if !isTokenVolume(raw.(map[string]any)["name"]) {
+			mounts = append(mounts, raw)
+		}
+	}
+	c0["volumeMounts"] = mounts
 }

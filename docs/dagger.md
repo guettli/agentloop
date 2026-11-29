@@ -25,21 +25,22 @@ the exact same container so a green local run implies a green CI run.
 
 ## CLI / engine version lock-step
 
-CI does not provision an engine: it tunnels to the shared one on tc, pinned in
-gitops (`k8s/plain/tc/dagger/dagger/apps_Deployment/dagger-engine.yaml`). CLI
-and engine must be the exact same version, so **the engine is bumped first and
-`DAGGER_VERSION` second** — never the other way round. Renovate raises both as
-a "dagger lock-step" PR; merge the gitops one first.
+CLI and engine must be the exact same version. Left alone, they are: the CLI
+provisions an engine of its own version, both locally and on the GitHub-hosted
+CI runner, so `DAGGER_VERSION` pins both ends. The mismatch only exists when
+the CLI is pointed at an engine somebody else provisioned — a shared engine via
+`DAGGER_ENGINE` — and then it is worth knowing how it surfaces, because it does
+not surface as a version problem.
 
-A mismatch is not reported as one. The tunnel is healthy, the session handshake
-succeeds, and the run fails afterwards on whatever part of the API only one of
-the two sides knows about. Pinning the CLI to `1.0.0-beta.27` while the engine
-still ran `v0.21.11` connected, logged both versions, and then aborted module
-loading with `Cannot query field "asCollection" on type "TypeDef"` — which
-reads like a broken Dagger module, not a version pin (#1517, #1518).
+The network is healthy, the session handshake succeeds, and the run fails
+afterwards on whatever part of the API only one of the two sides knows about. A
+`1.0.0-beta.27` CLI against an engine still running `v0.21.11` connected,
+logged both versions, and then aborted module loading with `Cannot query field
+"asCollection" on type "TypeDef"` — which reads like a broken Dagger module,
+not a version pin (#1517, #1518).
 
-So when `dagger check` fails in CI for no apparent reason, read the `connected`
-line in the log first:
+So when `dagger check` fails against a shared engine for no apparent reason,
+read the `connected` line in the log first:
 
 ```
 INF connected name=dagger-engine-… client-version=v1.0.0-beta.27 server-version=v0.21.11
@@ -50,14 +51,13 @@ Compare the release part only — the engine reports a build-metadata suffix the
 CLI pin does not have, so `client-version=v1.0.0-beta.27` against
 `server-version=v1.0.0-beta.27+400b82d6` is a match, not a mismatch.
 
-Fix it by moving the *engine* to the pinned version in gitops, not by reverting
-`DAGGER_VERSION` — the pin is meant to track the engine, and reverting it just
-re-opens the same gap from the other side. #1518 was resolved that way: the tc
-engine went to `v1.0.0-beta.27+400b82d6`, which matches the `1.0.0-beta.27` CLI
-pin, and CI went green with the pin untouched.
-
-Locally you run against your own engine, which the CLI provisions at its own
-matching version, so this only bites in CI.
+Fix it by moving the *engine* to the version the CLI is pinned to, not by
+reverting `DAGGER_VERSION` — reverting just re-opens the same gap from the
+other side. That is how #1518 was resolved while CI still used a shared engine:
+the engine went to `v1.0.0-beta.27+400b82d6`, matching the `1.0.0-beta.27` CLI
+pin, and CI went green with the pin untouched. Renovate still groups Dagger
+bumps into a "dagger lock-step" PR and never automerges them, so a beta bump
+gets a human look before any shared engine has to follow it.
 
 ## Running the pipeline
 
@@ -100,5 +100,5 @@ The `golangci-lint` pin is duplicated as a `golangciVersion` constant in
 
 The pipeline is just Go. To add a new check, write a new exported method on
 the `Agentloop` struct in `.dagger/main.go`, then add it to the `Check` fan-out
-so CI picks it up. After every edit, run `dagger develop` from `.dagger/` to
-regenerate the engine bindings.
+so CI picks it up. There is no codegen step to run: the engine regenerates the
+bindings whenever it loads the module (`dagger develop` is gone since Dagger 1.0).

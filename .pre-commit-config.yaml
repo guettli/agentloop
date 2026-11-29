@@ -30,7 +30,11 @@ repos:
         types: [go]
       - id: go-test
         name: go test (fast)
-        entry: go test ./...
+        # git exports GIT_DIR/GIT_INDEX_FILE (and friends) to hooks. Tests
+        # that shell out to git would inherit them and commit, reset and
+        # set core.bare on the developer's real repo instead of their temp
+        # repos, so strip them before running the suite.
+        entry: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_PREFIX -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES go test ./...
         language: system
         types: [go]
         pass_filenames: false
@@ -59,3 +63,12 @@ repos:
         entry: shellcheck
         language: system
         types: [shell]
+
+  # Block commits that contain secrets. betterleaks is pinned in mise.toml.
+  - repo: local
+    hooks:
+      - id: betterleaks
+        name: betterleaks (secrets)
+        entry: mise exec betterleaks -- betterleaks git --pre-commit --staged --redact --verbose --config .betterleaks.toml
+        language: system
+        pass_filenames: false

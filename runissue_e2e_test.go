@@ -58,7 +58,7 @@ func TestWindDownSnapshotResumeE2E(t *testing.T) {
 
 	// The wind-down stamps the timeout marker so the leader routes it to the
 	// resume budget (Part E).
-	out, err := env.leader.GetOutput(run1Dir)
+	out, err := runstore.FS{}.GetOutput(env.leader.dir(t, run1Dir))
 	if err != nil {
 		t.Fatalf("GetOutput run1: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestDrainSnapshotResumeE2E(t *testing.T) {
 
 	// The reactive path does NOT stamp the timeout marker — the leader routes it
 	// through its normal crash/restart path, which still resumes the session.
-	out, err := env.leader.GetOutput(run1Dir)
+	out, err := runstore.FS{}.GetOutput(env.leader.dir(t, run1Dir))
 	if err != nil {
 		t.Fatalf("GetOutput run1: %v", err)
 	}
@@ -134,9 +134,28 @@ func TestDrainSnapshotResumeE2E(t *testing.T) {
 // --- shared harness ---
 
 type e2eEnv struct {
-	leader  runstore.RunStore
+	leader  e2eLeader
 	forge   string
 	session string
+}
+
+// e2eLeader stages inputs and reads results the way the leader does: through
+// the fs backend, directly in the RunStore's base directory, not over gRPC
+// (the RunStore serves only workers, #1540). runDir maps onto base exactly as
+// the gRPC server maps the RunRef the worker's client derives from it.
+type e2eLeader struct{ base string }
+
+func (l e2eLeader) dir(t *testing.T, runDir string) string {
+	t.Helper()
+	ref, err := runstore.ParseRunDir(runDir)
+	if err != nil {
+		t.Fatalf("parse run dir %s: %v", runDir, err)
+	}
+	dir := filepath.Join(l.base, ref.Path())
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func setupE2E(t *testing.T) *e2eEnv {
@@ -169,26 +188,37 @@ func setupE2E(t *testing.T) *e2eEnv {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	go func() { _ = runstore.Serve(lis, base, credHome, token) }()
+	go func() {
+		_ = runstore.Serve(lis, base, credHome, runstore.WithPodAuthenticator(
+			func(_ context.Context, got string) (runstore.PodCaller, error) {
+				if got != token {
+					return runstore.PodCaller{}, runstore.Rejected("unknown token")
+				}
+				return runstore.PodCaller{Pod: "e2e", Loop: "myloop", Issue: 42}, nil
+			}))
+	}()
 	t.Cleanup(func() { _ = lis.Close() })
 	endpoint := lis.Addr().String()
 	t.Setenv("RUNSTORE_ENDPOINT", endpoint)
-	t.Setenv("RUNSTORE_TOKEN", token)
-
-	leader, err := runstore.New(runstore.Config{Endpoint: endpoint, Token: token})
-	if err != nil {
-		t.Fatalf("leader store: %v", err)
+	// The worker reads its Pod-bound token from a file, as a dispatched
+	// worker does (RUNSTORE_TOKEN_FILE, #1540); a fake authenticator stands in
+	// for the TokenReview.
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	return &e2eEnv{leader: leader, forge: makeBareForge(t), session: e2eSession}
+	t.Setenv("RUNSTORE_TOKEN_FILE", tokenPath)
+
+	return &e2eEnv{leader: e2eLeader{base: base}, forge: makeBareForge(t), session: e2eSession}
 }
 
 // stage writes the prompt + acpx-config the worker fetches for a run.
 func (e *e2eEnv) stage(t *testing.T, runDir, cfgYAML string) {
 	t.Helper()
-	if _, err := e.leader.PutPrompt(runDir, "do the task"); err != nil {
+	if _, err := (runstore.FS{}).PutPrompt(e.leader.dir(t, runDir), "do the task"); err != nil {
 		t.Fatalf("PutPrompt %s: %v", runDir, err)
 	}
-	if _, err := e.leader.PutConfig(runDir, []byte(cfgYAML)); err != nil {
+	if _, err := (runstore.FS{}).PutConfig(e.leader.dir(t, runDir), []byte(cfgYAML)); err != nil {
 		t.Fatalf("PutConfig %s: %v", runDir, err)
 	}
 }
@@ -214,7 +244,7 @@ func (e *e2eEnv) run(t *testing.T, ctx context.Context, cloneDir, runDir string)
 func (e *e2eEnv) assertSnapshotExists(t *testing.T, run1Dir string) {
 	t.Helper()
 	keyDir := sessionSnapshotKeyDir(run1Dir, e.session)
-	rc, err := e.leader.GetSessionSnapshot(keyDir)
+	rc, err := runstore.FS{}.GetSessionSnapshot(e.leader.dir(t, keyDir))
 	if err != nil {
 		t.Fatalf("no env snapshot under session key %s: %v", keyDir, err)
 	}
@@ -238,7 +268,7 @@ func (e *e2eEnv) assertResumeSucceeds(t *testing.T, run2Dir string) {
 	if _, err := os.Stat(filepath.Join(home2, ".acpx", "sessions", "mysess", "state.json")); err != nil {
 		t.Fatalf("acpx session not restored into the resumed run's HOME: %v", err)
 	}
-	out, err := e.leader.GetOutput(run2Dir)
+	out, err := runstore.FS{}.GetOutput(e.leader.dir(t, run2Dir))
 	if err != nil {
 		t.Fatalf("GetOutput resume: %v", err)
 	}

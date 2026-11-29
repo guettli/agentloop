@@ -1219,7 +1219,9 @@ func (d *Data) QuotaHeldLoops(now time.Time) []QuotaHeldLoop {
 		if err != nil {
 			continue
 		}
-		if !cd.Held || cd.Reason == CooldownReasonAuth || !now.Before(cd.Until) {
+		// Only a quota cooldown has no reason; auth and model-proxy holds
+		// (#1591) are not quota and must not read as one.
+		if !cd.Held || cd.Reason != "" || !now.Before(cd.Until) {
 			continue
 		}
 		held = append(held, QuotaHeldLoop{Name: l.Name, Until: cd.Until, Scope: cd.Scope, Message: cd.Message})
@@ -2355,6 +2357,10 @@ type PRInfo struct {
 	HeadBranch string
 	HeadSHA    string
 	HTMLURL    string
+	// Author is the login that opened the PR ("" when the mirror does not
+	// know it yet). The takeover and merge actions refuse a PR whose known
+	// author is not allowlisted (guettli/agentloop#1596).
+	Author string
 }
 
 // PRDiffFile is one file in a [PRDiffView]. OldText / NewText are the raw
@@ -2784,7 +2790,8 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 		return v, err
 	} else if ok {
 		v.HasLock = true
-		v.LockLive = lock.Live(info)
+		// Running, not Live: a Kubernetes lock has no PID to probe (#1537).
+		v.LockLive = lock.Running(info)
 		v.LockPID = info.PID
 		v.LockMatch = info.Match
 	}

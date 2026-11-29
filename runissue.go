@@ -116,11 +116,16 @@ func newRunIssueCmd() *cobra.Command {
 			// nothing has run at that point so there is no peak worth logging.
 			defer logPeakRSS()
 			// The worker routes all worker-visible file I/O over gRPC to the
-			// leader's RunStore (issue #1089); endpoint/token come from the
-			// operator-injected Secret env.
+			// leader's RunStore (issue #1089). The dispatcher sets the endpoint
+			// and the file with the Pod-bound token (#1540), the only
+			// credential the RunStore accepts.
+			tokenFile := os.Getenv("RUNSTORE_TOKEN_FILE")
+			if tokenFile == "" {
+				return fmt.Errorf("RUNSTORE_TOKEN_FILE is not set: the worker needs its Pod-bound RunStore token (#1540)")
+			}
 			store, err := runstore.New(runstore.Config{
-				Endpoint: os.Getenv("RUNSTORE_ENDPOINT"),
-				Token:    os.Getenv("RUNSTORE_TOKEN"),
+				Endpoint:  os.Getenv("RUNSTORE_ENDPOINT"),
+				TokenFile: tokenFile,
 			})
 			if err != nil {
 				return err
@@ -209,15 +214,30 @@ func newRunIssueCmd() *cobra.Command {
 			// deadline before the wall, so a killed run resumes instead of
 			// restarting from zero (issue #1200).
 			home := os.Getenv("HOME")
-			// The Claude OAuth credential is fleet-global shared state that lived
-			// on the PVC; pull it so acpx authenticates, and push the CLI-refreshed
-			// copy back after the run so the leader stays current.
-			if err := restoreCredential(store, home); err != nil {
-				err = fmt.Errorf("run-issue: restore credential: %w", err)
+			// With the model proxy (#1585) the agent authenticates with this
+			// Pod's token and needs no credential of its own.
+			viaProxy, err := useModelProxy(acpxConfig, tokenFile)
+			if err != nil {
+				err = fmt.Errorf("run-issue: %w", err)
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
 				return err
+			}
+			// Otherwise the Claude OAuth credential is fleet-global shared state
+			// that lived on the PVC; pull it so acpx authenticates, and push the
+			// CLI-refreshed copy back after the run so the leader stays current.
+			if viaProxy {
+				fmt.Fprintf(os.Stderr, "run-issue: model requests go through the daemon's model proxy; no agent credential restored\n")
+			}
+			if !viaProxy {
+				if err := restoreCredential(store, home); err != nil {
+					err = fmt.Errorf("run-issue: restore credential: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
+				}
 			}
 			// Key the environment snapshot by the acpx session name, not the
 			// per-run dir. A resumed run gets a fresh runDir, so a run-keyed
@@ -254,7 +274,21 @@ func newRunIssueCmd() *cobra.Command {
 			if agentIsGemini(spec.Config) {
 				sessionsDir = ""
 			}
-			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, cloneDir); err != nil {
+			// The acpx record is only half a Claude session: the conversation
+			// itself is claude-agent-acp's <session-id>.jsonl under
+			// $HOME/.claude/projects. Snapshot that tree with the acpx store, or a
+			// resumed worker's session/resume fails with "Resource not found" and
+			// acpx silently opens a fresh session/new (issue C1). Only the
+			// project dir of this clone is captured — Claude keys it by cwd, and
+			// the clone dir is the stable IssuesDir/<n> — so nothing else under
+			// projects/ (e.g. from a pre-C1 leader's credential blob) can ride
+			// along or eat the size cap. Follows sessionsDir, so a gemini run
+			// (fresh session by design, above) skips it too.
+			transcriptsDir := ""
+			if sessionsDir != "" {
+				transcriptsDir = claudeTranscriptsDir(home, cloneDir)
+			}
+			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, transcriptsDir, cloneDir); err != nil {
 				var conflict *envsnap.ConflictError
 				if errors.As(err, &conflict) {
 					// The code delta could not be replayed onto the advanced base
@@ -291,14 +325,16 @@ func newRunIssueCmd() *cobra.Command {
 			var saveOnce sync.Once
 			doSave := func(includeCode bool) {
 				saveOnce.Do(func() {
-					if err := saveCredential(store, home); err != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
+					if !viaProxy {
+						if err := saveCredential(store, home); err != nil {
+							fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
+						}
 					}
 					codeClone := cloneDir
 					if !includeCode {
 						codeClone = ""
 					}
-					if err := saveEnv(context.WithoutCancel(cmd.Context()), store, keyDir, sessionsDir, codeClone); err != nil {
+					if err := saveEnv(context.WithoutCancel(cmd.Context()), store, keyDir, sessionsDir, transcriptsDir, codeClone); err != nil {
 						fmt.Fprintf(os.Stderr, "run-issue: save environment snapshot: %v\n", err)
 					}
 				})
@@ -660,15 +696,17 @@ func saveCredential(store runstore.RunStore, home string) error {
 	}
 	// Skip only when NO agent credential exists at all. Since the worker pulled
 	// the leader's blob at restore, some marker is usually present even for a
-	// claude-only run; that is fine because the push is an overlay
-	// (sessionsnap.Unpack never deletes), so a blob that happens to omit an
-	// agent cannot wipe the leader's copy of it.
+	// claude-only run; that is fine because the push is an overlay (the
+	// leader installs only the files present and never deletes), so a blob
+	// that happens to omit an agent cannot wipe the leader's copy of it.
 	if !runstore.HasCredential(home) {
 		return nil
 	}
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(sessionsnap.PackEntries(home, runstore.CredentialEntries, pw))
+		// Only the refreshable marker files: the leader drops anything else
+		// (issue #1542), so packing more would only ship data it discards.
+		pw.CloseWithError(sessionsnap.PackEntries(home, runstore.CredentialPushEntries, pw))
 	}()
 	return cs.PutCredential(pr)
 }
@@ -679,6 +717,21 @@ func saveCredential(store runstore.RunStore, home string) error {
 // restoreEnv/saveEnv).
 func acpxSessionsDir() string {
 	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
+}
+
+// claudeTranscriptsDir is Claude's conversation store for cwd under home:
+// $HOME/.claude/projects/<cwd with every non-alphanumeric byte replaced by
+// "-">, the layout Claude Code uses (/data/agentloop/r/issues/7 →
+// -data-agentloop-r-issues-7). Snapshotted with the acpx session tree (see
+// envsnap.PackOptions.TranscriptsDir).
+func claudeTranscriptsDir(home, cwd string) string {
+	key := []byte(cwd)
+	for i, c := range key {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			key[i] = '-'
+		}
+	}
+	return filepath.Join(home, ".claude", "projects", string(key))
 }
 
 // agentIsGemini reports whether the run's PRIMARY acpx agent is gemini. The
@@ -696,32 +749,10 @@ func agentIsGemini(cfg *agent.Config) bool {
 	return cfg.Agent == "gemini"
 }
 
-// sessionSnapshotKeyDir derives the RunStore key for an environment snapshot
-// from the run dir and the acpx session name. It replaces the per-run
-// "run-<ts>" basename with a stable "run-sess-<session>" sibling so save and
-// restore agree across runs (a resumed run keys the same snapshot the killed
-// run wrote); the "run-" prefix keeps it parseable as a runstore.RunRef.
+// sessionSnapshotKeyDir is runstore.SessionSnapshotKeyDir, kept under its
+// old name for the worker's callers.
 func sessionSnapshotKeyDir(runDir, session string) string {
-	return filepath.Join(filepath.Dir(runDir), "run-sess-"+sanitizePathSegment(session))
-}
-
-// sanitizePathSegment maps a session name to a safe single path segment. Session
-// names are already [a-z0-9-]; this only guards against an unexpected character
-// reaching a filesystem path.
-func sanitizePathSegment(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	if b.Len() == 0 {
-		return "session"
-	}
-	return b.String()
+	return runstore.SessionSnapshotKeyDir(runDir, session)
 }
 
 // workerRunBudget is the worker's run budget as a duration: the prompt override
@@ -744,7 +775,7 @@ func workerRunBudget(spec agent.StartSpec) time.Duration {
 // yet, which is not an error. A code replay conflict is surfaced (as
 // *envsnap.ConflictError) with the clone already rolled back to a clean base, so
 // the caller resumes session-only rather than discarding the whole run.
-func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
+func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, transcriptsDir, cloneDir string) error {
 	rc, err := store.GetSessionSnapshot(keyDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -753,7 +784,7 @@ func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDi
 		return err
 	}
 	defer func() { _ = rc.Close() }()
-	res, err := envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+	res, err := envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, TranscriptsDir: transcriptsDir, CloneDir: cloneDir})
 	// Logged even alongside a ConflictError: the session tree was restored
 	// (minus these) before the code replay failed.
 	if len(res.DroppedLocks) > 0 {
@@ -766,11 +797,16 @@ func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDi
 // stores it keyed by the acpx session name so the next run resumes it. The
 // tar.gz is streamed through an io.Pipe so it never fully buffers in memory. A
 // dropped oversized code delta is logged — no silent truncation.
-func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
+func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, transcriptsDir, cloneDir string) error {
 	pr, pw := io.Pipe()
 	go func() {
-		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, TranscriptsDir: transcriptsDir, CloneDir: cloneDir})
 		if err == nil {
+			if res.TranscriptsSkipped {
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot dropped agent transcripts: %s (the next resume starts a fresh conversation)\n", res.TranscriptsSkipReason)
+			} else if transcriptsDir != "" {
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot captured %d bytes of agent transcripts\n", res.TranscriptBytes)
+			}
 			if len(res.DroppedLocks) > 0 {
 				fmt.Fprintf(os.Stderr, "run-issue: env snapshot left out %d acpx lock file(s) still held at save time (issue #1494): %s\n", len(res.DroppedLocks), strings.Join(res.DroppedLocks, ", "))
 			}

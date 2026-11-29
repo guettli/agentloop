@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Lease mirrors coordination.k8s.io/v1 Lease. We only define the fields we
@@ -21,8 +22,22 @@ type Lease struct {
 type ObjectMeta struct {
 	Name            string            `json:"name,omitempty"`
 	Namespace       string            `json:"namespace,omitempty"`
+	UID             string            `json:"uid,omitempty"`
 	ResourceVersion string            `json:"resourceVersion,omitempty"`
 	Labels          map[string]string `json:"labels,omitempty"`
+	Annotations     map[string]string `json:"annotations,omitempty"`
+	OwnerReferences []OwnerReference  `json:"ownerReferences,omitempty"`
+	// DeletionTimestamp is set on an object being deleted (a Pod still
+	// terminating).
+	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty"`
+}
+
+// OwnerReference follows the upstream metav1.OwnerReference.
+type OwnerReference struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	UID        string `json:"uid"`
 }
 
 // LeaseSpec follows the upstream v1.LeaseSpec. The daemon reads a Lease only to

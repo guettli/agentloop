@@ -66,7 +66,12 @@ tags:
     description: |
       IDE workspaces of a repo's loop: agent-sandbox SandboxClaims against
       the loop's SandboxWarmPool, running the loop's worker environment
-      (#1516 B1). Needs `--workspace-templates`.
+      (#1516 B1). Needs `--workspace-templates`. SSH access goes through
+      `connectRepoWorkspaceSSH` (#1516 B2).
+  - name: ssh-keys
+    description: |
+      The caller's SSH public keys. A new IDE workspace authorizes its
+      owner's keys (#1516 B2).
   - name: changelog
     description: |
       Read-only view of the git log embedded at image build time plus the
@@ -2118,6 +2123,117 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+  /api/v1/loops/{loop}/issues/{number}/takeover:
+    get:
+      operationId: getIssueTakeover
+      tags: [workspaces]
+      summary: Whether a developer has taken the issue over.
+      description: |
+        The issue's developer takeover (#1516 B3): `hold` while a developer
+        has it, `handback` while a handback waits for the agent's next run.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "200":
+          description: The takeover state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueTakeoverState"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: takeOverIssue
+      tags: [workspaces]
+      summary: Take an issue over from the agent and open its PR branch in a workspace.
+      description: |
+        Pauses the agent on the issue and creates an IDE workspace for the
+        caller with a checkout of the issue's PR branch (#1516 B3). Only
+        possible when the agent's last run ended cleanly: no run is active,
+        the issue is not on an in-process label, and its code PR is open.
+        While the developer has the issue, the loop starts no run on it and
+        does not merge, update or retarget its PR. Push to the PR branch
+        with your own credentials, then hand the issue back.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "201":
+          description: The issue is taken over; the workspace is starting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueTakeover"
+        "409":
+          description: |
+            The issue cannot be taken over now: an agent run is active, it
+            is on an in-process label, it has no open code PR, it is already
+            taken over, or the loop's workspace pool is not set up yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+  /api/v1/loops/{loop}/issues/{number}/handback:
+    post:
+      operationId: handBackIssue
+      tags: [workspaces]
+      summary: Hand a taken-over issue back to the agent.
+      description: |
+        Ends the developer's takeover (#1516 B3). The loop's next PR-feedback
+        poll resumes the agent's coding session on the PR branch's current
+        head, with a note naming the developer's commits and `message`.
+        Commits that were not pushed do not reach the agent. With
+        `deleteWorkspace` the takeover's workspace is deleted as well.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssueHandbackRequest"
+      responses:
+        "202":
+          description: Handed back; the agent continues on the loop's next tick.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DevHandback"
+        "409":
+          description: The issue is not taken over.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/repos/{name}/workspaces:
     get:
       operationId: listRepoWorkspaces
@@ -2231,6 +2347,229 @@ paths:
           $ref: "#/components/responses/WorkspacesBackendError"
         "503":
           $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/repos/{name}/workspaces/{workspace}/suspend:
+    post:
+      operationId: suspendRepoWorkspace
+      tags: [workspaces]
+      summary: Pause an IDE workspace (#1551).
+      description: |
+        Stops the workspace's Pod; its PVC keeps the checkout and HOME until
+        the workspace is resumed. Only for workspaces whose /data is on a PVC
+        (created since #1551); suspending a paused workspace does nothing.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Suspended (or already suspended).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The workspace keeps its state on emptyDir (created before #1551) or has no Sandbox yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/repos/{name}/workspaces/{workspace}/resume:
+    post:
+      operationId: resumeRepoWorkspace
+      tags: [workspaces]
+      summary: Resume a paused IDE workspace (#1551).
+      description: |
+        Starts a new Pod for the workspace on the node of its PVC, with the
+        owner's current SSH keys and a fresh clone token. The workspace is
+        ready a few seconds later (`Workspace.ready`); resuming a running
+        workspace does nothing. `agentloop ssh-proxy` resumes a paused
+        workspace by itself.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Resuming (or already running).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The workspace has no Sandbox yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/repos/{name}/workspaces/{workspace}/ssh:
+    get:
+      operationId: connectRepoWorkspaceSSH
+      tags: [workspaces]
+      summary: Tunnel an SSH connection to the workspace (WebSocket).
+      description: |
+        Upgrades to a WebSocket and relays its binary messages to and from
+        the workspace's sshd (port 2222). The SSH session itself runs
+        end-to-end between the client and that sshd, which accepts the keys
+        its owner had stored when the workspace was created. Meant as an
+        OpenSSH `ProxyCommand`: `agentloop ssh-proxy <repo> <workspace>`.
+
+        Only an API token of the workspace's owner with the `ssh` scope (or
+        `act`, which implies it) may connect; a browser session cookie is
+        refused (403), so no web page can open the tunnel with a user's
+        cookie.
+      security:
+        - bearerAuth: [ssh]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - name: workspace
+          in: path
+          required: true
+          description: Workspace name (`Workspace.name`).
+          schema:
+            type: string
+      responses:
+        "101":
+          description: Switched to the WebSocket protocol; the tunnel is open.
+        "400":
+          description: Not a WebSocket upgrade request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            The workspace is not ready yet. For a paused workspace the
+            request resumes it first (code `workspace-starting`); retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/WorkspacesBackendError"
+        "503":
+          $ref: "#/components/responses/WorkspacesUnavailable"
+
+  /api/v1/ssh-keys:
+    get:
+      operationId: listSSHKeys
+      tags: [ssh-keys]
+      summary: List the caller's SSH public keys.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: The caller's keys, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SSHKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: addSSHKey
+      tags: [ssh-keys]
+      summary: Store an SSH public key for the caller.
+      description: |
+        Workspaces created afterwards accept the key; running workspaces
+        keep the keys they started with.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SSHKeyCreate"
+      responses:
+        "201":
+          description: The stored key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SSHKey"
+        "400":
+          description: Not one OpenSSH public key line, or it carries options.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The key is already stored, or the caller has the maximum number of keys.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/ssh-keys/{id}:
+    delete:
+      operationId: deleteSSHKey
+      tags: [ssh-keys]
+      summary: Remove one of the caller's SSH public keys.
+      description: Running workspaces keep accepting it until they are stopped.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Key id (`SSHKey.id`).
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /api/v1/repos/{name}/prompts:
     get:
@@ -2531,7 +2870,8 @@ components:
         `DELETE /api/v1/tokens/{id}`. The plaintext starts with `agl_`; it
         is shown to the operator exactly once at creation and only its
         SHA-256 hash is persisted. Tokens carry one or more scopes:
-        `read` (all GET endpoints) and `act` (mutating endpoints).
+        `read` (all GET endpoints) and `act` (mutating endpoints), plus the
+        narrow `config` and `ssh` (see `TokenScope`).
 
   schemas:
     Error:
@@ -2922,6 +3262,123 @@ components:
         sandbox:
           type: string
           description: Name of the Sandbox and its Pod; empty until created.
+        sshKeys:
+          type: integer
+          description: Number of the owner's SSH keys the workspace accepts (set at creation).
+        sshUser:
+          type: string
+          description: |
+            Login name for SSH, read from the workspace's sshd. Absent while
+            the workspace is not ready, or when its image predates SSH access.
+        suspended:
+          type: boolean
+          description: The workspace is paused (no Pod); its PVC keeps its state (#1551).
+    SSHKey:
+      type: object
+      description: An SSH public key of the caller (#1516 B2).
+      additionalProperties: false
+      required: [id, fingerprint, authorizedKey, addedAt]
+      properties:
+        id:
+          type: string
+          description: Key id for `DELETE /api/v1/ssh-keys/{id}`.
+        fingerprint:
+          type: string
+          description: SHA256 fingerprint as `ssh-keygen -l` prints it.
+        authorizedKey:
+          type: string
+          description: The key as one authorized_keys line.
+        comment:
+          type: string
+        addedAt:
+          type: string
+          format: date-time
+    SSHKeyCreate:
+      type: object
+      description: Body of `POST /api/v1/ssh-keys`.
+      additionalProperties: false
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: One public key line, e.g. the content of `~/.ssh/id_ed25519.pub`.
+    DevHold:
+      type: object
+      description: A developer's takeover of an issue (#1516 B3).
+      additionalProperties: false
+      required: [owner, branch, since]
+      properties:
+        owner:
+          type: string
+          description: User who took the issue over.
+        workspace:
+          type: string
+          description: The takeover's workspace (`Workspace.name`).
+        branch:
+          type: string
+          description: The issue's PR branch.
+        headSha:
+          type: string
+          description: Head of the PR branch when the issue was taken over.
+        since:
+          type: string
+          format: date-time
+    DevHandback:
+      type: object
+      description: A handback waiting for the agent's next run (#1516 B3).
+      additionalProperties: false
+      required: [by, at, since, branch]
+      properties:
+        by:
+          type: string
+        at:
+          type: string
+          format: date-time
+        since:
+          type: string
+          format: date-time
+          description: When the takeover began.
+        branch:
+          type: string
+        fromSha:
+          type: string
+        toSha:
+          type: string
+        message:
+          type: string
+    IssueTakeover:
+      type: object
+      description: Result of `POST .../takeover`.
+      additionalProperties: false
+      required: [hold, workspace]
+      properties:
+        hold:
+          $ref: "#/components/schemas/DevHold"
+        workspace:
+          $ref: "#/components/schemas/Workspace"
+    IssueTakeoverState:
+      type: object
+      description: Result of `GET .../takeover`; both absent when no developer has the issue.
+      additionalProperties: false
+      properties:
+        hold:
+          $ref: "#/components/schemas/DevHold"
+        handback:
+          $ref: "#/components/schemas/DevHandback"
+    IssueHandbackRequest:
+      type: object
+      description: Body of `POST .../handback`.
+      additionalProperties: false
+      properties:
+        message:
+          type: string
+          maxLength: 20000
+          description: What the agent should know or do next.
+        deleteWorkspace:
+          type: boolean
+          description: |
+            Also delete the takeover's workspace; whatever was not pushed is
+            lost. Honoured only for the user who took the issue over.
     WorkspaceCreate:
       type: object
       description: Body of `POST /api/v1/repos/{name}/workspaces`.
@@ -5349,11 +5806,12 @@ components:
 
     TokenScope:
       type: string
-      enum: [read, act, config]
+      enum: [read, act, config, ssh]
       description: |
         `read` covers every safe GET on `/api/v1`; `act` is additionally
         required for any mutating endpoint. New tokens always include
-        `read`; the operator opts in to the rest.
+        `read` (except an `ssh`-only token, below); the operator opts in to
+        the rest.
 
         `config` is a narrow slice of `act`, for automation that should edit
         loop configuration and nothing else: it covers the acpx-config and
@@ -5367,6 +5825,12 @@ components:
         environment of the process a worker runs — so writing one is indirect
         code execution in a Pod with that repo's Secret mounted, one tick
         later. It bounds the blast radius substantially; it does not remove it.
+
+        `ssh` opens the SSH tunnel to the token owner's IDE workspaces
+        (`connectRepoWorkspaceSSH`), for the token `agentloop ssh-proxy`
+        keeps on a developer's machine. A token requested with `ssh` alone
+        gets no `read` and is refused (401) everywhere but that endpoint.
+        `act` implies `ssh`.
 
     TokenView:
       type: object
