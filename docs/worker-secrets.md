@@ -118,8 +118,11 @@ The App must be installed on every repo it should serve.
 With both env vars set, the leader serves the RunStore RPC
 `GetForgeToken`. The request names no repo: the leader takes the loop from
 the calling worker Pod's authenticated identity, so a worker can only ever
-get a token for its own repo. Setting only one of the two env vars is an
-error at start-up.
+get a token for its own repo. At dispatch the leader also records the repo
+on the Pod (annotation `agentloop.io/repo-url`). It mints only while that
+still is the loop's configured repo, so editing or re-creating a loop never
+gives a running Pod another repo's token. Setting only one of the two env
+vars is an error at start-up.
 
 Status: minting, `github-app check` and the leader RPC exist. Next, workers
 use it: the git credential helper and a `gh` wrapper fetch a token per

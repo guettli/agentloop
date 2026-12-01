@@ -88,9 +88,14 @@ func WithCredentialRPCs(on bool) ServerOption {
 }
 
 // ForgeTokenFunc returns a short-lived forge token for exactly the repository
-// of loop, and when it expires. Errors must not contain secrets: they reach
-// the worker.
-type ForgeTokenFunc func(ctx context.Context, loop string) (token string, expires time.Time, err error)
+// the calling Pod runs on, and when it expires. An error wrapping
+// ErrForgeTokenRefused is permanent for this Pod (not installed, repo
+// changed, not GitHub); any other error is worth a retry. Error text stays
+// in the leader's log; the worker only gets a fixed message.
+type ForgeTokenFunc func(ctx context.Context, caller PodCaller) (token string, expires time.Time, err error)
+
+// ErrForgeTokenRefused marks a forge token request that retrying cannot fix.
+var ErrForgeTokenRefused = errors.New("runstore: forge token refused")
 
 // WithForgeTokens serves GetForgeToken with fn (issue #1623). Without it the
 // RPC answers FAILED_PRECONDITION, and workers use their own forge token.
@@ -637,10 +642,13 @@ func (s *Server) GetForgeToken(ctx context.Context, _ *runstorepb.GetForgeTokenR
 	if !ok {
 		return nil, status.Error(codes.PermissionDenied, "runstore: GetForgeToken needs an authenticated worker Pod")
 	}
-	token, expires, err := s.forgeTokens(ctx, c.Loop)
+	token, expires, err := s.forgeTokens(ctx, c)
 	if err != nil {
 		slog.WarnContext(ctx, "forge token for worker failed", "component", "runstore", "loop", c.Loop, "pod", c.Pod, "err", err)
-		return nil, status.Errorf(codes.Unavailable, "runstore: forge token for loop %q: %v", c.Loop, err)
+		if errors.Is(err, ErrForgeTokenRefused) {
+			return nil, status.Errorf(codes.FailedPrecondition, "runstore: the leader refuses a forge token for loop %q; see the leader log", c.Loop)
+		}
+		return nil, status.Errorf(codes.Unavailable, "runstore: no forge token for loop %q right now; see the leader log", c.Loop)
 	}
 	return &runstorepb.ForgeToken{Token: token, ExpiresUnix: expires.Unix()}, nil
 }

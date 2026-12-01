@@ -216,13 +216,15 @@ func newDaemonCmd() *cobra.Command {
 			// of on the next periodic tick (issue #1295). The callback runs on
 			// the gRPC handler goroutine, so it only records a hint and does a
 			// non-blocking tick enqueue — never blocking the worker's RPC.
-			// Per-repo GitHub App tokens for workers (issue #1623). nil when no
-			// App is configured; workers then keep their own forge token.
-			forgeTokens, err := newForgeTokenSourceFromEnv()
-			if err != nil {
-				return fmt.Errorf("daemon: GitHub App: %w", err)
-			}
+			// Per-repo GitHub App tokens for workers (issue #1623), served over
+			// the RunStore. nil when no App is configured or no RunStore runs;
+			// workers then keep their own forge token.
+			var forgeTokens *forgeTokenSource
 			if runstoreListener != nil {
+				forgeTokens, err = newForgeTokenSourceFromEnv()
+				if err != nil {
+					return fmt.Errorf("daemon: GitHub App: %w", err)
+				}
 				credentialHome := os.Getenv("HOME")
 				onOutputClosed := func(ref runstore.RunRef) {
 					if ref.Issue < runstore.ReservedChatKeyBase {
@@ -250,7 +252,7 @@ func newDaemonCmd() *cobra.Command {
 						return runstore.PodCaller{}, err
 					}
 					return runstore.PodCaller{Pod: run.Pod, Loop: run.Loop, Issue: run.Issue,
-						RunTS: run.RunTS, Session: run.Session}, nil
+						RunTS: run.RunTS, Session: run.Session, RepoURL: run.RepoURL}, nil
 				}
 				if modelProxy.enabled() {
 					if err := startModelProxy(modelProxy, podAuth, modelUsageSink(resolvedData, runStore, reg)); err != nil {

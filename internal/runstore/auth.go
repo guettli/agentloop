@@ -66,6 +66,9 @@ type PodCaller struct {
 	// running.
 	RunTS   string
 	Session string
+	// RepoURL is the forge repo the Pod was dispatched for (a Pod
+	// annotation); empty for a Pod from an older leader.
+	RepoURL string
 	// Expires is when the token stops being valid. The verdict is never
 	// cached past it.
 	Expires time.Time

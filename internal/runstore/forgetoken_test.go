@@ -3,6 +3,8 @@ package runstore
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +19,7 @@ func forgeTokenServer(t *testing.T, fn ForgeTokenFunc) func(token string) runsto
 		if token != testPodToken {
 			return PodCaller{}, Rejected("unknown token")
 		}
-		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7}, nil
+		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7, RepoURL: "https://github.com/o/demo"}, nil
 	}
 	opts := []ServerOption{WithPodAuthenticator(podAuth)}
 	if fn != nil {
@@ -30,17 +32,17 @@ func forgeTokenServer(t *testing.T, fn ForgeTokenFunc) func(token string) runsto
 // The leader mints for the caller's own loop; the request cannot name another.
 func TestGetForgeTokenUsesCallersLoop(t *testing.T) {
 	exp := time.Unix(1_900_000_000, 0)
-	var asked string
-	dial := forgeTokenServer(t, func(_ context.Context, loop string) (string, time.Time, error) {
-		asked = loop
+	var asked PodCaller
+	dial := forgeTokenServer(t, func(_ context.Context, c PodCaller) (string, time.Time, error) {
+		asked = c
 		return "ghs_x", exp, nil
 	})
 	got, err := dial(testPodToken).GetForgeToken(context.Background(), &runstorepb.GetForgeTokenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if asked != "demo" || got.GetToken() != "ghs_x" || got.GetExpiresUnix() != exp.Unix() {
-		t.Fatalf("asked %q, got %v", asked, got)
+	if asked.Loop != "demo" || asked.RepoURL != "https://github.com/o/demo" || got.GetToken() != "ghs_x" || got.GetExpiresUnix() != exp.Unix() {
+		t.Fatalf("asked %+v, got %v", asked, got)
 	}
 }
 
@@ -50,16 +52,29 @@ func TestGetForgeTokenNotConfigured(t *testing.T) {
 	wantCode(t, "not configured", err, codes.FailedPrecondition)
 }
 
-func TestGetForgeTokenMintError(t *testing.T) {
-	dial := forgeTokenServer(t, func(context.Context, string) (string, time.Time, error) {
-		return "", time.Time{}, errors.New("not installed")
-	})
-	_, err := dial(testPodToken).GetForgeToken(context.Background(), &runstorepb.GetForgeTokenRequest{})
-	wantCode(t, "mint error", err, codes.Unavailable)
+// A retryable failure is UNAVAILABLE, a refusal FAILED_PRECONDITION; the
+// worker gets neither error's text (it stays in the leader log).
+func TestGetForgeTokenErrors(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		code codes.Code
+	}{
+		{errors.New("github 502 secret-detail"), codes.Unavailable},
+		{fmt.Errorf("%w: not installed secret-detail", ErrForgeTokenRefused), codes.FailedPrecondition},
+	} {
+		dial := forgeTokenServer(t, func(context.Context, PodCaller) (string, time.Time, error) {
+			return "", time.Time{}, c.err
+		})
+		_, err := dial(testPodToken).GetForgeToken(context.Background(), &runstorepb.GetForgeTokenRequest{})
+		wantCode(t, c.err.Error(), err, c.code)
+		if strings.Contains(err.Error(), "secret-detail") {
+			t.Errorf("worker sees the leader's error text: %v", err)
+		}
+	}
 }
 
 func TestGetForgeTokenNeedsPod(t *testing.T) {
-	dial := forgeTokenServer(t, func(context.Context, string) (string, time.Time, error) {
+	dial := forgeTokenServer(t, func(context.Context, PodCaller) (string, time.Time, error) {
 		t.Error("minted for an unknown caller")
 		return "", time.Time{}, nil
 	})
@@ -67,7 +82,7 @@ func TestGetForgeTokenNeedsPod(t *testing.T) {
 	wantCode(t, "unknown token", err, codes.Unauthenticated)
 
 	// A server without auth has no caller identity, so it must not mint.
-	_, noAuthDial := serveTest(t, WithoutAuth(), WithForgeTokens(func(context.Context, string) (string, time.Time, error) {
+	_, noAuthDial := serveTest(t, WithoutAuth(), WithForgeTokens(func(context.Context, PodCaller) (string, time.Time, error) {
 		t.Error("minted without a caller")
 		return "", time.Time{}, nil
 	}))

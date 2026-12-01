@@ -64,6 +64,10 @@ const refreshBefore = 10 * time.Minute
 // ErrNotInstalled means the App has no installation that covers the repo.
 var ErrNotInstalled = errors.New("ghapp: the GitHub App is not installed on this repository")
 
+// ErrWiderGrant means GitHub answered with a token that covers more than the
+// one repository or more than WorkerPermissions; it is refused.
+var ErrWiderGrant = errors.New("ghapp: token grants more than requested")
+
 // Token is an installation access token. Its String, GoString and LogValue
 // hide the secret, so printing or logging a Token never leaks it; use Value
 // explicitly where the secret is needed.
@@ -251,12 +255,12 @@ func (m *Minter) fetch(ctx context.Context, owner, repo string) (Token, error) {
 // point of this package, so it is checked rather than assumed.
 func checkGrant(t Token, owner, repo string) error {
 	if len(t.Repositories) != 1 || !strings.EqualFold(t.Repositories[0], owner+"/"+repo) {
-		return fmt.Errorf("ghapp: token for %s/%s covers repositories %v, want exactly that one", owner, repo, t.Repositories)
+		return fmt.Errorf("%w: token for %s/%s covers repositories %v, want exactly that one", ErrWiderGrant, owner, repo, t.Repositories)
 	}
 	for perm, level := range t.Permissions {
 		want, ok := WorkerPermissions[perm]
 		if !ok || (level == "write" && want != "write") {
-			return fmt.Errorf("ghapp: token for %s/%s grants %s: %s, beyond the worker permissions", owner, repo, perm, level)
+			return fmt.Errorf("%w: token for %s/%s grants %s: %s, beyond the worker permissions", ErrWiderGrant, owner, repo, perm, level)
 		}
 	}
 	return nil
