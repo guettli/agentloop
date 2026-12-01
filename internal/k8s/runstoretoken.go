@@ -110,10 +110,11 @@ func injectRunStoreToken(spec PodSpec, image string, expirationSecs int64) error
 	return nil
 }
 
-// shareLeaderForgeToken gives clone-repo what it needs to fetch its forge
-// token from the leader when the worker does (#1623): the RunStore token
-// mount and the env naming the endpoint, the token file and the mode. Without
-// that mode it changes nothing.
+// shareLeaderForgeToken gives every other init container (clone-repo, the
+// template's doctor) what it needs to fetch its forge token from the leader
+// when the worker does (#1623): the RunStore token mount and the env naming
+// the endpoint, the token file and the mode. runstore-token runs first, so
+// the token exists by then. Without that mode it changes nothing.
 func shareLeaderForgeToken(spec PodSpec, worker map[string]any) {
 	workerEnv, _ := worker["env"].([]any)
 	var share []any
@@ -134,11 +135,14 @@ func shareLeaderForgeToken(spec PodSpec, worker map[string]any) {
 	inits, _ := spec["initContainers"].([]any)
 	for i, raw := range inits {
 		ic, _ := raw.(map[string]any)
-		if ic == nil || ic["name"] != "clone-repo" {
+		if ic == nil || ic["name"] == "runstore-token" {
 			continue
 		}
 		env, _ := ic["env"].([]any)
-		ic["env"] = append(env, share...)
+		for _, e := range share {
+			env = append(env, maps.Clone(e.(map[string]any)))
+		}
+		ic["env"] = env
 		mounts, _ := ic["volumeMounts"].([]any)
 		ic["volumeMounts"] = append(mounts, map[string]any{"name": runStoreTokenVolume, "mountPath": runStoreTokenDir, "readOnly": true})
 		inits[i] = ic

@@ -41,17 +41,14 @@ func FetchForgeToken(ctx context.Context) (string, error) {
 	if endpoint == "" || tokenFile == "" {
 		return "", fmt.Errorf("runstore: %s and %s must be set to get a forge token from the leader", EndpointEnv, TokenFileEnv)
 	}
-	rs, err := New(Config{Endpoint: endpoint, TokenFile: tokenFile})
+	conn, err := dial(Config{Endpoint: endpoint, TokenFile: tokenFile})
 	if err != nil {
 		return "", err
 	}
-	g, ok := rs.(*grpcClient)
-	if !ok {
-		return "", errors.New("runstore: the RunStore client cannot fetch forge tokens")
-	}
+	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithTimeout(ctx, forgeTokenTimeout)
 	defer cancel()
-	t, err := g.c.GetForgeToken(ctx, &runstorepb.GetForgeTokenRequest{})
+	t, err := runstorepb.NewRunStoreClient(conn).GetForgeToken(ctx, &runstorepb.GetForgeTokenRequest{})
 	if err != nil {
 		return "", fmt.Errorf("runstore: forge token from the leader: %w", err)
 	}

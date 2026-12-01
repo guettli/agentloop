@@ -168,9 +168,30 @@
             "command": [
               "/bin/true"
             ],
+            "env": [
+              {
+                "name": "RUNSTORE_ENDPOINT",
+                "value": "agentloop-runstore.agentloop.svc:9090"
+              },
+              {
+                "name": "RUNSTORE_TOKEN_FILE",
+                "value": "/run/agentloop/runstore/token"
+              },
+              {
+                "name": "AGENTLOOP_FORGE_TOKEN_FROM_LEADER",
+                "value": "1"
+              }
+            ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
             "name": "prep",
-            "terminationMessagePolicy": "FallbackToLogsOnError"
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token",
+                "readOnly": true
+              }
+            ]
           },
           {
             "command": [

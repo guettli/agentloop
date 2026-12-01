@@ -77,6 +77,15 @@ const retryServiceConfig = `{
 // client. The caller owns the returned store for the process lifetime (the grpc
 // client's connection closes on exit).
 func New(cfg Config) (RunStore, error) {
+	conn, err := dial(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewGRPCClient(conn), nil
+}
+
+// dial opens the gRPC connection New uses; the caller owns and closes it.
+func dial(cfg Config) (*grpc.ClientConn, error) {
 	if cfg.Endpoint == "" {
 		return nil, fmt.Errorf("runstore: an endpoint is required")
 	}
@@ -128,7 +137,7 @@ func New(cfg Config) (RunStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runstore: dial %q: %w", cfg.Endpoint, err)
 	}
-	return NewGRPCClient(conn), nil
+	return conn, nil
 }
 
 // NewGRPCClient wraps an existing gRPC connection as a RunStore. It is the seam

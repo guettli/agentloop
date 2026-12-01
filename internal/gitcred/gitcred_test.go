@@ -258,3 +258,19 @@ func TestRunWithLookup(t *testing.T) {
 		t.Fatalf("err = %v, out = %q; want the error and no credentials", err, out.String())
 	}
 }
+
+// In leader mode env tokens are not used: github.com asks the leader (here
+// unreachable, so the helper fails), other hosts get nothing.
+func TestRunLeaderMode(t *testing.T) {
+	t.Setenv("AGENTLOOP_FORGE_TOKEN_FROM_LEADER", "1")
+	t.Setenv("GITHUB_TOKEN", "ghp_env")
+	t.Setenv("GITLAB_TOKEN", "glpat_env")
+	t.Setenv("RUNSTORE_ENDPOINT", "")
+	var out bytes.Buffer
+	if err := Run("get", strings.NewReader("protocol=https\nhost=github.com\n\n"), &out); err == nil || out.Len() != 0 {
+		t.Fatalf("github.com: err = %v, out = %q; want a leader error and no env token", err, out.String())
+	}
+	if err := Run("get", strings.NewReader("protocol=https\nhost=gitlab.com\n\n"), &out); err != nil || out.Len() != 0 {
+		t.Fatalf("gitlab.com: err = %v, out = %q; want nothing", err, out.String())
+	}
+}

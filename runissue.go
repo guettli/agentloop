@@ -162,25 +162,28 @@ func newRunIssueCmd() *cobra.Command {
 			// gate before pushing (issue #1216). Best-effort: a repo without the
 			// script, or a flaky install, is a logged no-op — never a preflight
 			// failure.
-			ensureDevEnv(cmd.Context(), cloneDir)
-			if err := workerPreflight(cmd.Context(), cloneDir, preflightCmds); err != nil {
-				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-				}
-				os.Exit(preflightExitCode)
-			}
-			// Forge token from the leader (#1623): git asks for it per push via
-			// the credential helper; gh gets it per call through a wrapper.
-			// Any shared token in the environment is dropped, so the agent
-			// never sees one.
+			// Forge token from the leader (#1623): git asks for it per operation
+			// via the credential helper, gh per call through a wrapper; the
+			// worker must hold no shared token. Before ensure-env.sh, which
+			// gets one token in its own env only.
+			var leaderToken leaderForgeToken
 			if runstore.ForgeTokenFromLeader() {
-				if err := useLeaderForgeToken(); err != nil {
+				var err error
+				leaderToken, err = useLeaderForgeToken()
+				if err != nil {
 					err = fmt.Errorf("run-issue: %w", err)
 					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 					}
 					return err
 				}
+			}
+			ensureDevEnv(cmd.Context(), cloneDir, leaderToken.setupEnv())
+			if err := workerPreflight(cmd.Context(), cloneDir, preflightCmds); err != nil {
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+				}
+				os.Exit(preflightExitCode)
 			}
 			// Resolve the acpx-config and the prompt file acpx opens with --file.
 			// The PV-free worker carries no shared volume, so both arrive from the
@@ -212,6 +215,12 @@ func newRunIssueCmd() *cobra.Command {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
 				return err
+			}
+			// An acpx-config PATH would replace ours and drop the gh wrapper.
+			if acpxConfig != nil && runstore.ForgeTokenFromLeader() {
+				if p, ok := acpxConfig.Env["PATH"]; ok {
+					acpxConfig.Env["PATH"] = leaderToken.agentPath(p)
+				}
 			}
 			spec := agent.StartSpec{
 				Config:     acpxConfig,
@@ -419,13 +428,14 @@ func logPeakRSS() {
 // (issue #1216). It is best-effort and never returns an error: the script is
 // itself non-fatal, a repo without it is a no-op, and a flaky install must not
 // fail the run — CI is the backstop.
-func ensureDevEnv(ctx context.Context, cloneDir string) {
+func ensureDevEnv(ctx context.Context, cloneDir string, extraEnv []string) {
 	script := filepath.Join(cloneDir, "scripts", "ensure-env.sh")
 	if _, err := os.Stat(script); err != nil {
 		return // repo without the bootstrap script; nothing to do
 	}
 	c := exec.CommandContext(ctx, script)
 	c.Dir = cloneDir
+	c.Env = append(os.Environ(), extraEnv...)
 	if out, err := c.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "run-issue: ensure-env.sh failed (continuing; CI is the backstop): %v\n%s\n", err, out)
 	}
