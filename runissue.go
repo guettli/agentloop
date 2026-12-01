@@ -218,6 +218,13 @@ func newRunIssueCmd() *cobra.Command {
 			}
 			// An acpx-config PATH would replace ours and drop the gh wrapper.
 			if acpxConfig != nil && runstore.ForgeTokenFromLeader() {
+				if err := checkNoForgeTokenEnv(acpxConfig.Env); err != nil {
+					err = fmt.Errorf("run-issue: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
+				}
 				if p, ok := acpxConfig.Env["PATH"]; ok {
 					acpxConfig.Env["PATH"] = leaderToken.agentPath(p)
 				}

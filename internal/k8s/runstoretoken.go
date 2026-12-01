@@ -110,8 +110,13 @@ func injectRunStoreToken(spec PodSpec, image string, expirationSecs int64) error
 	return nil
 }
 
-// shareLeaderForgeToken gives every other init container (clone-repo, the
-// template's doctor) what it needs to fetch its forge token from the leader
+// leaderTokenInits are the init containers that run agentloop's own git
+// credential helper and so need the leader's forge token: agentloop's
+// clone-repo and the Job template's doctor. Other init containers (the
+// operator's, third-party images) do not get the RunStore token.
+var leaderTokenInits = map[string]bool{"clone-repo": true, "doctor": true}
+
+// shareLeaderForgeToken gives the leaderTokenInits what it needs to fetch its forge token from the leader
 // when the worker does (#1623): the RunStore token mount and the env naming
 // the endpoint, the token file and the mode. runstore-token runs first, so
 // the token exists by then. Without that mode it changes nothing.
@@ -135,7 +140,7 @@ func shareLeaderForgeToken(spec PodSpec, worker map[string]any) {
 	inits, _ := spec["initContainers"].([]any)
 	for i, raw := range inits {
 		ic, _ := raw.(map[string]any)
-		if ic == nil || ic["name"] == "runstore-token" {
+		if ic == nil || !leaderTokenInits[fmt.Sprint(ic["name"])] {
 			continue
 		}
 		env, _ := ic["env"].([]any)

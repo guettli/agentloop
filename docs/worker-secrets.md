@@ -139,7 +139,7 @@ With the App configured, every worker gets
   RunStore token mount and env, so it fetches its token the same way. The
   `runstore-token` init container now runs first.
 
-- **Other init containers** (`clone-repo`, the template's `doctor`) get
+- **The `clone-repo` and `doctor` init containers** (and no others) get
   the same RunStore token mount and env, so their credential check uses
   the leader too. The `runstore-token` init container runs first.
 - **ensure-env.sh** gets one token, as `GITHUB_TOKEN` and

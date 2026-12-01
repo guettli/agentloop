@@ -56,8 +56,9 @@ func TestInstallGHWrapper(t *testing.T) {
 }
 
 func TestForgeTokenEnvSet(t *testing.T) {
-	got := forgeTokenEnvSet([]string{"PATH=/bin", "GH_TOKEN=x", "GITHUB_TOKEN=", "FORGE_TOKEN=y", "GITLAB_TOKEN=z", "HOME=/h"})
-	if want := []string{"FORGE_TOKEN", "GH_TOKEN", "GITLAB_TOKEN"}; !reflect.DeepEqual(got, want) {
+	// Other forges' tokens may stay: their loops still use them.
+	got := forgeTokenEnvSet([]string{"PATH=/bin", "GH_TOKEN=x", "GITHUB_TOKEN=", "FORGE_TOKEN=y", "GITLAB_TOKEN=z", "GITEA_TOKEN=w", "HOME=/h"})
+	if want := []string{"FORGE_TOKEN", "GH_TOKEN"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
@@ -67,6 +68,16 @@ func TestUseLeaderForgeTokenRefusesLeftoverToken(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "ghp_shared")
 	_, err := useLeaderForgeToken()
 	if err == nil || !strings.Contains(err.Error(), "GITHUB_TOKEN is still set") || strings.Contains(err.Error(), "ghp_shared") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCheckNoForgeTokenEnv(t *testing.T) {
+	if err := checkNoForgeTokenEnv(map[string]string{"PATH": "/bin", "GITLAB_TOKEN": "z"}); err != nil {
+		t.Fatal(err)
+	}
+	err := checkNoForgeTokenEnv(map[string]string{"GH_TOKEN": "ghp_secret"})
+	if err == nil || !strings.Contains(err.Error(), "GH_TOKEN") || strings.Contains(err.Error(), "ghp_secret") {
 		t.Fatalf("err = %v", err)
 	}
 }

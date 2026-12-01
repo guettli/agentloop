@@ -6,12 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/auth"
+	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
@@ -75,18 +77,35 @@ func useLeaderForgeToken() (leaderForgeToken, error) {
 	return leaderForgeToken{token: token, wrapperDir: dir}, nil
 }
 
-// forgeTokenEnvSet returns the sorted names of non-empty forge-token
-// variables in env.
+// forgeTokenEnvSet returns the sorted names of non-empty variables in env
+// that would give a github.com token (GITHUB_TOKEN, GH_TOKEN, FORGE_TOKEN).
+// Tokens for other forges may stay: loops on those forges still need them in
+// the shared template.
 func forgeTokenEnvSet(env []string) []string {
+	github := auth.TokenEnvNamesFor(gitcred.LeaderForgeHost)
 	var names []string
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
-		if v != "" && auth.IsTokenEnvName(k) {
+		if v != "" && slices.Contains(github, k) {
 			names = append(names, k)
 		}
 	}
 	sort.Strings(names)
 	return names
+}
+
+// checkNoForgeTokenEnv fails when env (an acpx-config Env overlay) would hand
+// the agent a github.com token anyway.
+func checkNoForgeTokenEnv(env map[string]string) error {
+	kv := make([]string, 0, len(env))
+	for k, v := range env {
+		kv = append(kv, k+"="+v)
+	}
+	if left := forgeTokenEnvSet(kv); len(left) > 0 {
+		return fmt.Errorf("the forge token comes from the leader (%s=1), but the acpx-config env sets %s; remove it",
+			runstore.ForgeTokenFromLeaderEnv, strings.Join(left, ", "))
+	}
+	return nil
 }
 
 // setupEnv is the env for a setup script (ensure-env.sh): the token under the
