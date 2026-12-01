@@ -15,7 +15,7 @@ step in `ci.yml`.
 2. Install the Dagger CLI:
 
    ```sh
-   ver=$(sed -n 's/^  DAGGER_VERSION: "\(.*\)"/\1/p' .github/workflows/dagger.yml)
+   ver=$(sed -n 's/^ *DAGGER_VERSION: "\(.*\)"/\1/p' .github/workflows/dagger.yml)
    curl -fsSL https://dl.dagger.io/dagger/install.sh |
      DAGGER_VERSION="$ver" BIN_DIR=/usr/local/bin sh
    ```
@@ -47,7 +47,7 @@ So when `dagger check` fails against a shared engine for no apparent reason,
 read the `connected` line in the log first:
 
 ```
-INF connected name=dagger-engine-… client-version=v1.0.0-beta.27 server-version=v0.21.11
+INF connected client-version=v1.0.0-beta.27 server-version=v0.21.11
 ```
 
 If those two versions differ, that is the bug, whatever the later error says.
