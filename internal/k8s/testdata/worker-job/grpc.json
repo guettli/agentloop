@@ -18,6 +18,7 @@
     "template": {
       "metadata": {
         "annotations": {
+          "agentloop.io/repo-url": "https://forge.example/acme/acme.git",
           "agentloop.io/run-ts": "20260101T000000Z",
           "agentloop.io/session": "agentloop-acme-issue-42-code"
         },

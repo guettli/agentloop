@@ -42,6 +42,7 @@ const (
 	RunStore_GetSessionSnapshot_FullMethodName = "/agentloop.runstore.v1.RunStore/GetSessionSnapshot"
 	RunStore_PutCredential_FullMethodName      = "/agentloop.runstore.v1.RunStore/PutCredential"
 	RunStore_GetCredential_FullMethodName      = "/agentloop.runstore.v1.RunStore/GetCredential"
+	RunStore_GetForgeToken_FullMethodName      = "/agentloop.runstore.v1.RunStore/GetForgeToken"
 )
 
 // RunStoreClient is the client API for RunStore service.
@@ -65,6 +66,9 @@ type RunStoreClient interface {
 	// before acpx and pushes the CLI-refreshed copy back after.
 	PutCredential(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[CredentialChunk, Ack], error)
 	GetCredential(ctx context.Context, in *GetCredentialRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CredentialChunk], error)
+	// Per-repo forge token for the calling worker's own loop (issue #1623).
+	// FAILED_PRECONDITION when the leader has no GitHub App configured.
+	GetForgeToken(ctx context.Context, in *GetForgeTokenRequest, opts ...grpc.CallOption) (*ForgeToken, error)
 }
 
 type runStoreClient struct {
@@ -215,6 +219,16 @@ func (c *runStoreClient) GetCredential(ctx context.Context, in *GetCredentialReq
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RunStore_GetCredentialClient = grpc.ServerStreamingClient[CredentialChunk]
 
+func (c *runStoreClient) GetForgeToken(ctx context.Context, in *GetForgeTokenRequest, opts ...grpc.CallOption) (*ForgeToken, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ForgeToken)
+	err := c.cc.Invoke(ctx, RunStore_GetForgeToken_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RunStoreServer is the server API for RunStore service.
 // All implementations must embed UnimplementedRunStoreServer
 // for forward compatibility.
@@ -236,6 +250,9 @@ type RunStoreServer interface {
 	// before acpx and pushes the CLI-refreshed copy back after.
 	PutCredential(grpc.ClientStreamingServer[CredentialChunk, Ack]) error
 	GetCredential(*GetCredentialRequest, grpc.ServerStreamingServer[CredentialChunk]) error
+	// Per-repo forge token for the calling worker's own loop (issue #1623).
+	// FAILED_PRECONDITION when the leader has no GitHub App configured.
+	GetForgeToken(context.Context, *GetForgeTokenRequest) (*ForgeToken, error)
 	mustEmbedUnimplementedRunStoreServer()
 }
 
@@ -278,6 +295,9 @@ func (UnimplementedRunStoreServer) PutCredential(grpc.ClientStreamingServer[Cred
 }
 func (UnimplementedRunStoreServer) GetCredential(*GetCredentialRequest, grpc.ServerStreamingServer[CredentialChunk]) error {
 	return status.Error(codes.Unimplemented, "method GetCredential not implemented")
+}
+func (UnimplementedRunStoreServer) GetForgeToken(context.Context, *GetForgeTokenRequest) (*ForgeToken, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetForgeToken not implemented")
 }
 func (UnimplementedRunStoreServer) mustEmbedUnimplementedRunStoreServer() {}
 func (UnimplementedRunStoreServer) testEmbeddedByValue()                  {}
@@ -440,6 +460,24 @@ func _RunStore_GetCredential_Handler(srv interface{}, stream grpc.ServerStream) 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RunStore_GetCredentialServer = grpc.ServerStreamingServer[CredentialChunk]
 
+func _RunStore_GetForgeToken_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetForgeTokenRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RunStoreServer).GetForgeToken(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RunStore_GetForgeToken_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RunStoreServer).GetForgeToken(ctx, req.(*GetForgeTokenRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RunStore_ServiceDesc is the grpc.ServiceDesc for RunStore service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -466,6 +504,10 @@ var RunStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetOutput",
 			Handler:    _RunStore_GetOutput_Handler,
+		},
+		{
+			MethodName: "GetForgeToken",
+			Handler:    _RunStore_GetForgeToken_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

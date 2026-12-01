@@ -69,6 +69,7 @@ func workerPod() Pod {
 		Annotations: map[string]string{
 			workerRunAnnotation:     "20261121T000000Z",
 			workerSessionAnnotation: "agentloop-demo-issue-7-code",
+			workerRepoAnnotation:    "https://github.com/o/demo",
 		},
 	}}
 }
@@ -79,7 +80,7 @@ func TestReviewWorkerToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReviewWorkerToken: %v", err)
 	}
-	if run != (WorkerRun{Pod: "agentloop-demo-issue-7-run-x", Loop: "demo", Issue: 7, RunTS: "20261121T000000Z", Session: "agentloop-demo-issue-7-code"}) {
+	if run != (WorkerRun{Pod: "agentloop-demo-issue-7-run-x", Loop: "demo", Issue: 7, RunTS: "20261121T000000Z", Session: "agentloop-demo-issue-7-code", RepoURL: "https://github.com/o/demo"}) {
 		t.Errorf("run = %+v", run)
 	}
 	if sent.Spec.Token != "tok" || len(sent.Spec.Audiences) != 1 || sent.Spec.Audiences[0] != RunStoreAudience {

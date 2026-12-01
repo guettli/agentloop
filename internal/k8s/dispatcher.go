@@ -303,6 +303,9 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		if err != nil {
 			return lock.Info{}, err
 		}
+		if d.GRPC.RepoURL != "" {
+			annotations[workerRepoAnnotation] = d.GRPC.RepoURL
+		}
 	}
 
 	// Stage the loop's acpx-config next to the rendered prompt on the shared

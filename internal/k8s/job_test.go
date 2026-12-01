@@ -794,6 +794,10 @@ func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
+	// The Pod is bound to its repo, which GetForgeToken checks (#1623).
+	if got := lastJob.Spec.Template.Metadata.Annotations[workerRepoAnnotation]; got != "https://forge/acme.git" {
+		t.Errorf("repo annotation = %q", got)
+	}
 	grace, ok := lastJob.Spec.Template.Spec["terminationGracePeriodSeconds"]
 	if !ok {
 		t.Fatal("terminationGracePeriodSeconds was not set on a grpc worker Pod")

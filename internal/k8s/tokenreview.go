@@ -34,8 +34,12 @@ const (
 	// labels: a session name can exceed a label value's 63 characters.
 	workerRunAnnotation     = "agentloop.io/run-ts"
 	workerSessionAnnotation = "agentloop.io/session"
-	podNameExtra            = "authentication.kubernetes.io/pod-name"
-	podUIDExtra             = "authentication.kubernetes.io/pod-uid"
+	// The forge repo the Pod was dispatched for. GetForgeToken mints only
+	// when it still matches the loop's configured repo (#1623), so editing
+	// or re-creating a loop never hands a running Pod another repo's token.
+	workerRepoAnnotation = "agentloop.io/repo-url"
+	podNameExtra         = "authentication.kubernetes.io/pod-name"
+	podUIDExtra          = "authentication.kubernetes.io/pod-uid"
 )
 
 // tokenReview is the minimal authentication.k8s.io/v1 TokenReview shape.
@@ -70,6 +74,9 @@ type WorkerRun struct {
 	// recorded them (see runstore.PodCaller).
 	RunTS   string
 	Session string
+	// RepoURL is the repo the Pod was dispatched for; empty for a Pod from
+	// an older leader.
+	RepoURL string
 }
 
 // ReviewWorkerToken verifies a worker's RunStore token with a TokenReview and
@@ -172,7 +179,8 @@ func workerRunFromMeta(podName string, meta ObjectMeta) (WorkerRun, error) {
 		return WorkerRun{}, runstore.Rejected("k8s: Pod %s has no valid %s label: %q", podName, workerIssueLabel, labels[workerIssueLabel])
 	}
 	run := WorkerRun{Pod: podName, Loop: loop, Issue: issue,
-		RunTS: meta.Annotations[workerRunAnnotation], Session: meta.Annotations[workerSessionAnnotation]}
+		RunTS: meta.Annotations[workerRunAnnotation], Session: meta.Annotations[workerSessionAnnotation],
+		RepoURL: meta.Annotations[workerRepoAnnotation]}
 	if run.RunTS == "" && run.Session == "" {
 		slog.Warn("worker Pod has no run binding; limiting it to its loop and issue only (dispatched by an older leader)",
 			"component", "k8s", "pod", podName)

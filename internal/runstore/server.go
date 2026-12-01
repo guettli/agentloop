@@ -59,6 +59,10 @@ type Server struct {
 	// uses the daemon's model proxy (#1585), so none needs the leader's
 	// subscription credential, and none may read it.
 	noCredentialRPCs bool
+
+	// forgeTokens mints per-repo forge tokens for GetForgeToken; nil means
+	// not configured.
+	forgeTokens ForgeTokenFunc
 }
 
 // NewServer returns a RunStore server whose per-run files live under
@@ -81,6 +85,22 @@ type ServerOption func(*Server)
 // proxy (--model-proxy-worker-url, #1585).
 func WithCredentialRPCs(on bool) ServerOption {
 	return func(s *Server) { s.noCredentialRPCs = !on }
+}
+
+// ForgeTokenFunc returns a short-lived forge token for exactly the repository
+// the calling Pod runs on, and when it expires. An error wrapping
+// ErrForgeTokenRefused is permanent for this Pod (not installed, repo
+// changed, not GitHub); any other error is worth a retry. Error text stays
+// in the leader's log; the worker only gets a fixed message.
+type ForgeTokenFunc func(ctx context.Context, caller PodCaller) (token string, expires time.Time, err error)
+
+// ErrForgeTokenRefused marks a forge token request that retrying cannot fix.
+var ErrForgeTokenRefused = errors.New("runstore: forge token refused")
+
+// WithForgeTokens serves GetForgeToken with fn (issue #1623). Without it the
+// RPC answers FAILED_PRECONDITION, and workers use their own forge token.
+func WithForgeTokens(fn ForgeTokenFunc) ServerOption {
+	return func(s *Server) { s.forgeTokens = fn }
 }
 
 // WithStore replaces the plain FS the server delegates the per-run files to,
@@ -609,6 +629,28 @@ func (s *Server) GetCredential(_ *runstorepb.GetCredentialRequest, stream grpc.S
 		data = data[n:]
 	}
 	return nil
+}
+
+// GetForgeToken returns a forge token for the calling worker Pod's own loop.
+// The request names no repository on purpose: the loop comes from the Pod's
+// authenticated identity, so a worker cannot obtain a token for another repo.
+func (s *Server) GetForgeToken(ctx context.Context, _ *runstorepb.GetForgeTokenRequest) (*runstorepb.ForgeToken, error) {
+	if s.forgeTokens == nil {
+		return nil, status.Error(codes.FailedPrecondition, "runstore: the leader has no per-repo forge tokens configured")
+	}
+	c, ok := podCallerFrom(ctx)
+	if !ok {
+		return nil, status.Error(codes.PermissionDenied, "runstore: GetForgeToken needs an authenticated worker Pod")
+	}
+	token, expires, err := s.forgeTokens(ctx, c)
+	if err != nil {
+		slog.WarnContext(ctx, "forge token for worker failed", "component", "runstore", "loop", c.Loop, "pod", c.Pod, "err", err)
+		if errors.Is(err, ErrForgeTokenRefused) {
+			return nil, status.Errorf(codes.FailedPrecondition, "runstore: the leader refuses a forge token for loop %q; see the leader log", c.Loop)
+		}
+		return nil, status.Errorf(codes.Unavailable, "runstore: no forge token for loop %q right now; see the leader log", c.Loop)
+	}
+	return &runstorepb.ForgeToken{Token: token, ExpiresUnix: expires.Unix()}, nil
 }
 
 // credentialRecvReader adapts the server's CredentialChunk client-stream into an
