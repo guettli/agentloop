@@ -125,6 +125,7 @@ func newRootCmd() *cobra.Command {
 		newServeCmd(),
 		newPasskeyCmd(),
 		newGitCredentialCmd(),
+		newGitHubAppCmd(),
 		newDaemonCmd(),
 		newVersionCmd(),
 		newRunIssueCmd(),

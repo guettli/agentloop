@@ -86,6 +86,38 @@ family removes that gap entirely (issue #1185).
 > (see [dev-environment.md](dev-environment.md)), but it is why the WARN names
 > each dropped mount: otherwise it surfaces later as a mysteriously missing tool.
 
+## Forge token: per-run GitHub App tokens (in progress, #1623)
+
+Today every worker gets the same forge token (`GITHUB_TOKEN` from the
+`agentloop-github-token` Secret). If an agent is tricked by text it reads,
+that token is the blast radius: every repo the bot account can push to.
+
+The replacement is a GitHub App. The leader mints an installation token
+for **one** repo, the one the run belongs to, with only these permissions:
+`contents`, `pull_requests` and `issues` write; `checks`, `actions` and
+`metadata` read. There are no `workflows` or `packages` permissions, so
+an agent cannot change CI or push images. Tokens live one hour.
+
+Configure the App for the leader with:
+
+| Env | Meaning |
+|---|---|
+| `AGENTLOOP_GITHUB_APP_ID` | the App ID |
+| `AGENTLOOP_GITHUB_APP_KEY_FILE` | path to the App's PEM private key, mounted from a Secret |
+
+Check the setup without starting anything. The command prints what the
+token grants, never the token:
+
+```sh
+agentloop github-app check --repo guettli/agentloop
+```
+
+The App must be installed on every repo it should serve.
+`github-app check` reports "not installed" otherwise.
+
+Status: the minting code and `github-app check` exist. Handing the token
+to workers (a new leader RPC and the git credential helper) comes next.
+
 ## Migration / breaking change
 
 The old `agentloop-*-secrets` name is **retired**. It injected the same Secret
