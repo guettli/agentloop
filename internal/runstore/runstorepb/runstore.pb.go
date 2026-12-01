@@ -430,6 +430,99 @@ func (*GetCredentialRequest) Descriptor() ([]byte, []int) {
 	return file_runstore_proto_rawDescGZIP(), []int{7}
 }
 
+// GetForgeTokenRequest is empty: the leader picks the repository from the
+// calling worker Pod's own loop, so a worker can never ask for another repo.
+type GetForgeTokenRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetForgeTokenRequest) Reset() {
+	*x = GetForgeTokenRequest{}
+	mi := &file_runstore_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetForgeTokenRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetForgeTokenRequest) ProtoMessage() {}
+
+func (x *GetForgeTokenRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_runstore_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetForgeTokenRequest.ProtoReflect.Descriptor instead.
+func (*GetForgeTokenRequest) Descriptor() ([]byte, []int) {
+	return file_runstore_proto_rawDescGZIP(), []int{8}
+}
+
+// ForgeToken is a short-lived forge token for exactly the caller's repository
+// (a GitHub App installation token, issue #1623).
+type ForgeToken struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Token string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	// expires_unix is when the token stops working, in Unix seconds.
+	ExpiresUnix   int64 `protobuf:"varint,2,opt,name=expires_unix,json=expiresUnix,proto3" json:"expires_unix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ForgeToken) Reset() {
+	*x = ForgeToken{}
+	mi := &file_runstore_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForgeToken) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForgeToken) ProtoMessage() {}
+
+func (x *ForgeToken) ProtoReflect() protoreflect.Message {
+	mi := &file_runstore_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForgeToken.ProtoReflect.Descriptor instead.
+func (*ForgeToken) Descriptor() ([]byte, []int) {
+	return file_runstore_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ForgeToken) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *ForgeToken) GetExpiresUnix() int64 {
+	if x != nil {
+		return x.ExpiresUnix
+	}
+	return 0
+}
+
 type Ack struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -438,7 +531,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_runstore_proto_msgTypes[8]
+	mi := &file_runstore_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -450,7 +543,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_runstore_proto_msgTypes[8]
+	mi := &file_runstore_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -463,7 +556,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_runstore_proto_rawDescGZIP(), []int{8}
+	return file_runstore_proto_rawDescGZIP(), []int{10}
 }
 
 var File_runstore_proto protoreflect.FileDescriptor
@@ -491,8 +584,13 @@ const file_runstore_proto_rawDesc = "" +
 	"\x04data\x18\x02 \x01(\fR\x04data\"%\n" +
 	"\x0fCredentialChunk\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\"\x16\n" +
-	"\x14GetCredentialRequest\"\x05\n" +
-	"\x03Ack2\xc8\a\n" +
+	"\x14GetCredentialRequest\"\x16\n" +
+	"\x14GetForgeTokenRequest\"E\n" +
+	"\n" +
+	"ForgeToken\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12!\n" +
+	"\fexpires_unix\x18\x02 \x01(\x03R\vexpiresUnix\"\x05\n" +
+	"\x03Ack2\xa9\b\n" +
 	"\bRunStore\x12Y\n" +
 	"\tPutPrompt\x12&.agentloop.runstore.v1.PutBytesRequest\x1a$.agentloop.runstore.v1.PutBytesReply\x12Y\n" +
 	"\tPutConfig\x12&.agentloop.runstore.v1.PutBytesRequest\x1a$.agentloop.runstore.v1.PutBytesReply\x12P\n" +
@@ -504,7 +602,8 @@ const file_runstore_proto_rawDesc = "" +
 	"\x12PutSessionSnapshot\x12$.agentloop.runstore.v1.SnapshotChunk\x1a\x1a.agentloop.runstore.v1.Ack(\x01\x12[\n" +
 	"\x12GetSessionSnapshot\x12\x1d.agentloop.runstore.v1.RunRef\x1a$.agentloop.runstore.v1.SnapshotChunk0\x01\x12U\n" +
 	"\rPutCredential\x12&.agentloop.runstore.v1.CredentialChunk\x1a\x1a.agentloop.runstore.v1.Ack(\x01\x12f\n" +
-	"\rGetCredential\x12+.agentloop.runstore.v1.GetCredentialRequest\x1a&.agentloop.runstore.v1.CredentialChunk0\x01B;Z9github.com/guettli/agentloop/internal/runstore/runstorepbb\x06proto3"
+	"\rGetCredential\x12+.agentloop.runstore.v1.GetCredentialRequest\x1a&.agentloop.runstore.v1.CredentialChunk0\x01\x12_\n" +
+	"\rGetForgeToken\x12+.agentloop.runstore.v1.GetForgeTokenRequest\x1a!.agentloop.runstore.v1.ForgeTokenB;Z9github.com/guettli/agentloop/internal/runstore/runstorepbb\x06proto3"
 
 var (
 	file_runstore_proto_rawDescOnce sync.Once
@@ -518,7 +617,7 @@ func file_runstore_proto_rawDescGZIP() []byte {
 	return file_runstore_proto_rawDescData
 }
 
-var file_runstore_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_runstore_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_runstore_proto_goTypes = []any{
 	(*RunRef)(nil),               // 0: agentloop.runstore.v1.RunRef
 	(*PutBytesRequest)(nil),      // 1: agentloop.runstore.v1.PutBytesRequest
@@ -528,7 +627,9 @@ var file_runstore_proto_goTypes = []any{
 	(*SnapshotChunk)(nil),        // 5: agentloop.runstore.v1.SnapshotChunk
 	(*CredentialChunk)(nil),      // 6: agentloop.runstore.v1.CredentialChunk
 	(*GetCredentialRequest)(nil), // 7: agentloop.runstore.v1.GetCredentialRequest
-	(*Ack)(nil),                  // 8: agentloop.runstore.v1.Ack
+	(*GetForgeTokenRequest)(nil), // 8: agentloop.runstore.v1.GetForgeTokenRequest
+	(*ForgeToken)(nil),           // 9: agentloop.runstore.v1.ForgeToken
+	(*Ack)(nil),                  // 10: agentloop.runstore.v1.Ack
 }
 var file_runstore_proto_depIdxs = []int32{
 	0,  // 0: agentloop.runstore.v1.PutBytesRequest.ref:type_name -> agentloop.runstore.v1.RunRef
@@ -545,19 +646,21 @@ var file_runstore_proto_depIdxs = []int32{
 	0,  // 11: agentloop.runstore.v1.RunStore.GetSessionSnapshot:input_type -> agentloop.runstore.v1.RunRef
 	6,  // 12: agentloop.runstore.v1.RunStore.PutCredential:input_type -> agentloop.runstore.v1.CredentialChunk
 	7,  // 13: agentloop.runstore.v1.RunStore.GetCredential:input_type -> agentloop.runstore.v1.GetCredentialRequest
-	2,  // 14: agentloop.runstore.v1.RunStore.PutPrompt:output_type -> agentloop.runstore.v1.PutBytesReply
-	2,  // 15: agentloop.runstore.v1.RunStore.PutConfig:output_type -> agentloop.runstore.v1.PutBytesReply
-	3,  // 16: agentloop.runstore.v1.RunStore.GetPrompt:output_type -> agentloop.runstore.v1.GetBytesReply
-	3,  // 17: agentloop.runstore.v1.RunStore.GetConfig:output_type -> agentloop.runstore.v1.GetBytesReply
-	8,  // 18: agentloop.runstore.v1.RunStore.PutOutput:output_type -> agentloop.runstore.v1.Ack
-	8,  // 19: agentloop.runstore.v1.RunStore.PutStderr:output_type -> agentloop.runstore.v1.Ack
-	3,  // 20: agentloop.runstore.v1.RunStore.GetOutput:output_type -> agentloop.runstore.v1.GetBytesReply
-	8,  // 21: agentloop.runstore.v1.RunStore.PutSessionSnapshot:output_type -> agentloop.runstore.v1.Ack
-	5,  // 22: agentloop.runstore.v1.RunStore.GetSessionSnapshot:output_type -> agentloop.runstore.v1.SnapshotChunk
-	8,  // 23: agentloop.runstore.v1.RunStore.PutCredential:output_type -> agentloop.runstore.v1.Ack
-	6,  // 24: agentloop.runstore.v1.RunStore.GetCredential:output_type -> agentloop.runstore.v1.CredentialChunk
-	14, // [14:25] is the sub-list for method output_type
-	3,  // [3:14] is the sub-list for method input_type
+	8,  // 14: agentloop.runstore.v1.RunStore.GetForgeToken:input_type -> agentloop.runstore.v1.GetForgeTokenRequest
+	2,  // 15: agentloop.runstore.v1.RunStore.PutPrompt:output_type -> agentloop.runstore.v1.PutBytesReply
+	2,  // 16: agentloop.runstore.v1.RunStore.PutConfig:output_type -> agentloop.runstore.v1.PutBytesReply
+	3,  // 17: agentloop.runstore.v1.RunStore.GetPrompt:output_type -> agentloop.runstore.v1.GetBytesReply
+	3,  // 18: agentloop.runstore.v1.RunStore.GetConfig:output_type -> agentloop.runstore.v1.GetBytesReply
+	10, // 19: agentloop.runstore.v1.RunStore.PutOutput:output_type -> agentloop.runstore.v1.Ack
+	10, // 20: agentloop.runstore.v1.RunStore.PutStderr:output_type -> agentloop.runstore.v1.Ack
+	3,  // 21: agentloop.runstore.v1.RunStore.GetOutput:output_type -> agentloop.runstore.v1.GetBytesReply
+	10, // 22: agentloop.runstore.v1.RunStore.PutSessionSnapshot:output_type -> agentloop.runstore.v1.Ack
+	5,  // 23: agentloop.runstore.v1.RunStore.GetSessionSnapshot:output_type -> agentloop.runstore.v1.SnapshotChunk
+	10, // 24: agentloop.runstore.v1.RunStore.PutCredential:output_type -> agentloop.runstore.v1.Ack
+	6,  // 25: agentloop.runstore.v1.RunStore.GetCredential:output_type -> agentloop.runstore.v1.CredentialChunk
+	9,  // 26: agentloop.runstore.v1.RunStore.GetForgeToken:output_type -> agentloop.runstore.v1.ForgeToken
+	15, // [15:27] is the sub-list for method output_type
+	3,  // [3:15] is the sub-list for method input_type
 	3,  // [3:3] is the sub-list for extension type_name
 	3,  // [3:3] is the sub-list for extension extendee
 	0,  // [0:3] is the sub-list for field type_name
@@ -574,7 +677,7 @@ func file_runstore_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_runstore_proto_rawDesc), len(file_runstore_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

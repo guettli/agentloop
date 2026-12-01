@@ -216,6 +216,12 @@ func newDaemonCmd() *cobra.Command {
 			// of on the next periodic tick (issue #1295). The callback runs on
 			// the gRPC handler goroutine, so it only records a hint and does a
 			// non-blocking tick enqueue — never blocking the worker's RPC.
+			// Per-repo GitHub App tokens for workers (issue #1623). nil when no
+			// App is configured; workers then keep their own forge token.
+			forgeTokens, err := newForgeTokenSourceFromEnv()
+			if err != nil {
+				return fmt.Errorf("daemon: GitHub App: %w", err)
+			}
 			if runstoreListener != nil {
 				credentialHome := os.Getenv("HOME")
 				onOutputClosed := func(ref runstore.RunRef) {
@@ -251,12 +257,18 @@ func newDaemonCmd() *cobra.Command {
 						return fmt.Errorf("daemon: %w", err)
 					}
 				}
+				serveOpts := []runstore.ServerOption{
+					runstore.WithCredentialRPCs(!modelProxy.forAllWorkers()),
+					runstore.WithStore(runStore),
+					runstore.WithOutputClosed(onOutputClosed),
+					runstore.WithPodAuthenticator(podAuth),
+				}
+				if forgeTokens != nil {
+					serveOpts = append(serveOpts, runstore.WithForgeTokens(forgeTokens.token))
+					slog.Info("runstore serves per-repo GitHub App tokens to workers")
+				}
 				go func() {
-					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
-						runstore.WithCredentialRPCs(!modelProxy.forAllWorkers()),
-						runstore.WithStore(runStore),
-						runstore.WithOutputClosed(onOutputClosed),
-						runstore.WithPodAuthenticator(podAuth)); serveErr != nil {
+					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome, serveOpts...); serveErr != nil {
 						slog.Error("runstore gRPC server stopped", "err", serveErr)
 					}
 				}()
@@ -410,6 +422,9 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("daemon: open --config-db %q: %w", dbPath, err)
 			}
 			defer func() { _ = repoStore.Close() }()
+			if forgeTokens != nil {
+				forgeTokens.setLoader(repoStore.LoadOne)
+			}
 			if err := reseedBuiltinPrompts(cmd.Context(), repoStore, "daemon"); err != nil {
 				return fmt.Errorf("daemon: reseed built-in prompts: %w", err)
 			}

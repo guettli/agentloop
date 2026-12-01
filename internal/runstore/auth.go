@@ -129,6 +129,7 @@ var podMethods = map[string]bool{
 	runstorepb.RunStore_GetSessionSnapshot_FullMethodName: true,
 	runstorepb.RunStore_GetCredential_FullMethodName:      true,
 	runstorepb.RunStore_PutCredential_FullMethodName:      true,
+	runstorepb.RunStore_GetForgeToken_FullMethodName:      true,
 }
 
 // caller is who an RPC comes from. pod is nil only on a server started
@@ -250,6 +251,8 @@ func authorize(c caller, method string, msg any) error {
 		ref = m.GetRef()
 	case *runstorepb.CredentialChunk, *runstorepb.GetCredentialRequest:
 		return nil // the credential is not keyed by a run
+	case *runstorepb.GetForgeTokenRequest:
+		return nil // names no repo: the handler uses the caller's own loop
 	default:
 		return status.Errorf(codes.PermissionDenied, "runstore: %s: unexpected message %T", method, msg)
 	}
@@ -294,6 +297,9 @@ func (a *authenticator) unary() grpc.UnaryServerInterceptor {
 		if err := authorize(c, info.FullMethod, req); err != nil {
 			return nil, err
 		}
+		if c.pod != nil {
+			ctx = context.WithValue(ctx, podCallerKey{}, *c.pod)
+		}
 		return handler(ctx, req)
 	}
 }
@@ -337,4 +343,14 @@ func (s *authorizedStream) RecvMsg(m any) error {
 // TokenReview and a Pod lookup.
 func CachePodAuthenticator(fn PodAuthenticator) PodAuthenticator {
 	return newAuthenticator(fn).podCaller
+}
+
+// podCallerKey carries the authenticated PodCaller into unary handlers.
+type podCallerKey struct{}
+
+// podCallerFrom returns the worker Pod that sent a unary RPC. ok is false on a
+// server started WithoutAuth, where there is no caller identity.
+func podCallerFrom(ctx context.Context) (PodCaller, bool) {
+	c, ok := ctx.Value(podCallerKey{}).(PodCaller)
+	return c, ok
 }

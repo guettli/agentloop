@@ -115,8 +115,15 @@ agentloop github-app check --repo guettli/agentloop
 The App must be installed on every repo it should serve.
 `github-app check` reports "not installed" otherwise.
 
-Status: the minting code and `github-app check` exist. Handing the token
-to workers (a new leader RPC and the git credential helper) comes next.
+With both env vars set, the leader serves the RunStore RPC
+`GetForgeToken`. The request names no repo: the leader takes the loop from
+the calling worker Pod's authenticated identity, so a worker can only ever
+get a token for its own repo. Setting only one of the two env vars is an
+error at start-up.
+
+Status: minting, `github-app check` and the leader RPC exist. Next, workers
+use it: the git credential helper and a `gh` wrapper fetch a token per
+call, and the shared `GITHUB_TOKEN` is removed from the worker template.
 
 ## Migration / breaking change
 
