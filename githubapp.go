@@ -67,6 +67,11 @@ func newGitHubAppCheckCmd() *cobra.Command {
 			for _, k := range keys {
 				_, _ = fmt.Fprintf(w, "permission %s: %s\n", k, t.Permissions[k])
 			}
+			// The token was only minted to look at it; do not leave it live.
+			if err := m.Revoke(cmd.Context(), t); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(w, "token revoked")
 			return nil
 		},
 	}

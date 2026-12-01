@@ -24,12 +24,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // DefaultBaseURL is the GitHub REST API root. GitHub Enterprise Server uses
@@ -50,14 +56,17 @@ var WorkerPermissions = map[string]string{
 }
 
 // refreshBefore is how long before expiry a cached token is replaced. A
-// caller gets a token that is valid for at least this long. GitHub issues
-// tokens for one hour.
+// caller gets a token that is valid for at least this long, so callers must
+// fetch a token per use (per git push, per gh call) rather than once per run:
+// GitHub issues tokens for one hour and runs can be longer.
 const refreshBefore = 10 * time.Minute
 
 // ErrNotInstalled means the App has no installation that covers the repo.
 var ErrNotInstalled = errors.New("ghapp: the GitHub App is not installed on this repository")
 
-// Token is an installation access token.
+// Token is an installation access token. Its String, GoString and LogValue
+// hide the secret, so printing or logging a Token never leaks it; use Value
+// explicitly where the secret is needed.
 type Token struct {
 	Value   string
 	Expires time.Time
@@ -65,6 +74,24 @@ type Token struct {
 	// (full names, e.g. "guettli/agentloop"), for checks and logs.
 	Permissions  map[string]string
 	Repositories []string
+}
+
+func (t Token) String() string {
+	return fmt.Sprintf("ghapp.Token{repositories: %v, expires: %s, value: [redacted]}", t.Repositories, t.Expires.Format(time.RFC3339))
+}
+
+// GoString covers %#v.
+func (t Token) GoString() string { return t.String() }
+
+// LogValue covers slog.
+func (t Token) LogValue() slog.Value { return slog.StringValue(t.String()) }
+
+// clone returns a copy that shares no map or slice with t, so a caller cannot
+// change the cached token.
+func (t Token) clone() Token {
+	t.Permissions = maps.Clone(t.Permissions)
+	t.Repositories = slices.Clone(t.Repositories)
+	return t
 }
 
 // Minter mints and caches per-repo installation tokens. It is safe for
@@ -77,7 +104,11 @@ type Minter struct {
 	now     func() time.Time
 
 	mu     sync.Mutex
-	tokens map[string]Token // "owner/repo" -> token
+	tokens map[string]Token // "owner/repo" lower-cased -> token
+
+	// flight makes concurrent requests for the same repo share one mint,
+	// while different repos mint in parallel and never wait on each other.
+	flight singleflight.Group
 }
 
 // Option configures a Minter.
@@ -86,16 +117,6 @@ type Option func(*Minter)
 // WithBaseURL sets the REST API root (GitHub Enterprise Server, tests).
 func WithBaseURL(u string) Option {
 	return func(m *Minter) { m.baseURL = strings.TrimRight(u, "/") }
-}
-
-// WithHTTPClient sets the HTTP client.
-func WithHTTPClient(c *http.Client) Option {
-	return func(m *Minter) { m.client = c }
-}
-
-// WithClock sets the clock (tests).
-func WithClock(now func() time.Time) Option {
-	return func(m *Minter) { m.now = now }
 }
 
 // New returns a Minter for the App appID, signing with the PEM-encoded RSA
@@ -150,19 +171,63 @@ func parseKey(keyPEM []byte) (*rsa.PrivateKey, error) {
 	return rk, nil
 }
 
+// namePart is what GitHub allows in an owner or repository name. "." and ".."
+// are rejected separately: they would change the meaning of the API path.
+var namePart = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+func validName(s string) bool {
+	return namePart.MatchString(s) && s != "." && s != ".."
+}
+
 // Token returns an installation token for owner/repo only, with
 // WorkerPermissions. A cached token is reused while it is valid for at least
-// refreshBefore.
+// refreshBefore. Concurrent calls for the same repo share one mint.
 func (m *Minter) Token(ctx context.Context, owner, repo string) (Token, error) {
-	if owner == "" || repo == "" || strings.Contains(owner, "/") || strings.Contains(repo, "/") {
+	if !validName(owner) || !validName(repo) {
 		return Token{}, fmt.Errorf("ghapp: invalid repository %q/%q", owner, repo)
 	}
 	key := strings.ToLower(owner + "/" + repo)
-	m.mu.Lock()
-	defer m.mu.Unlock() // serialise mints per Minter: one fetch per repo, not a stampede
-	if t, ok := m.tokens[key]; ok && m.now().Add(refreshBefore).Before(t.Expires) {
-		return t, nil
+	if t, ok := m.cached(key); ok {
+		return t.clone(), nil
 	}
+	// The shared mint must not die with whichever caller started it, so it
+	// runs detached (bounded by the HTTP client timeout); each caller still
+	// stops waiting when its own ctx ends.
+	ch := m.flight.DoChan(key, func() (any, error) {
+		if t, ok := m.cached(key); ok {
+			return t, nil // another flight finished while we waited
+		}
+		t, err := m.fetch(context.WithoutCancel(ctx), owner, repo)
+		if err != nil {
+			return Token{}, err
+		}
+		m.mu.Lock()
+		m.tokens[key] = t
+		m.mu.Unlock()
+		return t, nil
+	})
+	select {
+	case <-ctx.Done():
+		return Token{}, ctx.Err()
+	case r := <-ch:
+		if r.Err != nil {
+			return Token{}, r.Err
+		}
+		return r.Val.(Token).clone(), nil
+	}
+}
+
+func (m *Minter) cached(key string) (Token, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tokens[key]
+	if !ok || !m.now().Add(refreshBefore).Before(t.Expires) {
+		return Token{}, false
+	}
+	return t, true
+}
+
+func (m *Minter) fetch(ctx context.Context, owner, repo string) (Token, error) {
 	jwt, err := m.appJWT()
 	if err != nil {
 		return Token{}, err
@@ -175,8 +240,47 @@ func (m *Minter) Token(ctx context.Context, owner, repo string) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
-	m.tokens[key] = t
+	if err := checkGrant(t, owner, repo); err != nil {
+		return Token{}, err
+	}
 	return t, nil
+}
+
+// checkGrant fails unless GitHub's answer says the token covers exactly
+// owner/repo and no permission beyond WorkerPermissions. The narrowing is the
+// point of this package, so it is checked rather than assumed.
+func checkGrant(t Token, owner, repo string) error {
+	if len(t.Repositories) != 1 || !strings.EqualFold(t.Repositories[0], owner+"/"+repo) {
+		return fmt.Errorf("ghapp: token for %s/%s covers repositories %v, want exactly that one", owner, repo, t.Repositories)
+	}
+	for perm, level := range t.Permissions {
+		want, ok := WorkerPermissions[perm]
+		if !ok || (level == "write" && want != "write") {
+			return fmt.Errorf("ghapp: token for %s/%s grants %s: %s, beyond the worker permissions", owner, repo, perm, level)
+		}
+	}
+	return nil
+}
+
+// Revoke invalidates t at GitHub (DELETE /installation/token). Use it for a
+// token minted only to check the setup.
+func (m *Minter) Revoke(ctx context.Context, t Token) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, m.baseURL+"/installation/token", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+t.Value)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ghapp: revoke token: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("ghapp: revoke token: HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // appJWT returns the App's RS256 JWT. iat is backdated a minute for clock
