@@ -15,7 +15,7 @@ step in `ci.yml`.
 2. Install the Dagger CLI:
 
    ```sh
-   ver=$(sed -n 's/^  DAGGER_VERSION: "\(.*\)"/\1/p' .github/workflows/ci.yml)
+   ver=$(sed -n 's/^  DAGGER_VERSION: "\(.*\)"/\1/p' .github/workflows/dagger.yml)
    curl -fsSL https://dl.dagger.io/dagger/install.sh |
      DAGGER_VERSION="$ver" BIN_DIR=/usr/local/bin sh
    ```
