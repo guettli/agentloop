@@ -15,6 +15,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // DefaultEnvbuilderImage is the pinned coder/envbuilder image used for
@@ -114,6 +115,10 @@ type GRPCWorkerConfig struct {
 	// worker gets it as AGENTLOOP_MODEL_PROXY_URL and sends its model
 	// requests there instead of using a credential of its own.
 	ModelProxyURL string
+	// ForgeTokenFromLeader makes the worker take its forge token from the
+	// leader's GetForgeToken (a per-repo GitHub App token, #1623) instead of
+	// a GITHUB_TOKEN of its own.
+	ForgeTokenFromLeader bool
 }
 
 type JobDispatcher struct {
@@ -1590,11 +1595,14 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 // the endpoint and the file holding its Pod-bound token (injectRunStoreToken).
 func runstoreEnv(grpc *GRPCWorkerConfig) []any {
 	env := []any{
-		envVar("RUNSTORE_ENDPOINT", grpc.Endpoint),
-		envVar("RUNSTORE_TOKEN_FILE", RunStoreTokenFile),
+		envVar(runstore.EndpointEnv, grpc.Endpoint),
+		envVar(runstore.TokenFileEnv, RunStoreTokenFile),
 	}
 	if grpc.ModelProxyURL != "" {
 		env = append(env, envVar(ModelProxyURLEnv, grpc.ModelProxyURL))
+	}
+	if grpc.ForgeTokenFromLeader {
+		env = append(env, envVar(runstore.ForgeTokenFromLeaderEnv, "1"))
 	}
 	return env
 }

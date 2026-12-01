@@ -117,6 +117,13 @@ func EnsureGlobalHelper(ctx context.Context, host, helperCmd string) error {
 // git fails the push fast instead of prompting (the worker Pod is non-interactive).
 // store/erase are no-ops (the token is not cached).
 func Run(op string, in io.Reader, out io.Writer) error {
+	return RunWith(op, in, out, func(host string) (string, error) { return auth.TokenForDomain(host), nil })
+}
+
+// RunWith is Run with the token lookup supplied by the caller. A lookup
+// error fails the helper, so git reports it instead of trying without
+// credentials. An empty token writes nothing (git then fails the push fast).
+func RunWith(op string, in io.Reader, out io.Writer, tokenFor func(host string) (string, error)) error {
 	fields, err := parseRequest(in)
 	if err != nil {
 		return err
@@ -128,7 +135,10 @@ func Run(op string, in io.Reader, out io.Writer) error {
 	if host == "" {
 		return nil
 	}
-	token := auth.TokenForDomain(host)
+	token, err := tokenFor(host)
+	if err != nil {
+		return err
+	}
 	if token == "" {
 		return nil
 	}

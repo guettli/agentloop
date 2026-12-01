@@ -124,9 +124,33 @@ still is the loop's configured repo, so editing or re-creating a loop never
 gives a running Pod another repo's token. Setting only one of the two env
 vars is an error at start-up.
 
-Status: minting, `github-app check` and the leader RPC exist. Next, workers
-use it: the git credential helper and a `gh` wrapper fetch a token per
-call, and the shared `GITHUB_TOKEN` is removed from the worker template.
+With the App configured, every worker gets
+`AGENTLOOP_FORGE_TOKEN_FROM_LEADER=1` and works like this:
+
+- **git:** `agentloop git-credential` asks the leader for a fresh token
+  on every push or fetch, for `github.com` only.
+- **gh:** `run-issue` puts a `gh` wrapper first on `PATH`. Each call runs
+  `agentloop forge-token` and passes the result to the real `gh` as
+  `GH_TOKEN`.
+- **Start-up check:** `run-issue` fetches one token at preflight. A
+  broken setup fails the run there, not at the first push. It then
+  removes `GITHUB_TOKEN` and `GH_TOKEN` from the agent's environment.
+- **Devcontainer mode:** the `clone-repo` init container gets the
+  RunStore token mount and env, so it fetches its token the same way. The
+  `runstore-token` init container now runs first.
+
+**Operator steps to switch a cluster:**
+
+1. Mount the App key into the leader and set both env vars.
+2. Remove `GITHUB_TOKEN` from the worker Job template (`worker` and
+   `doctor` containers).
+3. Drop `--host github.com` from the template's `doctor` init container.
+   It has no token any more, and the worker checks the token itself at
+   preflight.
+
+Agent commits and PRs are then authored by the App's bot account, so
+add it to the loop's `botUsernames`. Agents can no longer push changes
+under `.github/workflows/`; that needs a human.
 
 ## Migration / breaking change
 

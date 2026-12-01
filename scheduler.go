@@ -80,6 +80,10 @@ type schedulerOpts struct {
 	// ModelProxyURL is the model proxy URL every worker uses (#1585), from
 	// --model-proxy-worker-url. Empty: workers use their own credential.
 	ModelProxyURL string
+	// ForgeTokenFromLeader: workers fetch per-repo GitHub App tokens from the
+	// leader instead of using GITHUB_TOKEN (#1623). Set when the App is
+	// configured.
+	ForgeTokenFromLeader bool
 
 	// WorkspaceTemplates keeps one agent-sandbox SandboxTemplate per loop in
 	// step with the loop's worker environment, so IDE workspaces run in the
@@ -289,6 +293,8 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 			CredentialHelper: workerHelperCmd(binary),
 			Endpoint:         opts.RunStoreEndpoint,
 			ModelProxyURL:    opts.ModelProxyURL,
+
+			ForgeTokenFromLeader: opts.ForgeTokenFromLeader,
 		}
 		if workspaces != nil {
 			// A workspace template that cannot be written must not stop the

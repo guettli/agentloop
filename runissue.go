@@ -169,6 +169,19 @@ func newRunIssueCmd() *cobra.Command {
 				}
 				os.Exit(preflightExitCode)
 			}
+			// Forge token from the leader (#1623): git asks for it per push via
+			// the credential helper; gh gets it per call through a wrapper.
+			// Any shared token in the environment is dropped, so the agent
+			// never sees one.
+			if runstore.ForgeTokenFromLeader() {
+				if err := useLeaderForgeToken(); err != nil {
+					err = fmt.Errorf("run-issue: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
+				}
+			}
 			// Resolve the acpx-config and the prompt file acpx opens with --file.
 			// The PV-free worker carries no shared volume, so both arrive from the
 			// run store rather than a mounted path (issue #1089).

@@ -30,6 +30,7 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/logging"
+	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/tracing"
 )
 
@@ -126,6 +127,7 @@ func newRootCmd() *cobra.Command {
 		newPasskeyCmd(),
 		newGitCredentialCmd(),
 		newGitHubAppCmd(),
+		newForgeTokenCmd(),
 		newDaemonCmd(),
 		newVersionCmd(),
 		newRunIssueCmd(),
@@ -167,6 +169,9 @@ func newGitCredentialCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if runstore.ForgeTokenFromLeader() {
+				return gitcred.RunWith(args[0], os.Stdin, os.Stdout, leaderTokenFor(cmd.Context()))
+			}
 			return gitcred.Run(args[0], os.Stdin, os.Stdout)
 		},
 	}

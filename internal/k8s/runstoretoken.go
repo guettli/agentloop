@@ -1,6 +1,11 @@
 package k8s
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+
+	"github.com/guettli/agentloop/internal/runstore"
+)
 
 // The worker's RunStore credential is a projected ServiceAccount token for
 // RunStoreAudience, bound to the worker Pod (issue #1540 step 1). The leader
@@ -69,7 +74,9 @@ func injectRunStoreToken(spec PodSpec, image string, expirationSecs int64) error
 		},
 	)
 	initContainers, _ := spec["initContainers"].([]any)
-	spec["initContainers"] = append(initContainers, map[string]any{
+	// First, so every later init container can use the token: clone-repo
+	// fetches its forge token from the leader with it (#1623).
+	spec["initContainers"] = append([]any{map[string]any{
 		"name":  "runstore-token",
 		"image": image,
 		// Readable by every user: the worker container may run as another
@@ -94,10 +101,46 @@ func injectRunStoreToken(spec PodSpec, image string, expirationSecs int64) error
 			"readOnlyRootFilesystem":   true,
 			"capabilities":             map[string]any{"drop": []any{"ALL"}},
 		},
-	})
+	}}, initContainers...)
 	mounts, _ := c0["volumeMounts"].([]any)
 	c0["volumeMounts"] = append(mounts, map[string]any{"name": runStoreTokenVolume, "mountPath": runStoreTokenDir})
 	containers[0] = c0
 	spec["containers"] = containers
+	shareLeaderForgeToken(spec, c0)
 	return nil
+}
+
+// shareLeaderForgeToken gives clone-repo what it needs to fetch its forge
+// token from the leader when the worker does (#1623): the RunStore token
+// mount and the env naming the endpoint, the token file and the mode. Without
+// that mode it changes nothing.
+func shareLeaderForgeToken(spec PodSpec, worker map[string]any) {
+	workerEnv, _ := worker["env"].([]any)
+	var share []any
+	fromLeader := false
+	for _, e := range workerEnv {
+		m, _ := e.(map[string]any)
+		switch m["name"] {
+		case runstore.ForgeTokenFromLeaderEnv:
+			fromLeader = m["value"] == "1"
+			share = append(share, maps.Clone(m))
+		case runstore.EndpointEnv, runstore.TokenFileEnv:
+			share = append(share, maps.Clone(m))
+		}
+	}
+	if !fromLeader {
+		return
+	}
+	inits, _ := spec["initContainers"].([]any)
+	for i, raw := range inits {
+		ic, _ := raw.(map[string]any)
+		if ic == nil || ic["name"] != "clone-repo" {
+			continue
+		}
+		env, _ := ic["env"].([]any)
+		ic["env"] = append(env, share...)
+		mounts, _ := ic["volumeMounts"].([]any)
+		ic["volumeMounts"] = append(mounts, map[string]any{"name": runStoreTokenVolume, "mountPath": runStoreTokenDir, "readOnly": true})
+		inits[i] = ic
+	}
 }
