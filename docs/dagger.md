@@ -15,11 +15,53 @@ step in `ci.yml`.
 2. Install the Dagger CLI:
 
    ```sh
-   curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+   ver=$(sed -n 's/^ *DAGGER_VERSION: "\(.*\)"/\1/p' .github/workflows/dagger.yml)
+   curl -fsSL https://dl.dagger.io/dagger/install.sh |
+     DAGGER_VERSION="$ver" BIN_DIR=/usr/local/bin sh
    ```
 
-   The version pin lives in [`.dagger/dagger.json`](../.dagger/dagger.json) —
-   keep your local CLI at the same version to avoid silent engine drift.
+   That reads the version CI uses straight from the workflow, so a local run
+   exercises the same CLI. The `engineVersion` in
+   [`.dagger/dagger.json`](../.dagger/dagger.json) is *not* that pin: it is the
+   minimum the module is known to work against (a floor), and it is what
+   decides which API naming the module code is written in, so it moves only
+   when the module itself needs it to.
+
+## CLI / engine version lock-step
+
+CLI and engine must be the exact same version. Left alone, they are: the CLI
+provisions an engine of its own version, both locally and on the GitHub-hosted
+CI runner, so `DAGGER_VERSION` pins both ends. The mismatch only exists when
+the CLI is pointed at an engine somebody else provisioned — a shared engine via
+`DAGGER_ENGINE` — and then it is worth knowing how it surfaces, because it does
+not surface as a version problem.
+
+The network is healthy, the session handshake succeeds, and the run fails
+afterwards on whatever part of the API only one of the two sides knows about. A
+`1.0.0-beta.27` CLI against an engine still running `v0.21.11` connected,
+logged both versions, and then aborted module loading with `Cannot query field
+"asCollection" on type "TypeDef"` — which reads like a broken Dagger module,
+not a version pin (#1517, #1518).
+
+So when `dagger check` fails against a shared engine for no apparent reason,
+read the `connected` line in the log first:
+
+```
+INF connected client-version=v1.0.0-beta.27 server-version=v0.21.11
+```
+
+If those two versions differ, that is the bug, whatever the later error says.
+Compare the release part only — the engine reports a build-metadata suffix the
+CLI pin does not have, so `client-version=v1.0.0-beta.27` against
+`server-version=v1.0.0-beta.27+400b82d6` is a match, not a mismatch.
+
+Fix it by moving the *engine* to the version the CLI is pinned to, not by
+reverting `DAGGER_VERSION` — reverting just re-opens the same gap from the
+other side. That is how #1518 was resolved while CI still used a shared engine:
+the engine went to `v1.0.0-beta.27+400b82d6`, matching the `1.0.0-beta.27` CLI
+pin, and CI went green with the pin untouched. Renovate still groups Dagger
+bumps into a "dagger lock-step" PR and never automerges them, so a beta bump
+gets a human look before any shared engine has to follow it.
 
 ## Running the pipeline
 

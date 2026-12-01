@@ -91,6 +91,7 @@ live rather than only through a pre-generated report.
   - `task deadcode` (`scripts/deadcode.sh`) — **fails on any exported func unreachable from `main()`**; test-only helpers must live in `_test.go`, and anything `main()` can't reach must be deleted or wired up.
   - `task generate-check` if you touched API/openapi or other generated sources.
   - or just `task check` for the lot.
+- **Dagger CLI/engine mismatch hides as a module error.** Only possible against a shared engine (`DAGGER_ENGINE`); a self-provisioned engine always matches `DAGGER_VERSION` (`.github/workflows/dagger.yml`). The handshake succeeds and the run dies later, e.g. `Cannot query field "asCollection" on type "TypeDef"` (#1518). Check `client-version`/`server-version` on the `connected` line first; fix by moving the engine, not the pin. See [docs/dagger.md](docs/dagger.md#cli--engine-version-lock-step).
 
 ## Architecture quick-map (skip the re-discovery)
 
