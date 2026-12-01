@@ -29,11 +29,41 @@ import (
 const DefaultEventPollInterval = 5 * time.Second
 
 // idleDashboardInterval is how often the dashboard snapshot is refreshed while
-// no subscriber is connected. Expressed as a duration rather than a tick count
-// so it states its own guarantee and survives anyone setting Poller.Interval:
-// GetDashboard's cached answer is at most this stale while idle, against one
-// Interval while someone is watching, and never nil (issue #1017).
+// no subscriber is connected AND something is still asking for it over REST.
+// Expressed as a duration rather than a tick count so it states its own
+// guarantee and survives anyone setting Poller.Interval.
+//
+// It used to refresh unconditionally while idle, which measured badly once
+// #1465 made it visible: 160 MB allocated and 1.62s of CPU per sweep, once a
+// minute, forever, with nobody connected -- about a third of the daemon's
+// entire allocation at rest, spent keeping one REST endpoint warm for a request
+// nobody was making. An open SPA tab holds an SSE subscription, so the idle
+// branch by definition means no browser is watching.
+//
+// Now it is demand-driven: see dashboardWarmWindow.
 const idleDashboardInterval = time.Minute
+
+// dashboardWarmWindow is how long after a GET /api/v1/dashboard the snapshot is
+// still worth refreshing while idle. It protects the one caller the keep-warm
+// genuinely serves -- something polling the REST endpoint without an SSE
+// stream, e.g. a script or a page mid-load -- while letting a truly idle daemon
+// do nothing at all.
+//
+// Two intervals rather than one so a consumer polling at exactly
+// idleDashboardInterval does not fall out of the window on jitter.
+const dashboardWarmWindow = 2 * idleDashboardInterval
+
+// maxDashboardAge bounds how stale a cached snapshot GetDashboard will serve.
+// Past it the handler recomputes live instead (latestDashboardJSON returns
+// nil), which is the same path a cache miss already took.
+//
+// This is what makes it safe to stop refreshing speculatively. The staleness
+// guarantee is unchanged, only its mechanism: it used to hold because the
+// snapshot was rewritten every idleDashboardInterval, and now it holds because
+// the age is checked on read. idleDashboardInterval + DefaultEventPollInterval
+// because a refresh can only land on a poll tick, so one poll interval of
+// granularity was always part of the real bound.
+const maxDashboardAge = idleDashboardInterval + DefaultEventPollInterval
 
 // SSEKeepAliveInterval is the time between empty `:keepalive` comments
 // written to an idle SSE stream. Picked under the default reverse-proxy idle
@@ -187,10 +217,10 @@ type Poller struct {
 	// interval of the daemon noting a 403 (issue #511).
 	RateLimits RateLimitsSnapshotter
 
-	// dashboardMu guards lastDashboard against concurrent access from the
-	// HTTP handler's LatestDashboard() reader. tickDashboard is the only
-	// writer, but LatestDashboard is called from arbitrary request
-	// goroutines, so both sides must hold the lock.
+	// dashboardMu guards lastDashboard and its two timestamps against
+	// concurrent access from the HTTP handler. tickDashboard is the only writer
+	// of the bytes, but LatestDashboardFresh and NoteDashboardRequest are called
+	// from arbitrary request goroutines, so every side must hold the lock.
 	dashboardMu    sync.Mutex
 	lastDashboard  []byte
 	lastLock       []byte
@@ -225,6 +255,17 @@ type Poller struct {
 	// an idle stretch, so it can be kept warm on a duration rather than a tick
 	// count (see pollOnce).
 	idleDashboardAt time.Time
+
+	// lastDashboardAt is when lastDashboard was last confirmed to match disk --
+	// updated on every tickDashboard, INCLUDING the no-change case, because an
+	// unchanged snapshot is still freshly verified. Guarded by dashboardMu.
+	lastDashboardAt time.Time
+
+	// lastDashboardReq is when GET /api/v1/dashboard was last served, which is
+	// what makes the idle keep-warm demand-driven. Guarded by dashboardMu
+	// rather than its own lock: it is written once per request and read once per
+	// poll, both already cheap lock acquisitions.
+	lastDashboardReq time.Time
 }
 
 // coalescedWhileCatchingUp lists the events whose payload the SPA ignores --
@@ -249,25 +290,53 @@ func (p *Poller) publish(name EventName, data []byte) {
 	p.Broker.publishRaw(name, data)
 }
 
-// LatestDashboard returns the JSON bytes of the most recent DashboardView the
-// Poller published, or nil if no tick has run yet. The returned slice is a
-// copy so the caller may hold it while the next tick swaps in a new snapshot.
-// Used by GetDashboard to short-circuit the initial page load into a byte
-// copy. Freshness is one poll interval while a subscriber is connected, which
-// is what clients on the SSE stream already accept (issue #908) -- but up to
-// idleDashboardInterval while nobody is, because the sweep is gated on having
-// a subscriber (issue #1452). GetDashboard serves this without an age check,
-// so the catch-up sweep in pollOnce republishes the dashboard rather than
-// coalescing it; that is what corrects a stale first paint.
-func (p *Poller) LatestDashboard() []byte {
+// LatestDashboardFresh returns the JSON bytes of the most recent DashboardView
+// the Poller published, or nil when there is none or it is older than maxAge.
+// The returned slice is a copy so the caller may hold it while the next tick
+// swaps in a new snapshot.
+//
+// Used by GetDashboard to short-circuit the initial page load into a byte copy
+// (issue #908). nil means "recompute live", which is the path a cache miss on a
+// freshly started server already took, so an expired snapshot costs correctness
+// nothing -- it just stops being free.
+//
+// The age check is what replaced refreshing the snapshot every
+// idleDashboardInterval whether or not anyone wanted it (issue #1469). Freshness
+// is one poll interval while a subscriber is connected; at most maxAge
+// otherwise. The catch-up sweep in pollOnce still republishes the dashboard
+// rather than coalescing it, so a subscriber arriving after an idle stretch gets
+// the corrected view over SSE as well.
+func (p *Poller) LatestDashboardFresh(now time.Time, maxAge time.Duration) []byte {
 	p.dashboardMu.Lock()
 	defer p.dashboardMu.Unlock()
 	if p.lastDashboard == nil {
 		return nil
 	}
+	if age := now.Sub(p.lastDashboardAt); age < 0 || age > maxAge {
+		return nil
+	}
 	cp := make([]byte, len(p.lastDashboard))
 	copy(cp, p.lastDashboard)
 	return cp
+}
+
+// NoteDashboardRequest records that GET /api/v1/dashboard was served, which is
+// what keeps the snapshot warm while idle. Without a caller the idle refresh
+// never runs, which is the point: an open SPA tab holds an SSE subscription and
+// therefore never reaches the idle branch at all.
+func (p *Poller) NoteDashboardRequest(now time.Time) {
+	p.dashboardMu.Lock()
+	p.lastDashboardReq = now
+	p.dashboardMu.Unlock()
+}
+
+// dashboardWanted reports whether anything has asked for the dashboard over
+// REST recently enough to justify refreshing the snapshot while no subscriber is
+// connected.
+func (p *Poller) dashboardWanted(now time.Time) bool {
+	p.dashboardMu.Lock()
+	defer p.dashboardMu.Unlock()
+	return !p.lastDashboardReq.IsZero() && now.Sub(p.lastDashboardReq) <= dashboardWarmWindow
 }
 
 // RateLimitsSnapshotter is the read-only subset of *ratelimits.Tracker the
@@ -342,8 +411,8 @@ func (p *Poller) pollOnce() {
 	// count showing no subscribers (issue #1452). Safe to skip because the
 	// tick functions have no effect beyond publishing and maintaining these
 	// snapshots: verified that none of them writes, deletes or mutates state
-	// anywhere else, and that LatestDashboard is the only Poller snapshot
-	// served over REST.
+	// anywhere else, and that the dashboard snapshot is the only Poller
+	// snapshot served over REST.
 	subs := p.Broker.Subscribers()
 	// Recorded before the branch, so the gauge reflects reality whether or not
 	// the sweep runs. Recording it only on the skip path would make it read
@@ -353,10 +422,18 @@ func (p *Poller) pollOnce() {
 		// That one exception: tickDashboard's snapshot backs the REST
 		// GetDashboard short-circuit (issue #908), and WarmDashboard exists so
 		// the first request after startup does not pay a live directory scan
-		// (issue #1017). Dropping it entirely would undo that, so keep it warm
-		// on idleDashboardInterval instead of never.
+		// (issue #1017).
+		//
+		// Refreshed only while something is actually asking for it. This used
+		// to run on idleDashboardInterval unconditionally, which #1465 measured
+		// at 160 MB and 1.62s per sweep -- about a third of the daemon's
+		// allocation at rest, to keep one endpoint warm with nobody connected.
+		// An expired snapshot is not a correctness problem: GetDashboard checks
+		// the age (maxDashboardAge) and recomputes live instead, which is the
+		// same path a cache miss already took.
 		now := p.Now()
-		if p.idleDashboardAt.IsZero() || now.Sub(p.idleDashboardAt) >= idleDashboardInterval {
+		if p.dashboardWanted(now) &&
+			(p.idleDashboardAt.IsZero() || now.Sub(p.idleDashboardAt) >= idleDashboardInterval) {
 			p.tickDashboard(now)
 			p.idleDashboardAt = now
 		}
@@ -533,6 +610,11 @@ func (p *Poller) tickDashboard(now time.Time) {
 	if !same {
 		p.lastDashboard = b
 	}
+	// Stamped even when the bytes are identical: the snapshot has just been
+	// confirmed to match disk, so it is as fresh as a changed one. Skipping
+	// this would expire a perfectly current snapshot on a quiet fleet, where
+	// nothing changes for hours and `same` is true every time.
+	p.lastDashboardAt = now
 	p.dashboardMu.Unlock()
 	if same {
 		return

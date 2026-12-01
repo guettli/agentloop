@@ -456,9 +456,15 @@ func (s *Server) RunEventPoller(ctx context.Context) {
 }
 
 // latestDashboardJSON returns the JSON bytes of the most recently published
-// DashboardView, or nil when no Poller is running or no tick has fired. The
-// HTTP handler for GET /api/v1/dashboard uses this to serve first paint from
-// cache rather than recomputing the full dashboard on every request.
+// DashboardView, or nil when no Poller is running, no tick has fired, or the
+// snapshot is older than maxDashboardAge. The HTTP handler for
+// GET /api/v1/dashboard uses this to serve first paint from cache rather than
+// recomputing the full dashboard on every request; nil sends it down the live
+// path instead.
+//
+// Also records the request, which is what keeps the snapshot warm while no SSE
+// subscriber is connected (issue #1469). Both halves belong here because this
+// is the one place a dashboard read passes through.
 func (s *Server) latestDashboardJSON() []byte {
 	s.pollerMu.Lock()
 	p := s.poller
@@ -466,7 +472,9 @@ func (s *Server) latestDashboardJSON() []byte {
 	if p == nil {
 		return nil
 	}
-	return p.LatestDashboard()
+	now := s.now()
+	p.NoteDashboardRequest(now)
+	return p.LatestDashboardFresh(now, maxDashboardAge)
 }
 
 // rateLimitsAdapter bridges *ratelimits.Tracker into the Poller's
