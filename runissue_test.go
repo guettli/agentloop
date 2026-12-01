@@ -272,7 +272,7 @@ func (e *preflightErr) Error() string { return e.msg }
 func TestEnsureDevEnvNoScriptIsNoop(t *testing.T) {
 	// A clone without scripts/ensure-env.sh must be a silent no-op, not a panic
 	// or failure (issue #1216).
-	ensureDevEnv(context.Background(), t.TempDir())
+	ensureDevEnv(context.Background(), t.TempDir(), nil)
 }
 
 func TestEnsureDevEnvRunsScript(t *testing.T) {
@@ -285,7 +285,7 @@ func TestEnsureDevEnvRunsScript(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "scripts", "ensure-env.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ensureDevEnv(context.Background(), dir)
+	ensureDevEnv(context.Background(), dir, nil)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("ensure-env.sh was not executed: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestEnsureDevEnvNonFatalOnScriptError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "scripts", "ensure-env.sh"), []byte("#!/usr/bin/env bash\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ensureDevEnv(context.Background(), dir) // must return without panicking
+	ensureDevEnv(context.Background(), dir, nil) // must return without panicking
 }
 
 // TestWorkerPreflightRunsPassingProbe: a per-repo capability probe that exits 0

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -88,4 +91,50 @@ func TestGetForgeTokenNeedsPod(t *testing.T) {
 	}))
 	_, err = noAuthDial("").GetForgeToken(context.Background(), &runstorepb.GetForgeTokenRequest{})
 	wantCode(t, "no auth", err, codes.PermissionDenied)
+}
+
+// FetchForgeToken dials the leader from the environment, as git's credential
+// helper and the gh wrapper do in a worker.
+func TestFetchForgeTokenFromEnv(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	podAuth := func(_ context.Context, token string) (PodCaller, error) {
+		if token != testPodToken {
+			return PodCaller{}, Rejected("unknown token")
+		}
+		return PodCaller{Pod: "worker-7", Loop: "demo", Issue: 7}, nil
+	}
+	go func() {
+		_ = Serve(lis, t.TempDir(), "", WithPodAuthenticator(podAuth),
+			WithForgeTokens(func(context.Context, PodCaller) (string, time.Time, error) {
+				return "ghs_fetched", time.Now().Add(time.Hour), nil
+			}))
+	}()
+	t.Cleanup(func() { _ = lis.Close() })
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(testPodToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EndpointEnv, lis.Addr().String())
+	t.Setenv(TokenFileEnv, tokenFile)
+	got, err := FetchForgeToken(context.Background())
+	if err != nil || got != "ghs_fetched" {
+		t.Fatalf("FetchForgeToken = %q, %v", got, err)
+	}
+
+	t.Setenv(EndpointEnv, "")
+	if _, err := FetchForgeToken(context.Background()); err == nil {
+		t.Fatal("FetchForgeToken without an endpoint succeeded")
+	}
+}
+
+func TestForgeTokenFromLeaderEnv(t *testing.T) {
+	for v, want := range map[string]bool{"1": true, "": false, "true": false, "0": false} {
+		t.Setenv(ForgeTokenFromLeaderEnv, v)
+		if got := ForgeTokenFromLeader(); got != want {
+			t.Errorf("%q: %v, want %v", v, got, want)
+		}
+	}
 }

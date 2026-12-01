@@ -148,14 +148,6 @@
         "initContainers": [
           {
             "command": [
-              "/bin/true"
-            ],
-            "image": "ghcr.io/guettli/agentloop:v0.0.1",
-            "name": "prep",
-            "terminationMessagePolicy": "FallbackToLogsOnError"
-          },
-          {
-            "command": [
               "sh",
               "-c",
               "cp /var/run/secrets/agentloop-runstore/token /run/agentloop/runstore/token \u0026\u0026 chmod 0444 /run/agentloop/runstore/token"
@@ -192,6 +184,14 @@
                 "name": "agentloop-runstore-token"
               }
             ]
+          },
+          {
+            "command": [
+              "/bin/true"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "prep",
+            "terminationMessagePolicy": "FallbackToLogsOnError"
           }
         ],
         "restartPolicy": "Never",

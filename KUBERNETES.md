@@ -406,6 +406,10 @@ everything else in it stays leader-only:
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
   loaded by the leader Deployment and referenced **by key** from the worker
   PodSpec template. Rotating is one `kubectl apply`.
+  With a GitHub App configured on the leader, GitHub loops' workers take a
+  short-lived per-repo token from the leader instead and the worker template
+  must carry **no** forge token at all. See
+  [worker secrets](docs/worker-secrets.md#forge-token-per-run-github-app-tokens-in-progress-1623).
 * **Never `envFrom: agentloop-secrets` in the worker template.** A worker runs
   an untrusted agent; `envFrom` would hand it `AGENTLOOP_TOKEN_ENC_KEY`,
   `AGENTLOOP_WEBHOOK_SECRET`, `CLICKHOUSE_DSN`, any `*_ADMIN_TOKEN` and

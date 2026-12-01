@@ -118,8 +118,9 @@ func (a secretAudience) levels(loopName string, issueNumber int, suffix string) 
 
 // workerRun is an agent run on an issue: `agentloop run-issue …` with the
 // issue's env and, for a PV-free worker, the RunStore endpoint and token file.
-// The clone init container gets neither: its git credential helper reads the
-// forge token, not the RunStore.
+// The init containers get them only when the forge token comes from the
+// leader (shareLeaderForgeToken, #1623); otherwise their git credential
+// helper reads the forge token from env.
 func workerRun(binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) podRun {
 	env := issueEnv(issue)
 	if grpc != nil {

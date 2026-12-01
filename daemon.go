@@ -609,6 +609,9 @@ func newDaemonCmd() *cobra.Command {
 				// Every worker sends model requests through the model proxy
 				// (#1585) when --model-proxy-worker-url is set.
 				ModelProxyURL: modelProxy.workerURL,
+				// Workers take per-repo GitHub App tokens from the leader when
+				// the App is configured (#1623).
+				ForgeTokenFromLeader: forgeTokens != nil,
 				// IDE workspaces (#1516, A2): keep one SandboxTemplate per loop
 				// in step with its worker environment.
 				WorkspaceTemplates:       workspaces,

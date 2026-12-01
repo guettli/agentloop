@@ -124,9 +124,50 @@ still is the loop's configured repo, so editing or re-creating a loop never
 gives a running Pod another repo's token. Setting only one of the two env
 vars is an error at start-up.
 
-Status: minting, `github-app check` and the leader RPC exist. Next, workers
-use it: the git credential helper and a `gh` wrapper fetch a token per
-call, and the shared `GITHUB_TOKEN` is removed from the worker template.
+With the App configured, every worker gets
+`AGENTLOOP_FORGE_TOKEN_FROM_LEADER=1` and works like this:
+
+- **git:** `agentloop git-credential` asks the leader for a fresh token
+  on every push or fetch, for `github.com` only.
+- **gh:** `run-issue` puts a `gh` wrapper first on `PATH`. Each call runs
+  `agentloop forge-token` and passes the result to the real `gh` as
+  `GH_TOKEN`.
+- **Start-up check:** `run-issue` fetches one token at preflight. A
+  broken setup fails the run there, not at the first push. It then
+  removes `GITHUB_TOKEN` and `GH_TOKEN` from the agent's environment.
+- **Devcontainer mode:** the `clone-repo` init container gets the
+  RunStore token mount and env, so it fetches its token the same way. The
+  `runstore-token` init container now runs first.
+
+- **The `clone-repo` and `doctor` init containers** (and no others) get
+  the same RunStore token mount and env, so their credential check uses
+  the leader too. The `runstore-token` init container runs first.
+- **ensure-env.sh** gets one token, as `GITHUB_TOKEN` and
+  `MISE_GITHUB_TOKEN`, in its own environment only, so its GitHub calls
+  are not rate limited as anonymous.
+- **Only github.com loops** use this. Loops on other forges keep their
+  own token.
+- **No leftovers allowed.** If any forge token variable is still set in a
+  worker, the run fails at preflight. Unsetting it would not hide it from
+  the agent.
+
+**Operator steps to switch a cluster:**
+
+1. Install the App on every GitHub repo AgentLoop manages. A loop without
+   it fails at preflight, and `agentloop github-app check` shows it.
+2. Mount the App key into the leader and set both env vars.
+3. Remove `GITHUB_TOKEN` from the worker Job template (`worker` and
+   `doctor` containers) and from every `agentloop-*-env` Secret.
+
+**Limits:**
+- The token covers only the loop's own repo. An agent can no longer
+  read other private repos, such as private Go modules or submodules.
+- A devcontainer's own setup (envbuilder, `postCreateCommand`) runs
+  before `run-issue` and gets no token.
+
+Agent commits and PRs are then authored by the App's bot account, so
+add it to the loop's `botUsernames`. Agents can no longer push changes
+under `.github/workflows/`; that needs a human.
 
 ## Migration / breaking change
 

@@ -130,3 +130,15 @@ func TestForgeTokenSourceMintsForPodRepo(t *testing.T) {
 		t.Fatalf("token %q minted for %v", tok, mintedFor)
 	}
 }
+
+func TestRepoOnGitHub(t *testing.T) {
+	for u, want := range map[string]bool{
+		"https://github.com/o/r.git": true,
+		"https://gitlab.com/o/r":     false,
+		"https://codeberg.org/o/r":   false,
+	} {
+		if got := repoOnGitHub(u); got != want {
+			t.Errorf("repoOnGitHub(%q) = %v, want %v", u, got, want)
+		}
+	}
+}

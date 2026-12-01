@@ -102,6 +102,18 @@ func TestWorkerJobGolden(t *testing.T) {
 		{name: "devcontainer-grpc", d: func() *JobDispatcher {
 			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1", GRPC: grpc}
 		}},
+		// Forge token from the leader (#1623): the mode env on the worker,
+		// and clone-repo gets the RunStore token mount and env.
+		{name: "devcontainer-grpc-leader-token", d: func() *JobDispatcher {
+			g := *grpc
+			g.ForgeTokenFromLeader = true
+			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1", GRPC: &g}
+		}},
+		{name: "grpc-leader-token", d: func() *JobDispatcher {
+			g := *grpc
+			g.ForgeTokenFromLeader = true
+			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", GRPC: &g}
+		}},
 		{name: "devcontainer-custom-envbuilder", d: func() *JobDispatcher {
 			return &JobDispatcher{Template: richTemplate(), DefaultImage: "ghcr.io/guettli/agentloop:v0.0.1", Devcontainer: true, WorkerImage: "ghcr.io/acme/dev:1",
 				EnvbuilderImage: "registry.example/envbuilder:9.9.9", EnvbuilderCacheRepo: "registry.example/acme/devcontainer-cache"}
