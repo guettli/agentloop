@@ -263,7 +263,7 @@ func (r *Runner) dispatchRepoRoutingDetection(ctx context.Context, issue forges.
 		return false, err
 	}
 	body := buildRepoRoutingPrompt(r.Repo.Name, r.Repo.Config.RepoURL, issue, candidates)
-	promptPath, err := writeRunPrompt(runDir, body, issue)
+	promptPath, err := writeRunPrompt(runDir, body, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return false, err
 	}

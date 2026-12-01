@@ -28,12 +28,12 @@ func TestRenovateSingleConfigFile(t *testing.T) {
 // "dagger lock-step" rule (semver versioning for -beta.N, an allowedVersions
 // filter against the registry's -gpu tags, never automerged, last rule).
 func TestRenovateDaggerLockStep(t *testing.T) {
-	b, err := os.ReadFile(".github/workflows/ci.yml")
+	b, err := os.ReadFile(".github/workflows/dagger.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !regexp.MustCompile(`(?m)^\s*# renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=\S+\n\s*DAGGER_VERSION: "[^"]+"`).Match(b) {
-		t.Error(".github/workflows/ci.yml: DAGGER_VERSION needs the `# renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=...` comment on the line directly above it")
+		t.Error(".github/workflows/dagger.yml: DAGGER_VERSION needs the `# renovate: datasource=github-tags depName=dagger/dagger versioning=semver extractVersion=...` comment on the line directly above it")
 	}
 
 	b, err = os.ReadFile("renovate.json5")
@@ -59,8 +59,8 @@ func TestRenovateDaggerLockStep(t *testing.T) {
 	if !regexp.MustCompile(`^\s*\n  \],`).MatchString(cfg[i+end+len("\n    },"):]) {
 		t.Error("the dagger lock-step rule must be the LAST packageRule, so no later rule overrides it")
 	}
-	if !strings.Contains(cfg, `fileMatch: ["^\\.github/workflows/ci\\.yml$"]`) {
-		t.Error("renovate.json5: no regex customManager reads .github/workflows/ci.yml")
+	if !strings.Contains(cfg, `fileMatch: ["^\\.github/workflows/dagger\\.yml$"]`) {
+		t.Error("renovate.json5: no regex customManager reads .github/workflows/dagger.yml")
 	}
 }
 

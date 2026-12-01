@@ -74,6 +74,12 @@ var envTokenNames = map[string][]string{
 	"bitbucket.org": {"BITBUCKET_TOKEN"},
 }
 
+// TokenEnvNamesFor returns the environment variables TokenForDomain reads
+// for domain, FORGE_TOKEN included, in lookup order.
+func TokenEnvNamesFor(domain string) []string {
+	return append(slices.Clone(envTokenNames[domain]), "FORGE_TOKEN")
+}
+
 // IsTokenEnvName reports whether TokenForDomain reads the environment variable
 // name for some domain (FORGE_TOKEN included). The admin-token variables are
 // not included: a process that only clones and pushes never needs them.

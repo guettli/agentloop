@@ -18,6 +18,7 @@
     "template": {
       "metadata": {
         "annotations": {
+          "agentloop.io/repo-url": "https://forge.example/acme/acme.git",
           "agentloop.io/run-ts": "20260101T000000Z",
           "agentloop.io/session": "agentloop-acme-issue-42-code"
         },
@@ -122,6 +123,45 @@
         "initContainers": [
           {
             "command": [
+              "sh",
+              "-c",
+              "cp /var/run/secrets/agentloop-runstore/token /run/agentloop/runstore/token \u0026\u0026 chmod 0444 /run/agentloop/runstore/token"
+            ],
+            "image": "ghcr.io/guettli/agentloop:v0.0.1",
+            "name": "runstore-token",
+            "resources": {
+              "limits": {
+                "memory": "64Mi"
+              },
+              "requests": {
+                "cpu": "10m",
+                "memory": "16Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "readOnlyRootFilesystem": true
+            },
+            "terminationMessagePolicy": "FallbackToLogsOnError",
+            "volumeMounts": [
+              {
+                "mountPath": "/var/run/secrets/agentloop-runstore",
+                "name": "agentloop-runstore-token-src",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/run/agentloop/runstore",
+                "name": "agentloop-runstore-token"
+              }
+            ]
+          },
+          {
+            "command": [
               "/bin/true"
             ],
             "image": "ghcr.io/guettli/agentloop:v0.0.1",
@@ -165,45 +205,6 @@
               {
                 "mountPath": "/agentloop-bin",
                 "name": "bin"
-              }
-            ]
-          },
-          {
-            "command": [
-              "sh",
-              "-c",
-              "cp /var/run/secrets/agentloop-runstore/token /run/agentloop/runstore/token \u0026\u0026 chmod 0444 /run/agentloop/runstore/token"
-            ],
-            "image": "ghcr.io/guettli/agentloop:v0.0.1",
-            "name": "runstore-token",
-            "resources": {
-              "limits": {
-                "memory": "64Mi"
-              },
-              "requests": {
-                "cpu": "10m",
-                "memory": "16Mi"
-              }
-            },
-            "securityContext": {
-              "allowPrivilegeEscalation": false,
-              "capabilities": {
-                "drop": [
-                  "ALL"
-                ]
-              },
-              "readOnlyRootFilesystem": true
-            },
-            "terminationMessagePolicy": "FallbackToLogsOnError",
-            "volumeMounts": [
-              {
-                "mountPath": "/var/run/secrets/agentloop-runstore",
-                "name": "agentloop-runstore-token-src",
-                "readOnly": true
-              },
-              {
-                "mountPath": "/run/agentloop/runstore",
-                "name": "agentloop-runstore-token"
               }
             ]
           }

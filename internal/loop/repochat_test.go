@@ -98,6 +98,9 @@ func TestRepoChatDispatch(t *testing.T) {
 	if !strings.Contains(prompt, "Where is the main entrypoint?") {
 		t.Fatalf("prompt missing user message:\n%s", prompt[:min(400, len(prompt))])
 	}
+	if !strings.Contains(prompt, "the human in this chat.") {
+		t.Fatalf("prompt missing trust note naming the chat user:\n%s", prompt)
+	}
 	// A repo chat has no forge issue: dispatching one must not create any.
 	if len(f.issues) != 0 {
 		t.Fatalf("repo chat must not create forge issues; got %d", len(f.issues))

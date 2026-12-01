@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/guettli/agentloop/internal/auth"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // Install configures dir's local git so credential.helper is helperCmd. It is
@@ -116,7 +117,31 @@ func EnsureGlobalHelper(ctx context.Context, host, helperCmd string) error {
 // username/password to out. With no token it writes nothing and returns nil, so
 // git fails the push fast instead of prompting (the worker Pod is non-interactive).
 // store/erase are no-ops (the token is not cached).
+//
+// On a worker whose forge token comes from the leader
+// (runstore.ForgeTokenFromLeader, #1623) github.com gets a fresh per-repo
+// token from the leader and every other host none; env tokens are not used.
 func Run(op string, in io.Reader, out io.Writer) error {
+	if runstore.ForgeTokenFromLeader() {
+		return RunWith(op, in, out, leaderTokenFor)
+	}
+	return RunWith(op, in, out, func(host string) (string, error) { return auth.TokenForDomain(host), nil })
+}
+
+// LeaderForgeHost is the only host the leader mints tokens for (a GitHub App).
+const LeaderForgeHost = "github.com"
+
+func leaderTokenFor(host string) (string, error) {
+	if !strings.EqualFold(host, LeaderForgeHost) {
+		return "", nil
+	}
+	return runstore.FetchForgeToken(context.Background())
+}
+
+// RunWith is Run with the token lookup supplied by the caller. A lookup
+// error fails the helper, so git reports it instead of trying without
+// credentials. An empty token writes nothing (git then fails the push fast).
+func RunWith(op string, in io.Reader, out io.Writer, tokenFor func(host string) (string, error)) error {
 	fields, err := parseRequest(in)
 	if err != nil {
 		return err
@@ -128,7 +153,10 @@ func Run(op string, in io.Reader, out io.Writer) error {
 	if host == "" {
 		return nil
 	}
-	token := auth.TokenForDomain(host)
+	token, err := tokenFor(host)
+	if err != nil {
+		return err
+	}
 	if token == "" {
 		return nil
 	}

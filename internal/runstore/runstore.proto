@@ -63,6 +63,18 @@ message CredentialChunk {
 // GetCredentialRequest is empty: there is a single global credential to fetch.
 message GetCredentialRequest {}
 
+// GetForgeTokenRequest is empty: the leader picks the repository from the
+// calling worker Pod's own loop, so a worker can never ask for another repo.
+message GetForgeTokenRequest {}
+
+// ForgeToken is a short-lived forge token for exactly the caller's repository
+// (a GitHub App installation token, issue #1623).
+message ForgeToken {
+  string token = 1;
+  // expires_unix is when the token stops working, in Unix seconds.
+  int64 expires_unix = 2;
+}
+
 message Ack {}
 
 // RunStore is the leader-hosted service the worker calls. Reads of a file that
@@ -85,4 +97,8 @@ service RunStore {
   // before acpx and pushes the CLI-refreshed copy back after.
   rpc PutCredential(stream CredentialChunk) returns (Ack);
   rpc GetCredential(GetCredentialRequest) returns (stream CredentialChunk);
+
+  // Per-repo forge token for the calling worker's own loop (issue #1623).
+  // FAILED_PRECONDITION when the leader has no GitHub App configured.
+  rpc GetForgeToken(GetForgeTokenRequest) returns (ForgeToken);
 }

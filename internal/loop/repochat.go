@@ -564,6 +564,9 @@ func (r *Runner) dispatchRepoChat(ctx context.Context, chatID string) error {
 		return err
 	}
 	promptText, tip := buildRepoChatPrompt(r.Repo.Name, th, msgs)
+	// The chat user may not be on the forge allowlist, but they are the one
+	// giving this run its task (issue #1604).
+	promptText += agent.TrustNote(r.Repo.Config.AllowedAuthors(), "the human in this chat")
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return err

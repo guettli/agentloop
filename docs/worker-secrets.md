@@ -86,6 +86,89 @@ family removes that gap entirely (issue #1185).
 > (see [dev-environment.md](dev-environment.md)), but it is why the WARN names
 > each dropped mount: otherwise it surfaces later as a mysteriously missing tool.
 
+## Forge token: per-run GitHub App tokens (in progress, #1623)
+
+Today every worker gets the same forge token (`GITHUB_TOKEN` from the
+`agentloop-github-token` Secret). If an agent is tricked by text it reads,
+that token is the blast radius: every repo the bot account can push to.
+
+The replacement is a GitHub App. The leader mints an installation token
+for **one** repo, the one the run belongs to, with only these permissions:
+`contents`, `pull_requests` and `issues` write; `checks`, `actions` and
+`metadata` read. There are no `workflows` or `packages` permissions, so
+an agent cannot change CI or push images. Tokens live one hour.
+
+Configure the App for the leader with:
+
+| Env | Meaning |
+|---|---|
+| `AGENTLOOP_GITHUB_APP_ID` | the App ID |
+| `AGENTLOOP_GITHUB_APP_KEY_FILE` | path to the App's PEM private key, mounted from a Secret |
+
+Check the setup without starting anything. The command prints what the
+token grants, never the token:
+
+```sh
+agentloop github-app check --repo guettli/agentloop
+```
+
+The App must be installed on every repo it should serve.
+`github-app check` reports "not installed" otherwise.
+
+With both env vars set, the leader serves the RunStore RPC
+`GetForgeToken`. The request names no repo: the leader takes the loop from
+the calling worker Pod's authenticated identity, so a worker can only ever
+get a token for its own repo. At dispatch the leader also records the repo
+on the Pod (annotation `agentloop.io/repo-url`). It mints only while that
+still is the loop's configured repo, so editing or re-creating a loop never
+gives a running Pod another repo's token. Setting only one of the two env
+vars is an error at start-up.
+
+With the App configured, every worker gets
+`AGENTLOOP_FORGE_TOKEN_FROM_LEADER=1` and works like this:
+
+- **git:** `agentloop git-credential` asks the leader for a fresh token
+  on every push or fetch, for `github.com` only.
+- **gh:** `run-issue` puts a `gh` wrapper first on `PATH`. Each call runs
+  `agentloop forge-token` and passes the result to the real `gh` as
+  `GH_TOKEN`.
+- **Start-up check:** `run-issue` fetches one token at preflight. A
+  broken setup fails the run there, not at the first push. It then
+  removes `GITHUB_TOKEN` and `GH_TOKEN` from the agent's environment.
+- **Devcontainer mode:** the `clone-repo` init container gets the
+  RunStore token mount and env, so it fetches its token the same way. The
+  `runstore-token` init container now runs first.
+
+- **The `clone-repo` and `doctor` init containers** (and no others) get
+  the same RunStore token mount and env, so their credential check uses
+  the leader too. The `runstore-token` init container runs first.
+- **ensure-env.sh** gets one token, as `GITHUB_TOKEN` and
+  `MISE_GITHUB_TOKEN`, in its own environment only, so its GitHub calls
+  are not rate limited as anonymous.
+- **Only github.com loops** use this. Loops on other forges keep their
+  own token.
+- **No leftovers allowed.** If any forge token variable is still set in a
+  worker, the run fails at preflight. Unsetting it would not hide it from
+  the agent.
+
+**Operator steps to switch a cluster:**
+
+1. Install the App on every GitHub repo AgentLoop manages. A loop without
+   it fails at preflight, and `agentloop github-app check` shows it.
+2. Mount the App key into the leader and set both env vars.
+3. Remove `GITHUB_TOKEN` from the worker Job template (`worker` and
+   `doctor` containers) and from every `agentloop-*-env` Secret.
+
+**Limits:**
+- The token covers only the loop's own repo. An agent can no longer
+  read other private repos, such as private Go modules or submodules.
+- A devcontainer's own setup (envbuilder, `postCreateCommand`) runs
+  before `run-issue` and gets no token.
+
+Agent commits and PRs are then authored by the App's bot account, so
+add it to the loop's `botUsernames`. Agents can no longer push changes
+under `.github/workflows/`; that needs a human.
+
 ## Migration / breaking change
 
 The old `agentloop-*-secrets` name is **retired**. It injected the same Secret
