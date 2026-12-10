@@ -5,7 +5,7 @@
 //
 // The counter is read from VictoriaMetrics (see VictoriaMetrics), where the
 // daemon's OTLP metrics are remote-written -- otelhouse's ClickHouse keeps only
-// logs and traces. It is agentloop-specific and lives here rather than in the
+// logs. It is agentloop-specific and lives here rather than in the
 // shared github.com/guettli/otelhouseview read layer: the metric name, the
 // label set and the group-by dimensions are all agentloop's.
 package forgeusage

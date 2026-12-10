@@ -102,34 +102,35 @@ Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
 ### Observability
 
-Both the daemon Pod and every worker Job Pod push traces, metrics **and**
-logs over OTLP straight to the multi-tenant otelhouse gateway
+Both the daemon Pod and every worker Job Pod push metrics **and** logs over
+OTLP straight to the multi-tenant otelhouse gateway
 (`otelhouse-gateway.otelhouse.svc:4318`). There is no collector in the agentloop
 namespace and nothing scrapes the Pods; the manifest sets
 `OTEL_EXPORTER_OTLP_ENDPOINT` / `_PROTOCOL` / `_HEADERS` (a Bearer `OTLP_JWT`)
-and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both. The worker Pod gets the
-same env so the `TRACEPARENT` the dispatcher injects actually produces **one**
-trace across the Pod boundary rather than two unrelated ones.
+and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both, plus
+`OTEL_TRACES_EXPORTER=none`: traces are off fleet-wide, metrics and logs still
+use the endpoint. Trace ids are still generated (a never-sampling tracer, no
+exporter) and the dispatcher still injects a `TRACEPARENT` into the worker, so
+the worker's log lines carry the same `trace_id` as the tick's.
 
-Read-back (the `/ci/<traceID>` viewer and `/explore`) goes
+Read-back (the `/explore` query workbench) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
 read-only `agentloop_ro` user. There is no private database: which rows that
 user sees is decided in ClickHouse. Row policies on the tenant resource
-attribute can scope it to its tenant; without them, the CI viewer and
-`/explore` show every tenant's rows to anyone logged into the Web UI. The full picture is in
+attribute can scope it to its tenant; without them,
+`/explore` shows every tenant's rows to anyone logged into the Web UI. The full picture is in
 [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
 
 The shipped `Deployment` runs `agentloop daemon` as a single Pod: it dispatches
 worker Jobs, hosts the RunStore gRPC server the PV-free workers dial, and serves
-the Web UI, the CI trace viewer and the forge webhook receiver on `:8080` — on
+the Web UI and the forge webhook receiver on `:8080` — on
 top of the RBAC, the `agentloop-job-template` ConfigMap, the `repo-data` PVC and
 the `agentloop-runstore` Service. Two things it needs:
 
-- `CLICKHOUSE_DSN` in the `Secret` must be real: `daemon` **requires** it and
-  exits non-zero at startup when it is empty or cannot be opened (issue #646
-  removed the fallback).
+- `CLICKHOUSE_DSN` in the `Secret` is optional (issue #1036): without it, or
+  with ClickHouse unreachable, the daemon logs a warning and `/explore` is off.
 - `AGENTLOOP_PG_DSN` (optional) turns on the run database (agentloop#1516 C2):
   a Postgres that keeps a durable copy of every run's RunStore files (prompt,
   acpx-config, output.json, stderr, session snapshot). The files on the volume
@@ -162,7 +163,7 @@ the `agentloop-runstore` Service. Two things it needs:
 pinged ClickHouse or the config DB, someone else's outage would restart the
 daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
 checks the config DB and the passkey store — but not ClickHouse, whose loss
-degrades only the trace viewer.
+degrades only the `/explore` workbench.
 
 ### Delivering the repo config
 
@@ -233,8 +234,7 @@ docker save agentloop:dev | sudo k3s ctr images import -
 You should see one `tick` log record per cycle in the leader Pod's logs. Inside
 a Pod the logger emits JSON (`AGENTLOOP_LOG_FORMAT=text` overrides it), so the
 line looks like this — one attribute per tick summary key, secrets already
-redacted by the handler, and `trace_id`/`span_id` linking it to the tick's span
-in the `/ci/<traceID>` viewer:
+redacted by the handler, and `trace_id`/`span_id` identifying the tick:
 
 ```json
 {"time":"2026-07-11T09:15:04.812Z","level":"INFO","msg":"tick","loop":"agentloop",
@@ -1394,14 +1394,14 @@ docs for both.
 
 ## Optional: expose the web UI
 
-The `agentloop daemon` already serves the Web UI, the CI trace viewer and the
+The `agentloop daemon` already serves the Web UI and the
 webhook receiver on `:8080`. To reach it from outside the cluster, put a
 `Service` and `Ingress` in front of that port with TLS terminated by your
 ingress controller, and set `--passkey-domain` and `--origins` to the public hostname —
 WebAuthn refuses non-HTTPS origins other than `localhost`.
 
-`serve` needs the same `CLICKHOUSE_DSN` the daemon does (it serves the CI viewer
-too, and refuses to start without it), and it exposes the same probe endpoints —
+`serve` takes the same optional `CLICKHOUSE_DSN` the daemon does (for
+`/explore`), and it exposes the same probe endpoints —
 wire them the same way:
 
 ```yaml
@@ -1500,7 +1500,7 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer and `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
@@ -2201,7 +2201,7 @@ repo- and issue-scoped Secrets without editing the template.
 **Live production observability (read-only).** The worker image bakes
 `clickhouse-client` and `grpcurl`, so agents can query the production
 observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
-(logs + traces) and Parca (CPU profiles) — the same systems the weekly
+(logs) and Parca (CPU profiles) — the same systems the weekly
 `monitoring-report` reviews (issue #1132). Inject the endpoints and a
 **read-only** credential on `agentloop-worker-env`:
 

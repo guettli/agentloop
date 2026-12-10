@@ -25,7 +25,6 @@ import (
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // SessionCookie is the cookie name carrying the authenticated session token.
@@ -186,18 +185,9 @@ type Config struct {
 	// reachable token — the standalone `agentloop serve` posture.
 	ForgeAuth *forgetoken.Tracker
 
-	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
-	// Required (issue #646): agentloop depends on the otelhouse ClickHouse
-	// infra with no fallback, so New returns an error if this is nil. OTLP
-	// ingestion belongs to the multi-tenant otelhouse gateway, which writes
-	// into the shared ClickHouse this store reads back from; the daemon never
-	// accepts /v1/traces or /v1/logs itself.
-	OTelStore otelstore.Store
-
 	// ForgeUsage backs the forge API usage panel (issue #645): the
-	// ClickHouse-backed ranking of forge API callers over a query window. It
-	// is separate from OTelStore because it reads agentloop's own metrics out
-	// of otel_metrics_sum rather than the shared trace/log read surface. nil
+	// ranking of forge API callers over a query window. It
+	// reads agentloop's own metrics back from VictoriaMetrics. nil
 	// leaves GET /api/v1/forge-api/usage returning 503 so the SPA renders a
 	// clean "not configured" state.
 	ForgeUsage forgeusage.Store
@@ -306,7 +296,7 @@ type RepoOffboarder func(ctx context.Context, repo *config.Repo) error
 
 // Server is the Web UI HTTP handler. It serves the JSON API (auth, repos,
 // runs), the forge webhook receiver, Prometheus /metrics, the /livez, /readyz
-// and /healthz probes, the /ci/... CI trace viewer, the embedded /docs site and
+// and /healthz probes, the embedded /docs site and
 // the SPA (issue #254 replaced the server-rendered HTML removed in #255).
 type Server struct {
 	cfg        Config
@@ -543,21 +533,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /healthz", s.handleLivez)
-
-	// CI viewer. When cfg.OTelStore is nil, the routes return 503 Service
-	// Unavailable. Producers (agentloop itself, Dagger) export OTLP
-	// to the multi-tenant otelhouse gateway, which lands the data in the
-	// shared ClickHouse; the daemon queries those tables read-only.
-	//
-	// Session-guarded (issue #1066): the index lists private-repo CI runs with
-	// ci.repo, ci.branch, ci.commit and pipeline span names, and the per-trace
-	// page renders the log records emitted under each span. That is not
-	// world-readable data, so /ci/... sits behind the same sessionGuard as
-	// /explore rather than trusting a fronting auth proxy the way /metrics does.
-	// The link the CI workflow posts into each run summary still resolves for a
-	// logged-in reader; a logged-out browser is redirected to the login page.
-	s.mux.Handle("GET /ci/", s.sessionGuard(http.HandlerFunc(s.handleCIIndex)))
-	s.mux.Handle("GET /ci/{traceID}", s.sessionGuard(http.HandlerFunc(s.handleCITrace)))
 
 	// /api/v1/summary is the unauthenticated operator view consumed by the
 	// `agentloop cluster-status` CLI via the API server's pod-proxy subresource

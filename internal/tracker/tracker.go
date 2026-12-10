@@ -720,15 +720,12 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo, credential string
 	}
 }
 
-// errorLogTransport emits a trace-correlated log for every forge HTTP call that
-// fails, so the log line lands on the same trace AND span as the error span the
-// CI viewer and otelhousereport show. It is wrapped by otelhttp (not the other
+// errorLogTransport emits a log for every forge HTTP call that fails, at the
+// leaf HTTP call rather than higher up under the tick/run. It is wrapped by otelhttp (not the other
 // way round), so by the time RoundTrip runs, otelhttp has already started the
 // client span and cloned the request with it into req.Context(); logging with
-// that context makes otelslog stamp the span's trace_id/span_id onto the record.
-// A join on (TraceId, SpanId) then lights up `otelhousereport --logs` against
-// the exact error span — which was previously dark because the error was only
-// logged higher up, under the tick/run span, never the leaf HTTP span.
+// that context makes otelslog stamp the span's trace_id/span_id onto the record
+// when tracing is on.
 //
 // What it logs is tuned to be signal, not noise: transport errors and 5xx at
 // ERROR; other 4xx (422/409/400/429/…) at WARN. Deliberately skipped are

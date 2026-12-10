@@ -17,8 +17,7 @@ mode) for that window and target. It has no analysis yet:
 - **Infrastructure metrics (VictoriaMetrics)** — the series relevant to the
   alert around its window: saturation/limit, error rate, the top offending
   pods/nodes.
-- **Telemetry (otelhouse logs + traces)** — error/fatal log lines and error
-  spans overlapping the window.
+- **Logs (otelhouse)** — error/fatal log lines overlapping the window.
 - **CPU profiles (Parca)** — the top CPU functions (with file:line) of the
   implicated process, when the alert is resource-shaped.
 
@@ -31,11 +30,11 @@ report is not enough, from your own follow-up queries — then post a conclusion
    everything to that. Then read every data section against it.
 2. Use the **live query tools** wired into this environment (Parca, ClickHouse /
    otelhouse, VictoriaMetrics) to confirm or extend the report: narrow the time
-   range, pull an adjacent series, follow an error span to its trace, or profile
+   range, pull an adjacent series, follow an error log line to its source, or profile
    the implicated process. The report is a starting point, not a limit — but
    stay scoped to *this* alert.
 3. Be selective and honest. Ground every claim in a **quoted** metric, log line,
-   span or profile frame — "container_memory_working_set_bytes hit the 512Mi
+   or profile frame — "container_memory_working_set_bytes hit the 512Mi
    limit at 14:32, then OOMKilled" — never a vague worry. If the data does not
    support a root cause, say so plainly rather than guessing.
 

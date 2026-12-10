@@ -86,8 +86,7 @@ generator links — into a deterministic, factual issue body. This is the
 "traditional code executes and provides a summary" step: no AI runs before the
 agent, and the summary alone is a valid, self-contained brief.
 
-Enrichment (running alert-scoped `parcareport` / `otelhousereport` / a
-VictoriaMetrics slice and appending their output) is supported through an
+Enrichment (running alert-scoped `parcareport` / a VictoriaMetrics slice and appending their output) is supported through an
 optional `alert.Enricher` extension point. By default agentloop wires no
 enricher: the summary is the raw payload and the `sre` agent gathers live data
 itself via the query tools configured at the agent layer (the same per-repo
@@ -110,7 +109,7 @@ loop/sre-reviewed` transitions.
 The `sre` prompt ([`internal/config/defaults/sre.md`](../internal/config/defaults/sre.md))
 tells the agent to anchor to the alert window/target, confirm or extend the
 summary with its own follow-up queries, ground every claim in a quoted metric /
-log / span / profile frame, and then either open a focused PR or post a
+log / profile frame, and then either open a focused PR or post a
 conclusion. The PR path gates on CI (`loop/sre-ci-pending`) exactly like the
 `code` prompt; the conclusion path uses the `no-fix` route to reach
 `loop/sre-reviewed` without waiting for a PR.

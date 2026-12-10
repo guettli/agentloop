@@ -2,7 +2,7 @@
 #
 # This manifest runs the single-leader model:
 #
-#   * Runs `agentloop daemon` (webhooks, Web UI, CI viewer, the tick loop and
+#   * Runs `agentloop daemon` (webhooks, Web UI, the tick loop and
 #     the RunStore gRPC server) as one Pod. It owns a leader-only `repo-data`
 #     PVC and is the single writer of the config DB and run history, so the
 #     Deployment uses `replicas: 1` with `strategy: Recreate`.
@@ -140,26 +140,25 @@ stringData:
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
 
-  # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
-  # over OTLP straight to the multi-tenant otelhouse gateway — there is no
-  # collector in this namespace — and reads spans/logs/metrics back out of
-  # otelhouse's shared ClickHouse.
+  # Observability (see docs/otel.md). agentloop pushes metrics and logs over
+  # OTLP straight to the multi-tenant otelhouse gateway — there is no collector
+  # in this namespace. Traces are off (OTEL_TRACES_EXPORTER=none below).
   #
   # OTLP_JWT is the per-tenant EdDSA JWT the gateway verifies. It derives the
   # tenant from the verified claim and stamps ResourceAttributes['tenant']
   # itself, so a producer cannot write into another tenant's rows. Without it
-  # every export is rejected and all three signals are silently lost (telemetry
+  # every export is rejected and the signals are silently lost (telemetry
   # never fails the work, so nothing crashes — you just see no data).
   OTLP_JWT: "replace_me_with_the_tenant_jwt"
 
-  # Read-back DSN for the CI trace viewer (/ci/...) and the forge-API usage
-  # panel. It points at otelhouse's SHARED ClickHouse as the read-only
-  # `agentloop_ro` user, not a private database. Row policies on
-  # ResourceAttributes['tenant'] may scope it to this tenant; without them it
-  # (and so every Web UI user, via /explore) reads every tenant's rows.
+  # Read-back DSN for the /explore query workbench. It points at otelhouse's
+  # SHARED ClickHouse as the read-only `agentloop_ro` user, not a private
+  # database. Row policies on ResourceAttributes['tenant'] may scope it to this
+  # tenant; without them it (and so every Web UI user, via /explore) reads
+  # every tenant's rows.
   #
-  # Optional (issue #1036): without it the daemon logs a warning and the CI
-  # trace viewer and /explore answer 503.
+  # Optional (issue #1036): without it the daemon logs a warning and /explore
+  # is off.
   CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
@@ -352,7 +351,8 @@ data:
             { "name": "OTEL_EXPORTER_OTLP_ENDPOINT",  "value": "http://otelhouse-gateway.otelhouse.svc:4318" },
             { "name": "OTEL_EXPORTER_OTLP_PROTOCOL",  "value": "http/protobuf" },
             { "name": "OTEL_EXPORTER_OTLP_HEADERS",   "value": "Authorization=Bearer $(OTLP_JWT)" },
-            { "name": "OTEL_RESOURCE_ATTRIBUTES",     "value": "tenant=agentloop" }
+            { "name": "OTEL_RESOURCE_ATTRIBUTES",     "value": "tenant=agentloop" },
+            { "name": "OTEL_TRACES_EXPORTER",         "value": "none" }
           ],
           "volumeMounts": [
             { "name": "data",          "mountPath": "/data" },
@@ -436,7 +436,7 @@ spec:
             - name: RUNSTORE_ENDPOINT
               value: agentloop-runstore.agentloop.svc:8090
 
-            # Telemetry export (docs/otel.md). Traces, metrics AND logs go
+            # Telemetry export (docs/otel.md). Metrics and logs go
             # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —
             # no collector runs in this namespace, and nothing scrapes the Pod.
             #
@@ -459,6 +459,10 @@ spec:
             # trust boundary. Keep it equal to the tenant the JWT was issued for.
             - name: OTEL_RESOURCE_ATTRIBUTES
               value: tenant=agentloop
+            # Traces are off fleet-wide; metrics and logs still use the
+            # endpoint above. Remove this to export spans again.
+            - name: OTEL_TRACES_EXPORTER
+              value: none
 
             # Logging (internal/logging). JSON is already the default inside a
             # Pod; uncomment to force a format, or to raise the level.

@@ -5,18 +5,15 @@ import (
 	"net/http/httptest"
 	"testing"
 	"testing/fstest"
-
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 func newSPAServer(t *testing.T, spaFS *fstest.MapFS) *Server {
 	t.Helper()
 	cfg := Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
-		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
+		Store:   newTestStore(),
 	}
 	if spaFS != nil {
 		cfg.SPA = spaFS

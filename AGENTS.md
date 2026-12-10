@@ -38,10 +38,11 @@ worker image and enforced by `agentloop doctor --profile worker`.
     --data-urlencode 'query=min(node_memory_MemAvailable_bytes) by (instance)'
   ```
 
-- **Logs + traces — otelhouse ClickHouse** (native protocol, port 9000, via
+- **Logs — otelhouse ClickHouse** (native protocol, port 9000, via
   `clickhouse-client`). Credentials are the `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`
   env vars (distinct from the daemon's own `CLICKHOUSE_DSN`). Data
-  lands in `otel_logs` and `otel_traces`:
+  lands in `otel_logs` (traces are disabled fleet-wide; there is no
+  `otel_traces`):
 
   ```sh
   clickhouse-client --host "$OTEL_CLICKHOUSE_HOST" --port "$OTEL_CLICKHOUSE_PORT" \

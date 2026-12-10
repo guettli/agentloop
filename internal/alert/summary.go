@@ -32,7 +32,7 @@ func IssueTitle(n *Notification) string {
 
 // Enricher optionally appends a factual data section to the machine-generated
 // summary — the "traditional summarizer" step that runs alert-scoped tools
-// (parcareport / otelhousereport / a VictoriaMetrics slice) for the alert's
+// (parcareport / a VictoriaMetrics slice) for the alert's
 // window and target. It returns markdown to append, or ("", nil) to add
 // nothing. A nil Enricher (the default) means the summary is the raw payload
 // only and the agent gathers live data itself via the tools wired at the agent

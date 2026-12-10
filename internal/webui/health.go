@@ -18,11 +18,11 @@ import (
 // Service endpoints". That one does check dependencies — but only the ones the
 // daemon genuinely cannot serve without.
 //
-// ClickHouse is checked by NEITHER. It backs the CI trace viewer, which is a
-// nice-to-have: with it down the daemon still receives webhooks, still runs
-// ticks, still dispatches agents. Failing readiness on it would pull the
-// webhook receiver out of the Service and silently stop deliveries over a
-// broken trace page. The viewer returns its own 503 instead.
+// ClickHouse is checked by NEITHER. It backs the /explore query workbench,
+// which is a nice-to-have: with it down the daemon still receives webhooks,
+// still runs ticks, still dispatches agents. Failing readiness on it would pull
+// the webhook receiver out of the Service and silently stop deliveries over a
+// broken query page.
 
 // handleLivez reports that the process is running and the mux is answering.
 // It checks nothing else, on purpose — see the comment above.

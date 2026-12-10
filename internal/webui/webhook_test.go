@@ -16,7 +16,6 @@ import (
 
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webhook"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 const testWebhookSecret = "this-is-a-long-secret"
@@ -43,11 +42,10 @@ func newTestServerForWebhook(t *testing.T, withCallback bool) (*Server, *atomic.
 	}
 
 	cfg := Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, loopDir), dataDir),
+		Store:   newTestStore(),
 	}
 	calls := new(atomic.Int32)
 	var lastLoop atomic.Value
@@ -629,7 +627,6 @@ func newPushServer(t *testing.T, repoTriggeredJobs bool) *pushProbe {
 		Origins:   []string{"http://localhost"},
 		Data:      NewData(storeFromDir(t, loopDir), dataDir),
 		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
 		OnWebhook: func(string) { p.webhook.Add(1) },
 		OnRepoPush: func(name string) {
 			p.repoPush.Add(1)

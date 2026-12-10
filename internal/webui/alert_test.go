@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/alert"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 const alertFiringBody = `{
@@ -50,11 +49,10 @@ func newTestServerForAlert(t *testing.T, withCallback bool) (*Server, *atomic.Va
 	writeLoop("off", "")
 
 	cfg := Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, loopDir), dataDir),
+		Store:   newTestStore(),
 	}
 	last := new(atomic.Value)
 	calls := new(atomic.Int32)

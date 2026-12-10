@@ -23,9 +23,8 @@ const forgeAPICallsMetric = "agentloop_forge_api_requests_total"
 //
 // agentloop pushes its OTLP metrics to an in-cluster collector that
 // remote-writes them to VictoriaMetrics, so the counter now lives there rather
-// than in otelhouse's ClickHouse (which keeps only logs and traces). Only the
-// metric-backed usage panel reads from here; the CI trace/log viewer still
-// reads ClickHouse through otelstore.
+// than in otelhouse's ClickHouse. Only the metric-backed usage panel reads
+// from here.
 type VictoriaMetrics struct {
 	baseURL string
 	http    *http.Client

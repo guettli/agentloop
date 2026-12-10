@@ -21,7 +21,6 @@ import (
 
 	"github.com/guettli/agentloop/internal/webui/spa"
 	"github.com/guettli/agentloop/internal/webui/store"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // resolveSPA returns the embedded single-page app to serve, or nil when no
@@ -85,32 +84,18 @@ func newServeCmd() *cobra.Command {
 				originList = []string{"http://" + addr}
 			}
 
-			// CI viewer backend. ClickHouse is a soft dependency (issue #1036):
-			// if unreachable or unset at startup, serve logs a warning and starts
-			// with OTel / query workbench surfaces returning 503.
-			var otelStore *otelstore.ClickHouseStore
-			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
-				s, err := openOTelStore(cmd.Context(), dsn)
-				if err != nil {
-					slog.WarnContext(cmd.Context(), "ClickHouse unreachable at startup; CI trace viewer disabled (503)", "component", "serve", "err", err)
-				} else {
-					otelStore = s
-					defer func() { _ = otelStore.Close() }()
-				}
-			} else {
-				slog.WarnContext(cmd.Context(), "CLICKHOUSE_DSN unset; CI trace viewer disabled (503)", "component", "serve")
-			}
-
 			// Forge API usage panel reads agentloop's counter from
 			// VictoriaMetrics (issue #645), where its OTLP metrics are
-			// remote-written; ClickHouse keeps only logs and traces now. Unset
+			// remote-written; ClickHouse keeps only logs now. Unset
 			// URL -> nil -> the panel 503s.
 			var forgeUsage forgeusage.Store
 			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
 				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
 			}
 
-			// The query workbench reads through the same DSN (see openExplore).
+			// The query workbench reads ClickHouse through CLICKHOUSE_DSN (see
+			// openExplore). ClickHouse is a soft dependency (issue #1036): if
+			// unset or unreachable at startup the workbench is off.
 			var exploreHandler http.Handler
 			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
 				explorer, err := openExplore(cmd.Context(), dsn, resolvedData)
@@ -189,7 +174,6 @@ func newServeCmd() *cobra.Command {
 				// inconsistency here would surface as an unexplained 401.
 				Store:      webuiStore,
 				Metrics:    reg,
-				OTelStore:  otelStore,
 				ForgeUsage: forgeUsage,
 				SPA:        resolveSPA("serve"),
 				Docs:       resolveDocs("serve"),

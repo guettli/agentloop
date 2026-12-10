@@ -23,20 +23,6 @@ func TestLivezIsAlwaysOK(t *testing.T) {
 	}
 }
 
-// The CI viewer's ClickHouse backing must not gate readiness: with it down the
-// daemon still takes webhooks, runs ticks and dispatches agents. Failing here
-// would pull the webhook receiver out of the Service over a broken trace page.
-func TestReadyzIgnoresOTelStore(t *testing.T) {
-	s := &Server{cfg: Config{Store: newTestStore(), OTelStore: nil}}
-
-	rec := httptest.NewRecorder()
-	s.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("readyz = %d with no OTelStore, want 200 (body: %s)", rec.Code, rec.Body)
-	}
-}
-
 func TestReadyzFailsWhenPasskeyStoreIsGone(t *testing.T) {
 	b := newMemBackend()
 	b.pingErr = errors.New("config db unavailable")
