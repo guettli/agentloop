@@ -1,9 +1,9 @@
 // Package tracing installs the OpenTelemetry tracer provider.
 //
-// agentloop has been an OTel *reader* for a while — the CI viewer renders spans
-// that Dagger pipelines wrote to ClickHouse — while emitting none of its own.
-// This package makes it a producer, so a tick and the agent runs it dispatches
-// show up in the same viewer, on the same trace, as the CI runs they trigger.
+// It makes agentloop a span producer, so a tick and the agent runs it
+// dispatches land on one trace. A deployment that wants no traces sets
+// OTEL_TRACES_EXPORTER=none (see Setup); the propagator still carries trace
+// ids into worker Pods so log lines keep a trace_id.
 //
 // Configuration is the standard OTEL_* environment, read by the SDK itself:
 // OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (the gateway's bearer

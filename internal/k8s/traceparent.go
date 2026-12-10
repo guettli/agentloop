@@ -23,7 +23,7 @@ const TraceparentEnv = "TRACEPARENT"
 // those are two unrelated traces and the causal chain — the multi-minute,
 // cross-Pod part that is actually hard to debug — is invisible. With it, the
 // worker's spans hang under the tick's span and the whole run renders as one
-// waterfall in the /ci viewer that already exists.
+// waterfall.
 //
 // A no-op when ctx carries no recording span (tracing disabled, or a tick that
 // was not itself traced): the propagator simply injects nothing, and the worker

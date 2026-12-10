@@ -101,7 +101,7 @@ token ([`api.md`](api.md)). No agentloop core code.
 ### 2. Report generator (external, non-AI, out-of-band)
 
 Extend `gitops report generate` with an **alert-scoped** mode: given an alert
-issue, gather the parcareport / otelhousereport / VictoriaMetrics slices for
+issue, gather the parcareport / VictoriaMetrics slices for
 the alert's window and target, and write that factual report into the issue
 body **before** the AI phase runs. Its config lives in the GitOps repo and it
 runs with its own credentials, exactly like the weekly monitoring-report

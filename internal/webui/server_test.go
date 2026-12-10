@@ -13,7 +13,6 @@ import (
 
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/store"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 func newTestServer(t *testing.T) (*Server, string) {
@@ -44,11 +43,10 @@ func newTestServerFromLoopDir(t *testing.T, loopDir string) (*Server, string) {
 	storeDir := t.TempDir()
 
 	s, err := New(Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, loopDir), dataDir),
+		Store:   newTestStore(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -229,12 +227,11 @@ func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
 	}
 	reg := metrics.NewRegistry()
 	s, err := New(Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, loopDir), dataDir),
-		Store:     newTestStore(),
-		Metrics:   reg,
-		OTelStore: otelstore.NewMemoryStore(),
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, loopDir), dataDir),
+		Store:   newTestStore(),
+		Metrics: reg,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

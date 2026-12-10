@@ -15,7 +15,6 @@ import (
 	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/store"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // fakeVerifier is an injectable ForgeVerifier that returns a canned identity
@@ -248,7 +247,6 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		Origins:       []string{"http://localhost"},
 		Data:          NewData(storeFromDir(t, loopDir), dataDir),
 		Store:         newTestStore(),
-		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,
 		ForgeVerifier: fv,
 		NewForgeClient: func(_ context.Context, _, token, credential string) (ForgeActor, error) {

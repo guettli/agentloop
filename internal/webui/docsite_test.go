@@ -3,8 +3,6 @@ package webui
 import (
 	"net/http"
 	"testing"
-
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // stubDocs records the path it received so the routing test can assert the
@@ -20,12 +18,11 @@ func (d *stubDocs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newDocsServer(t *testing.T, docs http.Handler) *Server {
 	t.Helper()
 	s, err := New(Config{
-		RPID:      "localhost",
-		Origins:   []string{"http://localhost"},
-		Data:      NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
-		Store:     newTestStore(),
-		OTelStore: otelstore.NewMemoryStore(),
-		Docs:      docs,
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
+		Store:   newTestStore(),
+		Docs:    docs,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

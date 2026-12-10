@@ -86,8 +86,7 @@ generator links — into a deterministic, factual issue body. This is the
 "traditional code executes and provides a summary" step: no AI runs before the
 agent, and the summary alone is a valid, self-contained brief.
 
-Enrichment (running alert-scoped `parcareport` / `otelhousereport` / a
-VictoriaMetrics slice and appending their output) is supported through an
+Enrichment (running alert-scoped `parcareport` / a VictoriaMetrics slice and appending their output) is supported through an
 optional `alert.Enricher` extension point. By default agentloop wires no
 enricher: the summary is the raw payload and the `sre` agent gathers live data
 itself via the query tools configured at the agent layer (the same per-repo

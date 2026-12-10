@@ -30,7 +30,6 @@ import (
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/explore"
-	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // newDaemonCmd implements: agentloop daemon [flags]
@@ -290,29 +289,6 @@ func newDaemonCmd() *cobra.Command {
 
 			ctx := cmd.Context()
 
-			// CI viewer backend. The daemon accepts no OTLP itself: it
-			// *pushes* its spans, meters and logs to the multi-tenant
-			// otelhouse gateway, which stamps the tenant from the verified
-			// JWT and writes them into otelhouse's shared ClickHouse with the
-			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
-			// agentloop_ro user. Which rows that user sees is decided in
-			// ClickHouse (row policies on ResourceAttributes['tenant'], or no
-			// row policy at all; see openExplore). ClickHouse is a soft dependency (issue #1036):
-			// if unreachable or unset at startup, the daemon logs a warning
-			// and starts with OTel / query workbench surfaces returning 503.
-			var otelStore *otelstore.ClickHouseStore
-			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
-				s, err := openOTelStore(ctx, dsn)
-				if err != nil {
-					slog.WarnContext(ctx, "ClickHouse unreachable at startup; CI trace viewer disabled (503)", "component", "daemon", "err", err)
-				} else {
-					otelStore = s
-					defer func() { _ = otelStore.Close() }()
-				}
-			} else {
-				slog.WarnContext(ctx, "CLICKHOUSE_DSN unset; CI trace viewer disabled (503)", "component", "daemon")
-			}
-
 			// Forge API usage panel reads agentloop's own counter back from
 			// VictoriaMetrics (issue #645): its OTLP metrics are remote-written
 			// there, not into otelhouse's ClickHouse, which now keeps only logs
@@ -324,7 +300,11 @@ func newDaemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "VICTORIAMETRICS_URL unset; forge API usage panel disabled (503)", "component", "daemon")
 			}
 
-			// The query workbench reads through the same DSN (see openExplore).
+			// The query workbench reads otelhouse's shared ClickHouse through
+			// CLICKHOUSE_DSN as the agentloop_ro user (see openExplore). The
+			// daemon accepts no OTLP itself: it pushes its meters and logs to
+			// the otelhouse gateway. ClickHouse is a soft dependency (issue
+			// #1036): if unset or unreachable at startup the workbench is off.
 			var exploreHandler http.Handler
 			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
 				explorer, err := openExplore(ctx, dsn, resolvedData)
@@ -506,7 +486,6 @@ func newDaemonCmd() *cobra.Command {
 				Metrics:               reg,
 				RateLimits:            rateLimits,
 				ForgeAuth:             forgeAuth,
-				OTelStore:             otelStore,
 				ForgeUsage:            forgeUsage,
 				TokenEncKey:           tokenEncKey,
 				SPA:                   resolveSPA("daemon"),
@@ -732,32 +711,10 @@ func recordInstallHistory(dataDir string) {
 	}
 }
 
-// openOTelStore returns the ClickHouse-backed otelstore the CI trace/log viewer
-// renders from. The caller treats ClickHouse as a soft dependency (issue
-// #1036): an empty DSN or an unreachable ClickHouse disables these surfaces
-// instead of failing startup. Retention is handled by
-// otelhouse's ClickHouse TTL, not by the daemon.
-//
-// The forge API usage panel no longer shares this store: its metric counter
-// moved to VictoriaMetrics (see forgeusage.VictoriaMetrics), so metrics are no
-// longer read out of ClickHouse.
-func openOTelStore(ctx context.Context, dsn string) (*otelstore.ClickHouseStore, error) {
-	if dsn == "" {
-		return nil, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
-	}
-	store, err := otelstore.OpenClickHouse(ctx, dsn)
-	if err != nil {
-		return nil, fmt.Errorf("daemon: open otel store: %w", err)
-	}
-	slog.InfoContext(ctx, "CI viewer reading OTel data from ClickHouse", "component", "daemon")
-	return store, nil
-}
-
 // openExplore builds otelhouseview's query workbench, which the Web UI mounts
 // at /explore behind its session auth.
 //
-// It gets the same CLICKHOUSE_DSN the CI viewer already uses, and that is the
-// whole tenancy story: the DSN's ClickHouse user decides which rows a query
+// It gets CLICKHOUSE_DSN, and that is the whole tenancy story: the DSN's ClickHouse user decides which rows a query
 // can see, and its server-side settings profile caps what any single query may
 // cost. otelhouse can pin a <tenant>_ro user to its tenant's rows with row
 // policies; it can also grant it every row (the reference deployment does for

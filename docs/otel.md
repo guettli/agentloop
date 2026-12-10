@@ -1,18 +1,19 @@
 # Observability: logs, metrics, traces
 
-AgentLoop is both an OpenTelemetry *producer* and an OpenTelemetry *reader*.
-It emits all three signals — logs, metrics and traces — over OTLP, and it
-reads spans and logs back to render the CI viewer at `/ci/<traceID>`.
+AgentLoop is an OpenTelemetry *producer*. It can emit all three signals —
+logs, metrics and traces — over OTLP. Traces are disabled fleet-wide
+(`OTEL_TRACES_EXPORTER=none`): nothing read them, and the `/ci/` trace viewer
+that used to render them has been removed.
 
 In production, the daemon and worker Pods emit OTLP to an
 in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
 The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
-logs and traces to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
+logs to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
 VictoriaMetrics.
 
 ```
  agentloop daemon / worker                    Dagger, other producers
-   • traces  (tracing)                                     │
+   • traces  (tracing, off)                                │
    • metrics (metrics)                                     │
    • logs    (logging)                                     │
             │                                              │
@@ -24,7 +25,7 @@ VictoriaMetrics.
                      • attaches tenant JWT
                                 │
                     ┌───────────┴───────────┐
-       (logs/traces)│                       │ (metrics)
+              (logs)│                       │ (metrics)
                     ▼                       ▼
             otelhouse gateway        VictoriaMetrics
           • verifies tenant JWT
@@ -32,13 +33,12 @@ VictoriaMetrics.
                     │
                     ▼
           shared ClickHouse
-          (traces + logs)
+              (logs)
                     │
                     │ SQL (read-only; tenant scoping optional)
                     ▼
               agentloop daemon
-                • /ci/<traceID> viewer (spans + logs)
-                • /forge-api historical usage panel (metrics)
+                • /explore query workbench (logs)
 ```
 
 ## Configuration
@@ -87,13 +87,12 @@ export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9
 ```
 
 `CLICKHOUSE_DSN` is optional (issue #1036): without it, or if ClickHouse is
-unreachable at startup, the daemon logs a warning and the CI trace viewer,
-`/explore` answer 503 (the forge-API usage panel reads VictoriaMetrics via
+unreachable at startup, the `/explore` query workbench is disabled (the forge-API usage panel reads VictoriaMetrics via
 `VICTORIAMETRICS_URL` instead). The read side is
 *not* a separate database: what the read-only user sees of the shared tables is
 decided in ClickHouse. otelhouse can scope it with **row policies** on
 `ResourceAttributes['tenant']` to agentloop's own rows. Without row policies,
-the CI viewer and `/explore` show all tenants' logs and traces to anyone
+`/explore` shows all tenants' logs to anyone
 logged into the Web UI. Treat Web UI access accordingly.
 
 Logging has two knobs of its own:
@@ -118,8 +117,8 @@ strings, all of which can carry a token; redacting at the handler means a
 call site *cannot* forget to.
 
 Records also carry the active trace context, so a line emitted inside a span
-carries `trace_id` and `span_id` and lands next to that span in the
-`/ci/<traceID>` viewer.
+(or in a worker that inherited a `traceparent`) carries `trace_id` and
+`span_id`, which groups the lines of one run.
 
 Records fan out to **stderr and OTLP**. stderr stays in the list even when
 OTLP is on: local logs are the first thing anyone reaches for when the
@@ -171,13 +170,13 @@ metric-backed alternative to the in-process shoutrrr notifier described in
 
 ### Traces
 
-See "agentloop emits its own traces" below. Spans land in `otel_traces`, and
-the log records emitted inside them in `otel_logs`, joined on `TraceId`.
+Off fleet-wide: deployments set `OTEL_TRACES_EXPORTER=none`, so `Setup`
+installs no exporter. The instrumentation below stays in the code and costs
+nothing while the global provider is the no-op.
 
-## agentloop emits its own traces
+## agentloop's trace instrumentation
 
-agentloop was an OTel *reader* long before it was a producer: it rendered
-Dagger's spans while emitting none of its own. It now emits.
+When span export is on, this is what agentloop emits:
 
 - **The tick is the root span.** `loop.Runner.Run` opens `tick` (attribute
   `agentloop.loop`), and everything the tick does hangs under it. The span's
@@ -191,8 +190,7 @@ Dagger's spans while emitting none of its own. It now emits.
   worker, running in a separate process, clones the repo and runs the
   agent. The trace context is stamped onto the worker at start, so the
   multi-minute, cross-process part of a run — the part that is actually
-  hard to debug — is one waterfall in the `/ci/<traceID>` viewer instead of
-  two unrelated traces.
+  hard to debug — is one waterfall instead of two unrelated traces.
 - **Log lines join the trace.** The logging layer reads the span from the
   context, so a log emitted inside a span carries `trace_id`/`span_id`.
 
@@ -214,11 +212,11 @@ restart the daemon, the dependency would still be down, and the daemon
 would crash-loop — turning someone else's outage into ours while destroying
 the in-flight tick and the adopted worker jobs.
 
-ClickHouse is checked by **neither** probe. It backs the CI viewer, which
-is a nice-to-have: with it down the daemon still receives webhooks, still
+ClickHouse is checked by **neither** probe. It backs the `/explore` query
+workbench, which is a nice-to-have: with it down the daemon still receives webhooks, still
 runs ticks, still dispatches agents. Failing readiness on it would pull the
 webhook receiver out of the load balancer and silently stop deliveries over
-a broken trace page. The viewer returns its own 503 instead.
+a broken query page.
 
 ## Producing telemetry from another process
 
@@ -238,23 +236,17 @@ whichever your exporter prefers.
 
 ### AgentLoop's own CI
 
-AgentLoop's GitHub CI runs on GitHub-hosted runners and **exports no spans**.
-The runners can't reach the in-cluster collector, and no OTLP credential
-exists as a GitHub secret (#1012). Before the open-source flip it ran on
-self-hosted runners in the cluster and posted a `/ci/<TRACE_ID>` link per run
-(#1062). To trace a run yourself, run `task ci` with the OTLP variables
-from the snippet above, plus a W3C `TRACEPARENT`
-(`00-<32 hex trace id>-<16 hex span id>-01`) so you know the trace id to
-open at `/ci/<traceID>`. The viewer keys
-per-commit comparisons on the `ci.*` resource attributes (`ci.repo`,
-`ci.commit`, `ci.branch`, `ci.event`, `ci.run_id`, `ci.run_attempt`,
-`ci.actor`); set them through `OTEL_RESOURCE_ATTRIBUTES`.
+AgentLoop's GitHub CI runs on GitHub-hosted runners and **exports no
+telemetry**. The runners can't reach the in-cluster collector, and no OTLP
+credential exists as a GitHub secret (#1012). Before the open-source flip it
+ran on self-hosted runners in the cluster and posted a `/ci/<TRACE_ID>` trace
+link per run (#1062); both that link and the viewer are gone.
 
 ## Agents can query the production observability stack
 
 Beyond agentloop's own telemetry, worker agents can read the **production
 observability stack** live — the same VictoriaMetrics (metrics), otelhouse
-ClickHouse (logs + traces) and Parca (CPU profiles) the weekly
+ClickHouse (logs) and Parca (CPU profiles) the weekly
 `monitoring-report` reviews — instead of only reading a pre-generated report
 (issue #1132). It gets its own **read-only** credential rather than the
 daemon's `CLICKHOUSE_DSN` (`agentloop_ro`), which may be row-policy-limited to
@@ -295,31 +287,11 @@ endpoint is `GET /api/v1/forge-api/usage`; it returns `503` with
 `code: "clickhouse-not-configured"` when the daemon has no usage store
 wired, so the SPA can render a clean "not configured" state.
 
-## Viewing runs
-
-- `GET /ci/` — index of recent CI runs (status, service, pipeline, repo,
-  branch, commit, duration, link to the trace page), reachable from the **CI**
-  link in the Web UI's top bar.
-
-  It lists **CI traces only**: a trace qualifies by carrying `ci.commit` (what
-  a workflow sets deliberately) or `dagger.io/git.ref` (what the Dagger CLI
-  stamps on its own). The daemon shares this tenant and emits a span per forge
-  API call, so without that filter a 200-row listing covered about ten seconds
-  of daemon traffic and not one CI run. Daemon traces are still reachable by id
-  at `/ci/<traceID>` and queryable at `/explore`.
-
-  The scan is bounded to the last 30 days.
-- `GET /ci/<traceID>` — static HTML page for a single run. The span tree is
-  collapsible and the per-span logs hide behind a `Logs` toggle so noisy
-  steps don't drown out the rest of the page.
-
 ## Storage and retention
 
-Spans, logs and metrics land in the contrib clickhouseexporter's
-`otel_traces`, `otel_logs` and `otel_metrics_*` tables. Resource attributes
-are stored as `Map(LowCardinality(String), String)`, so the viewer
-reconstructs a full trace with a single `SELECT … WHERE TraceId = ?` per
-table — and the same map is what row policies, where configured, filter on.
+Logs land in the contrib clickhouseexporter's `otel_logs` table. Resource
+attributes are stored as `Map(LowCardinality(String), String)`, which is what
+row policies, where configured, filter on.
 
 Retention is owned by the otelhouse ClickHouse TTL. The daemon runs no
 purge loop.
