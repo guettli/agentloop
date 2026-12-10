@@ -43,7 +43,8 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 	noop := func(context.Context) error { return nil }
 
 	// OTEL_LOGS_EXPORTER=none disables OTLP log export while leaving traces
-	// (their own setup, unaffected) alone. It is set once a node-level
+	// (their own setup, unaffected; OTEL_TRACES_EXPORTER=none is the twin in
+	// internal/tracing) alone. It is set once a node-level
 	// collector scrapes this Pod's stdout: shipping the same lines a second
 	// time over OTLP would double them in ClickHouse. "none" is the standard
 	// OpenTelemetry SDK convention for "export this signal nowhere".

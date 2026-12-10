@@ -24,12 +24,19 @@
 // With OTEL_EXPORTER_OTLP_ENDPOINT unset, Setup installs nothing and tracing is
 // a no-op. That is the common case for the local CLI subcommands (doctor, init,
 // status), which must not try to reach a gateway that is not there.
+//
+// OTEL_TRACES_EXPORTER=none (case-insensitive, the standard SDK convention for
+// "export this signal nowhere") turns span export off too, while the shared
+// endpoint stays set for metrics and logs. It mirrors OTEL_LOGS_EXPORTER=none
+// in internal/logging, and is how a deployment drops traces without losing the
+// other two signals.
 package tracing
 
 import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -59,6 +66,16 @@ const scopeName = "github.com/guettli/agentloop"
 // grace period and exceeding it gets us SIGKILLed mid-flush anyway.
 const shutdownTimeout = 5 * time.Second
 
+// exportEnabled reports whether the environment asks for spans to be exported.
+// OTEL_TRACES_EXPORTER=none wins over a configured endpoint: the endpoint is
+// shared with metrics and logs, so it cannot be unset just to silence traces.
+func exportEnabled() bool {
+	if strings.EqualFold(os.Getenv("OTEL_TRACES_EXPORTER"), "none") {
+		return false
+	}
+	return os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
+}
+
 // Tracer returns the process tracer. Safe before Setup: the global provider
 // defaults to a no-op, so instrumentation can be written unconditionally and
 // call sites need no "is tracing on" branch.
@@ -73,7 +90,10 @@ func Tracer() trace.Tracer { return otel.Tracer(scopeName) }
 // into the forge HTTP calls a tick makes.
 //
 // A missing OTEL_EXPORTER_OTLP_ENDPOINT is not an error — it means "tracing off".
-// Setup returns a no-op shutdown and leaves the global no-op provider in place.
+// So does OTEL_TRACES_EXPORTER=none, which is the only way to switch traces off
+// when the endpoint is set because metrics and logs share it. Either way Setup
+// returns a no-op shutdown and leaves the global no-op provider in place; the
+// propagator is still installed.
 func Setup(ctx context.Context) (shutdown func(context.Context) error, err error) {
 	noop := func(context.Context) error { return nil }
 
@@ -87,7 +107,7 @@ func Setup(ctx context.Context) (shutdown func(context.Context) error, err error
 		propagation.Baggage{},
 	))
 
-	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") == "" {
+	if !exportEnabled() {
 		return noop, nil
 	}
 

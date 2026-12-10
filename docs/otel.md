@@ -68,6 +68,12 @@ gateway overwrites `ResourceAttributes['tenant']`. Without a valid token the
 gateway rejects the export and the signal is silently lost (telemetry never
 fails the work).
 
+To keep the endpoint (metrics and logs need it) but drop one signal, use the
+standard SDK switch for that signal: `OTEL_TRACES_EXPORTER=none` stops span
+export, `OTEL_LOGS_EXPORTER=none` stops OTLP log export (case-insensitive).
+The W3C propagator is installed either way, so an inherited `traceparent`
+still stamps `trace_id` onto log lines.
+
 **With no endpoint set, export is off and costs nothing.** That is the normal
 state for the local subcommands (`doctor`, `init`, `status`). An unreachable
 gateway or collector never keeps agentloop down: telemetry is not a dependency of doing
