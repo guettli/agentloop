@@ -719,7 +719,7 @@ func recordInstallHistory(dataDir string) {
 // cost. otelhouse can pin a <tenant>_ro user to its tenant's rows with row
 // policies; it can also grant it every row (the reference deployment does for
 // agentloop_ro, gitops#1045), and then everyone logged into the Web UI can
-// read every tenant's logs and traces through /explore. agentloop deliberately
+// read every tenant's logs through /explore. agentloop deliberately
 // filters nothing itself — a predicate in Go would look like a security
 // boundary without being one.
 //

@@ -109,7 +109,7 @@ loop/sre-reviewed` transitions.
 The `sre` prompt ([`internal/config/defaults/sre.md`](../internal/config/defaults/sre.md))
 tells the agent to anchor to the alert window/target, confirm or extend the
 summary with its own follow-up queries, ground every claim in a quoted metric /
-log / span / profile frame, and then either open a focused PR or post a
+log / profile frame, and then either open a focused PR or post a
 conclusion. The PR path gates on CI (`loop/sre-ci-pending`) exactly like the
 `code` prompt; the conclusion path uses the `no-fix` route to reach
 `loop/sre-reviewed` without waiting for a PR.

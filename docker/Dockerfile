@@ -111,7 +111,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # clickhouse-client and grpcurl are the query CLIs the agent uses to read the
 # production observability stack live (issue #1132): clickhouse-client speaks
-# the native protocol to otelhouse's ClickHouse (logs + traces), and grpcurl
+# the native protocol to otelhouse's ClickHouse (logs), and grpcurl
 # drives Parca's ConnectRPC profile API. VictoriaMetrics needs no extra client
 # — its Prometheus-compatible HTTP API is reached with the curl installed above.
 # Both are single static binaries fetched at a pinned version (tracked by the

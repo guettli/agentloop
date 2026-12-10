@@ -13,9 +13,8 @@ sections, each pure data — no analysis has been done yet:
 - **Infrastructure metrics (VictoriaMetrics)** — per cluster: OOM kills, minimum
   memory available, peak memory PSI, minimum CPU idle, peak load, disk headroom,
   scrape-down count, and the top pods by peak CPU and memory.
-- **Telemetry (otelhouse logs + traces)** — log counts by severity, top
-  error/fatal log sources, trace error vs ok totals, top error spans, slowest
-  spans.
+- **Logs (otelhouse)** — log counts by severity and the top error/fatal log
+  sources.
 - **GitHub activity** — issues/PRs opened, closed, merged per repo, and the
   titles of issues closed.
 - **CPU profiles (Parca)** — the top CPU functions (with file:line) of the

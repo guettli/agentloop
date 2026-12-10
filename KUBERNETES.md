@@ -2200,7 +2200,7 @@ repo- and issue-scoped Secrets without editing the template.
 **Live production observability (read-only).** The worker image bakes
 `clickhouse-client` and `grpcurl`, so agents can query the production
 observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
-(logs + traces) and Parca (CPU profiles) — the same systems the weekly
+(logs) and Parca (CPU profiles) — the same systems the weekly
 `monitoring-report` reviews (issue #1132). Inject the endpoints and a
 **read-only** credential on `agentloop-worker-env`:
 

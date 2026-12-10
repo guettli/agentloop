@@ -23,11 +23,11 @@ environment variables that are **optional** — check each is set and non-empty
 before you rely on it, and say so plainly in your report when one is missing
 rather than guessing:
 
-- **Logs & traces — otelhouse ClickHouse** (`OTEL_CLICKHOUSE_HOST`,
+- **Logs — otelhouse ClickHouse** (`OTEL_CLICKHOUSE_HOST`,
   `OTEL_CLICKHOUSE_PORT`, `OTEL_CLICKHOUSE_USER`, `OTEL_CLICKHOUSE_PASSWORD`,
   `OTEL_CLICKHOUSE_DATABASE`), queried with `clickhouse-client`. The acpx
-  transcript and worker stderr land here in `otel_logs`; agent/tool spans land
-  in `otel_traces`. This is your primary source.
+  transcript and worker stderr land here in `otel_logs`. This is your primary
+  source.
 - **Metrics — VictoriaMetrics** (`$VICTORIAMETRICS_URL`, Prometheus HTTP API,
   no auth), queried with `curl -sG "$VICTORIAMETRICS_URL/api/v1/query"`.
 - **CPU profiles — Parca** (`$PARCA_ADDR`, ConnectRPC/gRPC), queried with
@@ -68,7 +68,7 @@ Structure it as:
 - A one-line **verdict**: the single most impactful harness gap you found, or
   "no harness gaps found this cycle" if the run history is clean.
 - **Findings** — one entry per distinct gap, most impactful first. For each:
-  the concrete evidence (the quoted log line, span, or metric and which run it
+  the concrete evidence (the quoted log line or metric and which run it
   came from), how often it recurred, and the runs it cost.
 - **Fixes** — for each finding, the specific, actionable change (add tool X to
   the worker image, grant the `FOO_TOKEN` secret, raise the memory limit, fix

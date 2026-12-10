@@ -247,9 +247,9 @@ kubectl -n agentloop create secret generic agentloop-worker-env \
 |---|---|---|
 | `VICTORIAMETRICS_URL` | metrics | Prometheus HTTP API, no auth. Reuses the name the daemon reads. |
 | `PARCA_ADDR` | CPU profiles | Parca ConnectRPC address (`host:port`), plaintext, no auth. |
-| `OTEL_CLICKHOUSE_HOST` / `_PORT` | logs + traces | ClickHouse native protocol (port 9000). |
-| `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs + traces | A read-only user, **distinct** from the daemon's `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
-| `OTEL_CLICKHOUSE_DATABASE` | logs + traces | Usually `otel` (the `otel_logs` / `otel_traces` tables). |
+| `OTEL_CLICKHOUSE_HOST` / `_PORT` | logs | ClickHouse native protocol (port 9000). |
+| `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs | A read-only user, **distinct** from the daemon's `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
+| `OTEL_CLICKHOUSE_DATABASE` | logs | Usually `otel` (the `otel_logs` table). |
 
 The hostnames above are placeholders;
 substitute your own. AGENTS.md documents the query recipes agents use against

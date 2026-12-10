@@ -86,7 +86,7 @@ func newServeCmd() *cobra.Command {
 
 			// Forge API usage panel reads agentloop's counter from
 			// VictoriaMetrics (issue #645), where its OTLP metrics are
-			// remote-written; ClickHouse keeps only logs and traces now. Unset
+			// remote-written; ClickHouse keeps only logs now. Unset
 			// URL -> nil -> the panel 503s.
 			var forgeUsage forgeusage.Store
 			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
