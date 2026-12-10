@@ -2,8 +2,8 @@
 //
 // It makes agentloop a span producer, so a tick and the agent runs it
 // dispatches land on one trace. A deployment that wants no traces sets
-// OTEL_TRACES_EXPORTER=none (see Setup); the propagator still carries trace
-// ids into worker Pods so log lines keep a trace_id.
+// OTEL_TRACES_EXPORTER=none (see Setup). Trace ids are still generated and
+// carried into worker Pods, so the log lines of one run share a trace_id.
 //
 // Configuration is the standard OTEL_* environment, read by the SDK itself:
 // OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (the gateway's bearer
@@ -21,15 +21,21 @@
 // collector in agentloop's namespace. The gateway verifies the JWT, stamps the
 // tenant it claims and writes through the stock clickhouseexporter.
 //
-// With OTEL_EXPORTER_OTLP_ENDPOINT unset, Setup installs nothing and tracing is
-// a no-op. That is the common case for the local CLI subcommands (doctor, init,
-// status), which must not try to reach a gateway that is not there.
+// With OTEL_EXPORTER_OTLP_ENDPOINT unset, span export is off. That is the
+// common case for the local CLI subcommands (doctor, init, status), which must
+// not try to reach a gateway that is not there.
 //
 // OTEL_TRACES_EXPORTER=none (case-insensitive, the standard SDK convention for
 // "export this signal nowhere") turns span export off too, while the shared
 // endpoint stays set for metrics and logs. It mirrors OTEL_LOGS_EXPORTER=none
 // in internal/logging, and is how a deployment drops traces without losing the
 // other two signals.
+//
+// Export off does not mean "no trace ids". Setup then installs an SDK provider
+// that samples nothing and has no exporter (see idsOnlyProvider): spans are
+// never recorded or sent, but each one still gets a valid trace and span id.
+// Those ids are what stamps trace_id onto log lines and what the TRACEPARENT
+// handed to a worker carries, so the log lines of one run stay grouped.
 package tracing
 
 import (
@@ -76,6 +82,17 @@ func exportEnabled() bool {
 	return os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
 }
 
+// idsOnlyProvider returns a tracer provider that records and exports nothing
+// but still hands out valid span contexts. NeverSample drops every span at the
+// sampling decision, after the SDK has generated its ids (a child keeps its
+// parent's trace id); with no span processor there is nowhere for a span to go
+// anyway. The global no-op provider is not enough: its spans carry an invalid
+// span context, so a root tick span would have no trace_id for the logs and
+// nothing to inject as TRACEPARENT.
+func idsOnlyProvider() *sdktrace.TracerProvider {
+	return sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
+}
+
 // Tracer returns the process tracer. Safe before Setup: the global provider
 // defaults to a no-op, so instrumentation can be written unconditionally and
 // call sites need no "is tracing on" branch.
@@ -89,26 +106,27 @@ func Tracer() trace.Tracer { return otel.Tracer(scopeName) }
 // survives the jump into a worker Pod (see internal/k8s.injectTraceparent) and
 // into the forge HTTP calls a tick makes.
 //
-// A missing OTEL_EXPORTER_OTLP_ENDPOINT is not an error — it means "tracing off".
-// So does OTEL_TRACES_EXPORTER=none, which is the only way to switch traces off
-// when the endpoint is set because metrics and logs share it. Either way Setup
-// returns a no-op shutdown and leaves the global no-op provider in place; the
-// propagator is still installed.
+// A missing OTEL_EXPORTER_OTLP_ENDPOINT is not an error — it means "export
+// off". So does OTEL_TRACES_EXPORTER=none, which is the only way to switch
+// traces off when the endpoint is set because metrics and logs share it. Both
+// cases behave the same: Setup installs idsOnlyProvider and the propagator, so
+// ids are generated and propagated but no span is recorded or exported.
 func Setup(ctx context.Context) (shutdown func(context.Context) error, err error) {
 	noop := func(context.Context) error { return nil }
 
-	// The propagator goes in unconditionally, even when nothing is exported.
-	// Extraction still works against a no-op provider, so a process that
-	// inherits a traceparent (a worker Pod, say) can pull the ids out of it —
-	// which is what lets internal/logging stamp trace_id onto that process's
-	// log lines even though it emits no spans of its own.
+	// The propagator goes in unconditionally, even when nothing is exported:
+	// it injects the TRACEPARENT a worker Pod gets and extracts it on the
+	// other side, which is what lets internal/logging stamp the same trace_id
+	// onto both processes' log lines.
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
 
 	if !exportEnabled() {
-		return noop, nil
+		tp := idsOnlyProvider()
+		otel.SetTracerProvider(tp)
+		return tp.Shutdown, nil
 	}
 
 	var opts []otlptracehttp.Option

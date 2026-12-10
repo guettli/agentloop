@@ -151,10 +151,11 @@ stringData:
   # never fails the work, so nothing crashes — you just see no data).
   OTLP_JWT: "replace_me_with_the_tenant_jwt"
 
-  # Read-back DSN for the /explore query workbench. It points at otelhouse's SHARED ClickHouse as the read-only
-  # `agentloop_ro` user, not a private database. Row policies on
-  # ResourceAttributes['tenant'] may scope it to this tenant; without them it
-  # (and so every Web UI user, via /explore) reads every tenant's rows.
+  # Read-back DSN for the /explore query workbench. It points at otelhouse's
+  # SHARED ClickHouse as the read-only `agentloop_ro` user, not a private
+  # database. Row policies on ResourceAttributes['tenant'] may scope it to this
+  # tenant; without them it (and so every Web UI user, via /explore) reads
+  # every tenant's rows.
   #
   # Optional (issue #1036): without it the daemon logs a warning and /explore
   # is off.

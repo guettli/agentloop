@@ -102,15 +102,16 @@ Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
 ### Observability
 
-Both the daemon Pod and every worker Job Pod push traces, metrics **and**
-logs over OTLP straight to the multi-tenant otelhouse gateway
+Both the daemon Pod and every worker Job Pod push metrics **and** logs over
+OTLP straight to the multi-tenant otelhouse gateway
 (`otelhouse-gateway.otelhouse.svc:4318`). There is no collector in the agentloop
 namespace and nothing scrapes the Pods; the manifest sets
 `OTEL_EXPORTER_OTLP_ENDPOINT` / `_PROTOCOL` / `_HEADERS` (a Bearer `OTLP_JWT`)
 and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both, plus
 `OTEL_TRACES_EXPORTER=none`: traces are off fleet-wide, metrics and logs still
-use the endpoint. The dispatcher still injects a `TRACEPARENT` into the worker,
-so the worker's log lines carry the same `trace_id` as the tick's.
+use the endpoint. Trace ids are still generated (a never-sampling tracer, no
+exporter) and the dispatcher still injects a `TRACEPARENT` into the worker, so
+the worker's log lines carry the same `trace_id` as the tick's.
 
 Read-back (the `/explore` query workbench) goes
 through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the

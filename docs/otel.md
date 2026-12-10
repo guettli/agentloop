@@ -71,8 +71,10 @@ fails the work).
 To keep the endpoint (metrics and logs need it) but drop one signal, use the
 standard SDK switch for that signal: `OTEL_TRACES_EXPORTER=none` stops span
 export, `OTEL_LOGS_EXPORTER=none` stops OTLP log export (case-insensitive).
-The W3C propagator is installed either way, so an inherited `traceparent`
-still stamps `trace_id` onto log lines.
+With span export off, agentloop still generates trace and span ids (a tracer
+provider that samples nothing and has no exporter) and the W3C propagator
+still carries them, so log lines keep a `trace_id` and a worker's lines share
+the `trace_id` of the tick that dispatched it.
 
 **With no endpoint set, export is off and costs nothing.** That is the normal
 state for the local subcommands (`doctor`, `init`, `status`). An unreachable
@@ -118,7 +120,8 @@ call site *cannot* forget to.
 
 Records also carry the active trace context, so a line emitted inside a span
 (or in a worker that inherited a `traceparent`) carries `trace_id` and
-`span_id`, which groups the lines of one run.
+`span_id`, which groups the lines of one run. This works with span export off:
+the ids are generated and propagated, only the spans themselves are dropped.
 
 Records fan out to **stderr and OTLP**. stderr stays in the list even when
 OTLP is on: local logs are the first thing anyone reaches for when the
@@ -170,9 +173,11 @@ metric-backed alternative to the in-process shoutrrr notifier described in
 
 ### Traces
 
-Off fleet-wide: deployments set `OTEL_TRACES_EXPORTER=none`, so `Setup`
-installs no exporter. The instrumentation below stays in the code and costs
-nothing while the global provider is the no-op.
+Off fleet-wide: deployments set `OTEL_TRACES_EXPORTER=none`. `Setup` then
+installs a tracer provider with a `NeverSample` sampler and no exporter, the
+same as when no OTLP endpoint is set. Spans are never recorded or sent, but
+each one gets valid ids, which is what keeps `trace_id` on log lines and the
+`TRACEPARENT` handed to workers. The instrumentation below stays in the code.
 
 ## agentloop's trace instrumentation
 
@@ -221,8 +226,9 @@ a broken query page.
 ## Producing telemetry from another process
 
 Any process configured with the same `OTEL_EXPORTER_OTLP_*` env vars lands
-its signals in the same ClickHouse, under the tenant its JWT claims —
-Dagger pipelines included:
+its logs in the same ClickHouse, under the tenant its JWT claims. Spans are
+dropped fleet-wide (the collector discards them), so pointing Dagger here
+gets you its logs, not a trace:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://otelhouse.example.com"
