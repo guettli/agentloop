@@ -3,8 +3,8 @@
 // backed by a process-local *prometheus.Registry that Handler() scrapes, and —
 // when OTEL_EXPORTER_OTLP_ENDPOINT (or ..._METRICS_ENDPOINT) is set — a periodic
 // OTLP reader that pushes to the same multi-tenant otelhouse gateway
-// internal/tracing sends spans to. Nothing scrapes agentloop on the cluster's
-// behalf; the push is how meters reach ClickHouse.
+// internal/logging sends logs to. Nothing scrapes agentloop on the cluster's
+// behalf; the push is how meters reach VictoriaMetrics.
 //
 // The registry is process-local: counters accumulate from the first tick after
 // start and reset to zero on restart. Consumers handle the reset transparently

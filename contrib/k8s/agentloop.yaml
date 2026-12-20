@@ -126,7 +126,7 @@ subjects:
 ---
 # The leader's Secret. Workers do NOT load it with envFrom (issue #1541): the
 # worker PodSpec below picks only GITHUB_TOKEN and OTLP_JWT out of it with
-# secretKeyRef, so CLICKHOUSE_DSN, AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
+# secretKeyRef, so AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
 # and any admin token stay leader-only. `agentloop doctor --profile worker`
 # fails if one of them reaches a worker.
 apiVersion: v1
@@ -150,16 +150,6 @@ stringData:
   # every export is rejected and the signals are silently lost (telemetry
   # never fails the work, so nothing crashes — you just see no data).
   OTLP_JWT: "replace_me_with_the_tenant_jwt"
-
-  # Read-back DSN for the /explore query workbench. It points at otelhouse's
-  # SHARED ClickHouse as the read-only `agentloop_ro` user, not a private
-  # database. Row policies on ResourceAttributes['tenant'] may scope it to this
-  # tenant; without them it (and so every Web UI user, via /explore) reads
-  # every tenant's rows.
-  #
-  # Optional (issue #1036): without it the daemon logs a warning and /explore
-  # is off.
-  CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
 # the SSH env + volumes in the worker PodSpec to take the credential helper out
@@ -471,12 +461,12 @@ spec:
             # - name: AGENTLOOP_LOG_LEVEL
             #   value: debug
           envFrom:
-            # Forge tokens and the optional CLICKHOUSE_DSN.
+            # Forge tokens and OTLP_JWT.
             - secretRef:
                 name: agentloop-secrets
-          # /livez checks nothing external on purpose (a ClickHouse outage must
+          # /livez checks nothing external on purpose (a telemetry outage must
           # not restart the daemon and destroy the in-flight tick); /readyz
-          # checks the config DB and the passkey store, but not ClickHouse.
+          # checks the config DB and the passkey store, but not VictoriaMetrics.
           livenessProbe:
             httpGet: { path: /livez, port: http }
             periodSeconds: 10

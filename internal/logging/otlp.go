@@ -33,9 +33,8 @@ const serviceName = "agentloop"
 // multi-tenant otelhouse gateway, and returns the slog.Handler that feeds it.
 //
 // Why this exists: slog alone writes to stderr, which reaches `kubectl logs`
-// and nothing else. The spans and metrics agentloop emits land in ClickHouse,
-// so without this the one signal you most want beside a span — the log line the
-// code actually wrote — is the one signal missing from the viewer.
+// and nothing else. The gateway forwards these records to the fleet log store
+// (Grafana Loki), where they are queryable beside every other tenant's logs.
 //
 // Returns (nil, no-op) when no OTLP endpoint is configured, which is the normal
 // state for the local subcommands.
@@ -46,7 +45,7 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 	// (their own setup, unaffected; OTEL_TRACES_EXPORTER=none is the twin in
 	// internal/tracing) alone. It is set once a node-level
 	// collector scrapes this Pod's stdout: shipping the same lines a second
-	// time over OTLP would double them in ClickHouse. "none" is the standard
+	// time over OTLP would double them in the log store. "none" is the standard
 	// OpenTelemetry SDK convention for "export this signal nowhere".
 	if strings.EqualFold(os.Getenv("OTEL_LOGS_EXPORTER"), "none") {
 		return nil, noop, nil
@@ -72,8 +71,8 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 
 	// Same resource as internal/tracing: WithFromEnv picks up
 	// OTEL_RESOURCE_ATTRIBUTES, which is where the deployment sets
-	// tenant=agentloop — the attribute ClickHouse row policies (where
-	// configured) key on.
+	// tenant=agentloop — the attribute the log store indexes as the
+	// `tenant` label.
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
@@ -110,7 +109,7 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 // It exists for the OTLP sink specifically. The stderr level is deliberately
 // operator-tunable (AGENTLOOP_LOG_LEVEL) because `kubectl logs` at debug is how
 // you watch a misbehaving Pod — but debug records are not worth shipping to and
-// storing in ClickHouse: they were ~98% of every log row there, almost all of
+// storing in the log store: they were ~98% of every log row there, almost all of
 // it dashboard-tick noise (webui: issues() built and friends). Flooring the
 // OTLP sink at info keeps stderr as verbose as the operator wants while the
 // telemetry backend only ever receives info and above.

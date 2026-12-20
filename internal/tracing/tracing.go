@@ -8,8 +8,7 @@
 // Configuration is the standard OTEL_* environment, read by the SDK itself:
 // OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (the gateway's bearer
 // or tenant JWT), OTEL_RESOURCE_ATTRIBUTES (the deployment already sets
-// tenant=agentloop here, which is what row policies in the shared otelhouse
-// ClickHouse, where configured, scope an instance's reads by).
+// tenant=agentloop here).
 //
 // When AGENTLOOP_OTLP_TOKEN_FILE is set (see internal/otlpauth), the exporter
 // presents the file's contents as a bearer token on every request rather than
@@ -19,7 +18,8 @@
 //
 // Spans go straight to the multi-tenant otelhouse gateway — there is no
 // collector in agentloop's namespace. The gateway verifies the JWT, stamps the
-// tenant it claims and writes through the stock clickhouseexporter.
+// tenant it claims and forwards to its backends. The reference fleet stores no
+// traces any more (since 2026-12-10) and runs with OTEL_TRACES_EXPORTER=none.
 //
 // With OTEL_EXPORTER_OTLP_ENDPOINT unset, span export is off. That is the
 // common case for the local CLI subcommands (doctor, init, status), which must
@@ -59,8 +59,8 @@ import (
 )
 
 // ServiceName is the service.name every span, log and metric from this process
-// carries. It is what separates agentloop's own traces from the Dagger CI
-// traces that share the ClickHouse tables.
+// carries. It is what separates agentloop's own telemetry from other services
+// sharing the fleet's stores.
 const ServiceName = "agentloop"
 
 // scopeName namespaces the tracer. Spans carry it as the instrumentation scope,
@@ -144,8 +144,7 @@ func Setup(ctx context.Context) (shutdown func(context.Context) error, err error
 	}
 
 	// WithFromEnv pulls in OTEL_RESOURCE_ATTRIBUTES, which is where the
-	// deployment sets tenant=agentloop — the attribute ClickHouse row
-	// policies (where configured) key on. Merging rather than replacing keeps
+	// deployment sets tenant=agentloop. Merging rather than replacing keeps
 	// that working.
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(),

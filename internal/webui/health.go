@@ -7,7 +7,7 @@ import (
 // The three probe endpoints, and the reason they are not the same handler.
 //
 // Liveness answers "is this process wedged, should Kubernetes kill it". It
-// must therefore depend on NOTHING external. If liveness pinged ClickHouse or
+// must therefore depend on NOTHING external. If liveness pinged VictoriaMetrics or
 // the config DB, an outage in either would fail the probe, Kubernetes would
 // restart the daemon, the dependency would still be down, and the daemon would
 // crashloop — turning someone else's outage into ours while destroying the
@@ -18,11 +18,11 @@ import (
 // Service endpoints". That one does check dependencies — but only the ones the
 // daemon genuinely cannot serve without.
 //
-// ClickHouse is checked by NEITHER. It backs the /explore query workbench,
-// which is a nice-to-have: with it down the daemon still receives webhooks,
-// still runs ticks, still dispatches agents. Failing readiness on it would pull
-// the webhook receiver out of the Service and silently stop deliveries over a
-// broken query page.
+// The metric store (VictoriaMetrics) is checked by NEITHER. It backs only the
+// forge-API usage panel, which is a nice-to-have: with it down the daemon still
+// receives webhooks, still runs ticks, still dispatches agents. Failing
+// readiness on it would pull the webhook receiver out of the Service and
+// silently stop deliveries over a broken panel.
 
 // handleLivez reports that the process is running and the mux is answering.
 // It checks nothing else, on purpose — see the comment above.

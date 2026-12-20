@@ -34,7 +34,7 @@ type Sample struct {
 }
 
 // Write seeds a fixture set of forge-API call samples so tests can exercise
-// the ForgeAPIUsage read path without a live ClickHouse. Calling this flips
+// the ForgeAPIUsage read path without a live VictoriaMetrics. Calling this flips
 // Memory into "forge-api-usage capable" mode: before the first write
 // ForgeAPIUsage reports a "not configured" style error.
 func (m *Memory) Write(samples []Sample) {

@@ -22,9 +22,8 @@ const forgeAPICallsMetric = "agentloop_forge_api_requests_total"
 // Prometheus-compatible instant query against VictoriaMetrics.
 //
 // agentloop pushes its OTLP metrics to an in-cluster collector that
-// remote-writes them to VictoriaMetrics, so the counter now lives there rather
-// than in otelhouse's ClickHouse. Only the metric-backed usage panel reads
-// from here.
+// remote-writes them to VictoriaMetrics, so the counter lives there. Only the
+// metric-backed usage panel reads from here.
 type VictoriaMetrics struct {
 	baseURL string
 	http    *http.Client
@@ -57,8 +56,8 @@ func promLabel(g GroupBy) (string, bool) {
 // as an instant query. increase() derives the per-series counter delta over the
 // window and is counter-reset aware, so a daemon restart mid-window only zeroes
 // that series' contribution rather than skewing the ranking negative -- the
-// same intent as the ClickHouse max-min query this replaced. The {label!=""}
-// matcher reproduces that query's filter dropping the empty key.
+// same intent as the earlier ClickHouse max-min query. The {label!=""}
+// matcher drops the empty key, as that query did.
 func (v VictoriaMetrics) ForgeAPIUsage(ctx context.Context, window time.Duration, groupBy GroupBy, limit int) ([]Row, error) {
 	if window <= 0 {
 		window = 24 * time.Hour
