@@ -60,9 +60,9 @@ start outside a Pod. A single-node k3s is enough:
 2. Add a repo through the Web UI and
    [authenticate the agent](KUBERNETES.md#agent-authentication).
 
-Telemetry (an OTLP gateway, ClickHouse for the `/explore` workbench, VictoriaMetrics
-for the forge-API usage panel) is optional;
-without it the daemon logs a warning and those views are off.
+Telemetry (an OTLP gateway for logs and metrics, VictoriaMetrics for the
+forge-API usage panel) is optional; without it the daemon logs a warning and
+that panel is off.
 
 [KUBERNETES.md](KUBERNETES.md) has the walkthrough ("Quickstart on k3s") and
 the full deployment model.

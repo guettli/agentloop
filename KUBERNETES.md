@@ -93,7 +93,7 @@ it, adjust:
 - the `storageClassName` on the PVC (any `ReadWriteOnce` class; blank uses the
   cluster default, e.g. `local-path` on k3s),
 - the tokens in the `Secret`: the forge token, plus the optional per-tenant
-  `OTLP_JWT` and `CLICKHOUSE_DSN` (see "Observability" below). Keep the
+  `OTLP_JWT` (see "Observability" below). Keep the
   `OTLP_JWT` key even without a telemetry gateway, because the worker
   PodSpec references it; a placeholder value is fine.
 - add repos through the Web UI — see "Delivering the repo config" below.
@@ -113,13 +113,11 @@ use the endpoint. Trace ids are still generated (a never-sampling tracer, no
 exporter) and the dispatcher still injects a `TRACEPARENT` into the worker, so
 the worker's log lines carry the same `trace_id` as the tick's.
 
-Read-back (the `/explore` query workbench) goes
-through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
-read-only `agentloop_ro` user. There is no private database: which rows that
-user sees is decided in ClickHouse. Row policies on the tenant resource
-attribute can scope it to its tenant; without them,
-`/explore` shows every tenant's rows to anyone logged into the Web UI. The full picture is in
-[docs/otel.md](docs/otel.md).
+agentloop reads none of this back itself except the forge-API usage counter
+(from VictoriaMetrics, `VICTORIAMETRICS_URL`). Logs are queried in the fleet's
+log store (Grafana Loki), not through the Web UI; the reference deployment
+retired its ClickHouse and the `/explore` workbench that read it. The full
+picture is in [docs/otel.md](docs/otel.md).
 
 ### The daemon's HTTP surface and probes
 
@@ -129,8 +127,6 @@ the Web UI and the forge webhook receiver on `:8080` — on
 top of the RBAC, the `agentloop-job-template` ConfigMap, the `repo-data` PVC and
 the `agentloop-runstore` Service. Two things it needs:
 
-- `CLICKHOUSE_DSN` in the `Secret` is optional (issue #1036): without it, or
-  with ClickHouse unreachable, the daemon logs a warning and `/explore` is off.
 - `AGENTLOOP_PG_DSN` (optional) turns on the run database (agentloop#1516 C2):
   a Postgres that keeps a durable copy of every run's RunStore files (prompt,
   acpx-config, output.json, stderr, session snapshot). The files on the volume
@@ -160,10 +156,10 @@ the `agentloop-runstore` Service. Two things it needs:
   ```
 
 `/livez` (aliased as `/healthz`) deliberately checks **nothing external**: if it
-pinged ClickHouse or the config DB, someone else's outage would restart the
-daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
-checks the config DB and the passkey store — but not ClickHouse, whose loss
-degrades only the `/explore` workbench.
+pinged VictoriaMetrics or the config DB, someone else's outage would restart
+the daemon and destroy the in-flight tick plus the adopted worker Jobs.
+`/readyz` checks the config DB and the passkey store — but not
+VictoriaMetrics, whose loss degrades only the forge-API usage panel.
 
 ### Delivering the repo config
 
@@ -412,7 +408,7 @@ everything else in it stays leader-only:
   [worker secrets](docs/worker-secrets.md#forge-token-per-run-github-app-tokens-in-progress-1623).
 * **Never `envFrom: agentloop-secrets` in the worker template.** A worker runs
   an untrusted agent; `envFrom` would hand it `AGENTLOOP_TOKEN_ENC_KEY`,
-  `AGENTLOOP_WEBHOOK_SECRET`, `CLICKHOUSE_DSN`, any `*_ADMIN_TOKEN` and
+  `AGENTLOOP_WEBHOOK_SECRET`, `SOPS_AGE_KEY`, any `*_ADMIN_TOKEN` and
   whatever else the leader's Secret holds. `agentloop doctor --profile worker`
   (check `isolation.worker`) fails when one of those reaches a worker, or when
   a ServiceAccount token is mounted.
@@ -1400,9 +1396,9 @@ webhook receiver on `:8080`. To reach it from outside the cluster, put a
 ingress controller, and set `--passkey-domain` and `--origins` to the public hostname —
 WebAuthn refuses non-HTTPS origins other than `localhost`.
 
-`serve` takes the same optional `CLICKHOUSE_DSN` the daemon does (for
-`/explore`), and it exposes the same probe endpoints —
-wire them the same way:
+`serve` takes the same optional `VICTORIAMETRICS_URL` the daemon does (for the
+forge-API usage panel), and it exposes the same probe endpoints — wire them the
+same way:
 
 ```yaml
 livenessProbe:
@@ -1411,7 +1407,7 @@ readinessProbe:
   httpGet: { path: /readyz, port: http }
 ```
 
-`/livez` checks nothing external, so a ClickHouse or forge outage cannot
+`/livez` checks nothing external, so a metric-store or forge outage cannot
 restart the Pod; `/readyz` checks the config DB and the passkey store, so a Pod
 that cannot authenticate anyone leaves the Service endpoints instead of serving
 broken logins. Both are unauthenticated (the kubelet carries no session cookie)
@@ -1500,7 +1496,6 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for `/explore`. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` may scope it), not a private cluster. Optional | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
@@ -1908,12 +1903,8 @@ and its span carry `claudeCredentialMode`, one of `oauth`, `setup-token` or
 provider is answerable from the logs after the fact:
 
 ```sh
-clickhouse-client --host "$OTEL_CLICKHOUSE_HOST" --port "$OTEL_CLICKHOUSE_PORT" \
-  --user "$OTEL_CLICKHOUSE_USER" --password "$OTEL_CLICKHOUSE_PASSWORD" \
-  --database "$OTEL_CLICKHOUSE_DATABASE" --query \
-  "SELECT LogAttributes['claudeCredentialMode'] AS mode, count()
-   FROM otel_logs WHERE Body = 'run outcome'
-     AND Timestamp > now() - INTERVAL 1 DAY GROUP BY mode"
+curl -sG "$LOKI_URL/loki/api/v1/query" --data-urlencode \
+  'query=sum by (claudeCredentialMode) (count_over_time({service_name="agentloop"} | msg="run outcome" [1d]))'
 ```
 
 The escalation copy follows the mode too: a fleet parked in setup-token mode is
@@ -2198,27 +2189,23 @@ forge-token examples above (`internal/k8s/dispatcher.go`,
 adding an `envFrom` to the worker template — the convention just lets you add
 repo- and issue-scoped Secrets without editing the template.
 
-**Live production observability (read-only).** The worker image bakes
-`clickhouse-client` and `grpcurl`, so agents can query the production
-observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
-(logs) and Parca (CPU profiles) — the same systems the weekly
-`monitoring-report` reviews (issue #1132). Inject the endpoints and a
-**read-only** credential on `agentloop-worker-env`:
+**Live production observability (read-only).** Agents can query the
+production observability stack directly — VictoriaMetrics (metrics), Grafana
+Loki (logs) and Parca (CPU profiles) — the same systems the weekly
+`monitoring-report` reviews (issue #1132). Metrics and logs are HTTP APIs
+queried with `curl`; the worker image bakes `grpcurl` for Parca. There are no
+traces (removed fleet-wide on 2026-12-10). Inject the read-only endpoints on
+`agentloop-worker-env`:
 
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
   --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
-  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070 \
-  --from-literal=OTEL_CLICKHOUSE_HOST=clickhouse.monitoring.internal \
-  --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
-  --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
-  --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
-  --from-literal=OTEL_CLICKHOUSE_DATABASE=otel
+  --from-literal=LOKI_URL=http://loki.monitoring.internal:3100 \
+  --from-literal=PARCA_ADDR=parca.monitoring.internal:7070
 ```
 
 See [docs/worker-secrets.md](docs/worker-secrets.md) for the full key table and
-`AGENTS.md` for the query recipes. `OTEL_CLICKHOUSE_PASSWORD` is scrubbed from
-agent output by `internal/redact`; the rest are credential-free endpoints.
+`AGENTS.md` for the query recipes. All three are credential-free endpoints.
 
 ## Operational notes
 

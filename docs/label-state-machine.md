@@ -429,7 +429,7 @@ The `alert-report` prompt root-causes a single firing alert. An external
 adapter opens one issue per Alertmanager alert (labelled `loop/alert-report`
 plus a non-`loop/` `alert` marker), a non-AI generator writes a factual
 report into the body, and then the agent reviews that report — running live
-follow-up queries against Parca / ClickHouse / VictoriaMetrics — and posts a
+follow-up queries against Parca / Loki / VictoriaMetrics — and posts a
 **conclusion** comment before agentloop moves the issue to
 `loop/alert-report-reviewed`. It never opens a PR; when a concrete fix is
 warranted it files a follow-up `loop/code` issue. The end-to-end pattern and

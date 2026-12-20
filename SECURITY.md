@@ -51,7 +51,7 @@ What limits a worker:
   Job deadline. The RunStore only lets it read and write its own loop and
   issue, and its own run where the Pod carries the run binding.
 - Leader-only secrets (the config DB encryption key, the webhook secret, the
-  ClickHouse DSN) are not handed to workers. The shipped job template runs
+  admin forge tokens) are not handed to workers. The shipped job template runs
   `agentloop doctor --profile worker`, which fails on leader-only env vars or
   a mounted API token.
 - The model proxy (#1585) keeps the provider API key in the daemon. It is

@@ -27,7 +27,7 @@ conclusion when no code change is warranted.
 1. Read the alert payload first. It tells you the window and the target; anchor
    everything to that. Then read every data section against it.
 2. Use whatever **live query tools** are wired into this environment (Parca,
-   ClickHouse / otelhouse logs, VictoriaMetrics) to confirm or extend the
+   Loki logs, VictoriaMetrics) to confirm or extend the
    summary: narrow the time range, pull an adjacent series, follow an error log
    line to its source, or profile the implicated process. The summary is a starting point,
    not a limit — but stay scoped to *this* alert.

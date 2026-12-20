@@ -7,8 +7,8 @@ agentloop core, in the GitOps repo)
 ## Problem
 
 When an Alertmanager alert fires we want it **root-caused automatically** and a
-conclusion posted, instead of a human paging through Parca, ClickHouse
-(otelhouse) and VictoriaMetrics by hand each time. The pipeline the maintainer
+conclusion posted, instead of a human paging through Parca, Loki
+and VictoriaMetrics by hand each time. The pipeline the maintainer
 wants is:
 
 ```
@@ -32,7 +32,7 @@ AI reviews the report, runs live follow-up queries, posts a conclusion
 The built-in **`monitoring-report`** prompt
 ([`internal/config/defaults/monitoring-report.md`](../internal/config/defaults/monitoring-report.md))
 already reviews a **non-AI, machine-generated report** (built out-of-band by
-`gitops report generate`, aggregating VictoriaMetrics, otelhouse/ClickHouse,
+`gitops report generate`, aggregating VictoriaMetrics, the fleet logs (Loki),
 Parca and GitHub activity), then has the AI research and conclude — driven
 entirely by the `loop/monitoring-report → loop/monitoring-report-reviewed`
 label state machine, with no per-tick cron in agentloop core.
@@ -44,7 +44,7 @@ This issue reuses that exact machinery. The only deltas are:
 2. **A per-incident prompt** — `alert-report`, root-cause-oriented rather than
    weekly-triage-oriented.
 3. **Live backend query tools** — the AI phase may run its own follow-up
-   queries against Parca / ClickHouse / VictoriaMetrics, not just read the
+   queries against Parca / Loki / VictoriaMetrics, not just read the
    pre-baked report.
 
 Because the mechanics are the same, the closest prior design doc is
@@ -113,8 +113,8 @@ The AI phase needs *live* read access to confirm or extend the report. agentloop
 has no MCP/tool-config field of its own, so the query tools are wired at the
 **acpx / agent layer**, via the same per-repo acpx-config
 (`globalArgs` / `promptArgs` / `env` / `tools:`) that coding agents already use
-— see [AI tools](features.md#ai-tools). The tools point at Parca, ClickHouse
-(otelhouse) and VictoriaMetrics.
+— see [AI tools](features.md#ai-tools). The tools point at Parca, Loki
+and VictoriaMetrics.
 
 **Credentials note.** Because the AI phase now needs live query access, the
 worker Pod must receive **read-only** observability credentials as Kubernetes
@@ -131,7 +131,7 @@ On the `guettli/gitops` loop:
    automatically via `ReseedBuiltinPrompts`).
 2. Create the `loop/alert-report*` labels (auto-created on first tick) and the
    `alert` marker label.
-3. Set the acpx-config `tools:` / `env:` for the live Parca / ClickHouse /
+3. Set the acpx-config `tools:` / `env:` for the live Parca / Loki /
    VictoriaMetrics query tools.
 4. Deploy the Alertmanager adapter and the alert-scoped report generator.
 5. Inject the **read-only** observability Secrets into the worker.
