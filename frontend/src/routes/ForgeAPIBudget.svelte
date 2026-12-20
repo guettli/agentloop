@@ -4,7 +4,7 @@
   // an operator sees exhaustion coming before a 403 lands.
   //
   // The historical panel (issue #645) sits alongside the live view and reads
-  // from ClickHouse via /api/v1/forge-api/usage, so the ranking survives a
+  // from VictoriaMetrics via /api/v1/forge-api/usage, so the ranking survives a
   // daemon restart and stretches across days instead of the 90-minute
   // in-memory window.
   import { onMount, onDestroy } from "svelte";
@@ -23,8 +23,8 @@
   let loading = $state(true);
   let refreshHandle: number | null = null;
 
-  // ClickHouse-backed historical panel state (issue #645). Kept separate from
-  // the live-budget state so a ClickHouse outage doesn't blank the live
+  // VictoriaMetrics-backed historical panel state (issue #645). Kept separate
+  // from the live-budget state so a metric-store outage doesn't blank the live
   // dashboard.
   let usageView = $state<ForgeAPIUsageView | null>(null);
   let usageError = $state<string | null>(null);
@@ -55,7 +55,7 @@
       usageUnavailable = false;
     } catch (e) {
       if (e instanceof ApiError && e.status === 503) {
-        // Daemon has no ClickHouse wired up — surface a clean "not
+        // Daemon has no metric store wired up — surface a clean "not
         // configured" state instead of a scary error.
         usageUnavailable = true;
         usageError = null;
@@ -82,7 +82,7 @@
     if (refreshHandle != null) window.clearInterval(refreshHandle);
   });
 
-  // Reload the ClickHouse panel whenever the operator picks a new window or
+  // Reload the historical panel whenever the operator picks a new window or
   // group-by. The effect runs on mount too, so it doubles as the initial fetch
   // — but we also call loadUsage from onMount so the panel is not blank while
   // the first effect run is scheduled.
@@ -264,10 +264,10 @@
 {/if}
 
 <div class="card">
-  <h3>Historical usage (ClickHouse)</h3>
+  <h3>Historical usage (VictoriaMetrics)</h3>
   <p class="muted">
     Ranked forge API callers over a configurable window, computed from the
-    counter samples the daemon pushes over OTLP and that land in ClickHouse.
+    counter samples the daemon pushes over OTLP into VictoriaMetrics.
     Unlike the live panels above, this ranking survives daemon restarts and
     reaches back days (issue #645).
   </p>
@@ -295,7 +295,8 @@
 
   {#if usageUnavailable}
     <p class="muted">
-      ClickHouse read-back is not configured on this daemon (or OTLP metric
+      VictoriaMetrics read-back (<code>VICTORIAMETRICS_URL</code>) is not
+      configured on this daemon (or OTLP metric
       export is not wired up, so nothing was written). See
       <a href="/docs/otel">Observability</a> for the pipeline.
     </p>
