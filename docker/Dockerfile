@@ -109,18 +109,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 
-# clickhouse-client and grpcurl are the query CLIs the agent uses to read the
-# production observability stack live (issue #1132): clickhouse-client speaks
-# the native protocol to otelhouse's ClickHouse (logs), and grpcurl
-# drives Parca's ConnectRPC profile API. VictoriaMetrics needs no extra client
-# — its Prometheus-compatible HTTP API is reached with the curl installed above.
-# Both are single static binaries fetched at a pinned version (tracked by the
-# Renovate customManagers in renovate.json5). ClickHouse ships one multi-call
-# binary that dispatches on argv[0], so `clickhouse-client` is a symlink to it.
-# Like rg/fd/gh above, both are enforced by `agentloop doctor --profile worker`
-# so a missing one is a loud preflight failure, not a silent ENOENT mid-run.
+# grpcurl is the query CLI the agent uses to read Parca's ConnectRPC profile
+# API live (issue #1132). VictoriaMetrics (metrics) and Loki (logs) need no
+# extra client — their HTTP APIs are reached with the curl installed above.
+# It is a single static binary fetched at a pinned version (tracked by the
+# Renovate customManager in renovate.json5). Like rg/fd/gh above, it is
+# enforced by `agentloop doctor --profile worker` so a missing one is a loud
+# preflight failure, not a silent ENOENT mid-run.
 ARG GRPCURL_VERSION=1.9.3
-ARG CLICKHOUSE_VERSION=24.8.14.39
 RUN set -eux; \
     deb_arch="$(dpkg --print-architecture)"; \
     case "$deb_arch" in \
@@ -130,14 +126,8 @@ RUN set -eux; \
     esac; \
     curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_linux_${grpc_arch}.tar.gz" \
         | tar -xz -C /usr/local/bin grpcurl; \
-    curl -fsSL "https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-${CLICKHOUSE_VERSION}-${deb_arch}.tgz" \
-        | tar -xz -C /tmp "clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse"; \
-    mv "/tmp/clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse" /usr/local/bin/clickhouse; \
-    rm -rf "/tmp/clickhouse-common-static-${CLICKHOUSE_VERSION}"; \
-    ln -s /usr/local/bin/clickhouse /usr/local/bin/clickhouse-client; \
-    chmod +x /usr/local/bin/grpcurl /usr/local/bin/clickhouse; \
-    grpcurl --version; \
-    clickhouse-client --version
+    chmod +x /usr/local/bin/grpcurl; \
+    grpcurl --version
 
 # prek is the preferred git-hook runner (internal/clone/precommit.go). A repo
 # whose only hook config is prek.toml cannot be served by pre-commit, so
