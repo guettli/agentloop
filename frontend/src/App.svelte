@@ -115,12 +115,6 @@
   {#if meState.loaded && meState.me}
     <a href={links.changelog()}>Changelog</a>
   {/if}
-  {#if meState.loaded && meState.me}
-    <!-- The query workbench is otelhouseview's own SPA, mounted by the Go
-         binary at /explore. It is a separate app, not an SPA route, so this is
-         a real navigation — same reasoning as the Docs link below. -->
-    <a href="/explore/">Explore</a>
-  {/if}
   <!-- Docs are served by the Go binary at /docs, not an SPA route. target=_blank
        opens them in a new tab, which the window click interceptor leaves alone
        (it only hijacks same-tab, same-origin anchors). -->
