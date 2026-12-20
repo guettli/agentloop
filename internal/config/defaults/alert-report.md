@@ -28,8 +28,8 @@ report is not enough, from your own follow-up queries — then post a conclusion
 
 1. Read the alert payload first. It tells you the window and the target; anchor
    everything to that. Then read every data section against it.
-2. Use the **live query tools** wired into this environment (Parca, ClickHouse /
-   otelhouse, VictoriaMetrics) to confirm or extend the report: narrow the time
+2. Use the **live query tools** wired into this environment (Parca, Loki logs,
+   VictoriaMetrics) to confirm or extend the report: narrow the time
    range, pull an adjacent series, follow an error log line to its source, or profile
    the implicated process. The report is a starting point, not a limit — but
    stay scoped to *this* alert.

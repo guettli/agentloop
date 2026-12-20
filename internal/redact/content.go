@@ -40,8 +40,6 @@ var SecretEnvVars = []string{
 	// The model proxy's upstream key (#1585). Only the daemon holds it.
 	"MODEL_PROXY_API_KEY",
 	"AGENTLOOP_WEBHOOK_SECRET", "AGENTLOOP_TOKEN_ENC_KEY",
-	"CLICKHOUSE_DSN", "CLICKHOUSE_PASSWORD",
-	"OTEL_CLICKHOUSE_PASSWORD",
 }
 
 var (

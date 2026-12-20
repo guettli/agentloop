@@ -314,8 +314,7 @@ var serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/tok
 // untrusted agent, so any of these in its environment is a leak (issue #1541):
 // AGENTLOOP_TOKEN_ENC_KEY decrypts every Web UI user's stored forge token,
 // AGENTLOOP_WEBHOOK_SECRET forges webhook deliveries, the bootstrap tokens log
-// into the Web UI/API, CLICKHOUSE_DSN / CLICKHOUSE_PASSWORD read every tenant's
-// telemetry, SOPS_AGE_KEY decrypts a gitops repo's secrets, and MODEL_PROXY_API_KEY is
+// into the Web UI/API, SOPS_AGE_KEY decrypts a gitops repo's secrets, and MODEL_PROXY_API_KEY is
 // the provider key the model proxy keeps out of workers (#1585). Any name ending
 // in leaderOnlyEnvSuffix is also leader-only (see leaderOnlyEnvSet).
 var leaderOnlyEnv = []string{
@@ -323,8 +322,6 @@ var leaderOnlyEnv = []string{
 	"AGENTLOOP_WEBHOOK_SECRET",
 	"AGENTLOOP_BOOTSTRAP_TOKENS",
 	"AGENTLOOP_BOOTSTRAP_TOKENS_FILE",
-	"CLICKHOUSE_DSN",
-	"CLICKHOUSE_PASSWORD",
 	"SOPS_AGE_KEY",
 	"MODEL_PROXY_API_KEY",
 }

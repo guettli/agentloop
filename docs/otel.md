@@ -2,14 +2,16 @@
 
 AgentLoop is an OpenTelemetry *producer*. It can emit all three signals —
 logs, metrics and traces — over OTLP. Traces are disabled fleet-wide
-(`OTEL_TRACES_EXPORTER=none`): nothing read them, and the `/ci/` trace viewer
-that used to render them has been removed.
+(`OTEL_TRACES_EXPORTER=none`, and no trace store exists since 2026-12-10):
+nothing read them, and the `/ci/` trace viewer that used to render them has
+been removed. agentloop has no log UI of its own either; the `/explore` SQL
+workbench went with the otelhouse ClickHouse it read.
 
 In production, the daemon and worker Pods emit OTLP to an
 in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
 The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
-logs to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
-VictoriaMetrics.
+logs to the multi-tenant **otelhouse gateway**, which stores them in
+**Grafana Loki**, and metrics to VictoriaMetrics.
 
 ```
  agentloop daemon / worker                    Dagger, other producers
@@ -28,17 +30,16 @@ VictoriaMetrics.
               (logs)│                       │ (metrics)
                     ▼                       ▼
             otelhouse gateway        VictoriaMetrics
-          • verifies tenant JWT
-          • stamps tenant attribute
+          • verifies tenant JWT             │
+          • stamps tenant attribute         │ PromQL (forge-API usage panel)
+                    │                       ▼
+                    ▼                agentloop daemon
+              Grafana Loki
+                 (logs)
                     │
+                    │ LogQL over HTTP (read-only, $LOKI_URL)
                     ▼
-          shared ClickHouse
-              (logs)
-                    │
-                    │ SQL (read-only; tenant scoping optional)
-                    ▼
-              agentloop daemon
-                • /explore query workbench (logs)
+          operators, worker agents
 ```
 
 ## Configuration
@@ -81,21 +82,10 @@ state for the local subcommands (`doctor`, `init`, `status`). An unreachable
 gateway or collector never keeps agentloop down: telemetry is not a dependency of doing
 the work.
 
-Read-back is `CLICKHOUSE_DSN`, pointing at the same shared ClickHouse as the
-read-only user:
-
-```sh
-export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.example.com:9000/otel?dial_timeout=10s"
-```
-
-`CLICKHOUSE_DSN` is optional (issue #1036): without it, or if ClickHouse is
-unreachable at startup, the `/explore` query workbench is disabled (the forge-API usage panel reads VictoriaMetrics via
-`VICTORIAMETRICS_URL` instead). The read side is
-*not* a separate database: what the read-only user sees of the shared tables is
-decided in ClickHouse. otelhouse can scope it with **row policies** on
-`ResourceAttributes['tenant']` to agentloop's own rows. Without row policies,
-`/explore` shows all tenants' logs to anyone
-logged into the Web UI. Treat Web UI access accordingly.
+The daemon's only read-back is the forge-API usage panel, which reads
+VictoriaMetrics through the optional `VICTORIAMETRICS_URL`. Logs are read in
+Loki directly (see "Agents can query the production observability stack"
+below); the daemon does not query them.
 
 Logging has two knobs of its own:
 
@@ -143,8 +133,7 @@ AgentLoop records its counters, gauges and histograms into one OpenTelemetry
   `OTEL_RESOURCE_ATTRIBUTES` carries).
 
 Nothing scrapes agentloop on the backend's behalf; the push is how meters
-reach ClickHouse (`otel_metrics_sum` / `otel_metrics_gauge` /
-`otel_metrics_histogram`). With the endpoint unset the MeterProvider keeps
+reach VictoriaMetrics. With the endpoint unset the MeterProvider keeps
 only the Prometheus reader, so `/metrics` works identically with nothing
 else deployed.
 
@@ -211,22 +200,22 @@ orchestrator's probe carries no session cookie, and they leak nothing —
 | `GET /readyz` | The config DB (a real query) and the passkey store directory. |
 | `GET /healthz` | Alias of `/livez`. |
 
-Liveness depends on nothing on purpose. If it pinged ClickHouse or the
+Liveness depends on nothing on purpose. If it pinged VictoriaMetrics or the
 config DB, an outage in either would fail the probe, the orchestrator would
 restart the daemon, the dependency would still be down, and the daemon
 would crash-loop — turning someone else's outage into ours while destroying
 the in-flight tick and the adopted worker jobs.
 
-ClickHouse is checked by **neither** probe. It backs the `/explore` query
-workbench, which is a nice-to-have: with it down the daemon still receives webhooks, still
-runs ticks, still dispatches agents. Failing readiness on it would pull the
-webhook receiver out of the load balancer and silently stop deliveries over
-a broken query page.
+VictoriaMetrics is checked by **neither** probe. It backs only the forge-API
+usage panel, which is a nice-to-have: with it down the daemon still receives
+webhooks, still runs ticks, still dispatches agents. Failing readiness on it
+would pull the webhook receiver out of the load balancer and silently stop
+deliveries over a broken panel.
 
 ## Producing telemetry from another process
 
 Any process configured with the same `OTEL_EXPORTER_OTLP_*` env vars lands
-its logs in the same ClickHouse, under the tenant its JWT claims. Spans are
+its logs in the same Loki, under the tenant its JWT claims. Spans are
 dropped fleet-wide (the collector discards them), so pointing Dagger here
 gets you its logs, not a trace:
 
@@ -251,20 +240,16 @@ link per run (#1062); both that link and the viewer are gone.
 ## Agents can query the production observability stack
 
 Beyond agentloop's own telemetry, worker agents can read the **production
-observability stack** live — the same VictoriaMetrics (metrics), otelhouse
-ClickHouse (logs) and Parca (CPU profiles) the weekly
-`monitoring-report` reviews — instead of only reading a pre-generated report
-(issue #1132). It gets its own **read-only** credential rather than the
-daemon's `CLICKHOUSE_DSN` (`agentloop_ro`), which may be row-policy-limited to
-agentloop's own rows.
+observability stack** live — the same VictoriaMetrics (metrics), Grafana Loki
+(logs) and Parca (CPU profiles) the weekly `monitoring-report` reviews —
+instead of only reading a pre-generated report (issue #1132). There are no
+traces to query.
 
-The worker image bakes the two extra query CLIs — `clickhouse-client` (native
-protocol) and `grpcurl` (Parca's ConnectRPC API); VictoriaMetrics' Prometheus
-HTTP API is reached with `curl`. All three are enforced by
-`agentloop doctor --profile worker`. The endpoints and credential are injected
-by the operator as env vars on the `agentloop-worker-env` convention Secret
-(`VICTORIAMETRICS_URL`, `PARCA_ADDR`,
-`OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`) — see
+VictoriaMetrics' Prometheus API and Loki's HTTP API are reached with `curl`;
+the worker image bakes `grpcurl` for Parca's ConnectRPC API, enforced by
+`agentloop doctor --profile worker`. None of the three takes credentials. The
+endpoints are injected by the operator as env vars on the `agentloop-worker-env`
+convention Secret (`VICTORIAMETRICS_URL`, `LOKI_URL`, `PARCA_ADDR`) — see
 [worker-secrets.md](worker-secrets.md) for the key table and `AGENTS.md` for the
 query recipes. Access is read-only and optional: absent the Secret keys, agents
 simply cannot query, and nothing else changes.
@@ -283,21 +268,23 @@ collects in-memory and surfaces:
   minutes (or remaining under 10% of the limit) — so an operator sees
   exhaustion coming before a 403 lands.
 
-Underneath it sits a **"Historical usage (ClickHouse)"** panel: pick a
+Underneath it sits a **"Historical usage (VictoriaMetrics)"** panel: pick a
 window (1h / 24h / 7d / 30d) and a group-by (`op`, `route`, `repo` or
 `loop`) and the panel ranks the top-N callers over that window (issue
 #645). It reads back the `agentloop_forge_api_requests_total` counter the
-daemon **pushed over OTLP**, out of `otel_metrics_sum` — so unlike the
+daemon **pushed over OTLP**, out of VictoriaMetrics (`VICTORIAMETRICS_URL`) — so unlike the
 in-memory budget panel it survives restarts and reaches back days. The
 endpoint is `GET /api/v1/forge-api/usage`; it returns `503` with
-`code: "clickhouse-not-configured"` when the daemon has no usage store
-wired, so the SPA can render a clean "not configured" state.
+`code: "usage-store-not-configured"` when the daemon has no usage store
+wired (and `504` with `code: "usage-store-timeout"` when the query times out),
+so the SPA can render a clean "not configured" state.
 
 ## Storage and retention
 
-Logs land in the contrib clickhouseexporter's `otel_logs` table. Resource
-attributes are stored as `Map(LowCardinality(String), String)`, which is what
-row policies, where configured, filter on.
+Logs land in Grafana Loki. The index labels are `service_name`,
+`k8s_namespace_name`, `k8s_pod_name`, `k8s_container_name`, `tenant` and
+`host_name`; every other OTLP resource or log attribute is kept as structured
+metadata and filtered after the stream selector (`{service_name="agentloop"} |
+component="daemon"`).
 
-Retention is owned by the otelhouse ClickHouse TTL. The daemon runs no
-purge loop.
+Retention is owned by the Loki deployment. The daemon runs no purge loop.

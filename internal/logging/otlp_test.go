@@ -76,7 +76,7 @@ func TestFanoutStderrSurvivesABrokenSink(t *testing.T) {
 }
 
 // The OTLP sink is floored at info even when stderr is at debug: debug lines
-// stay visible in `kubectl logs` but must never reach ClickHouse. This is the
+// stay visible in `kubectl logs` but must never reach the log store. This is the
 // test that would catch someone dropping the floor and re-flooding the backend.
 func TestOTLPSinkFloorsBelowInfo(t *testing.T) {
 	var stderr bytes.Buffer

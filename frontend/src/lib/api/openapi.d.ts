@@ -380,11 +380,11 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Historical forge API call ranking backed by ClickHouse.
+         * Historical forge API call ranking backed by VictoriaMetrics.
          * @description Returns the top-N forge callers over a query window, computed from
          *     the `agentloop_forge_api_requests_total` counter the daemon itself
-         *     pushes over OTLP to the otelhouse gateway, which writes it into
-         *     ClickHouse's `otel_metrics_sum` (issue #645). Nothing scrapes the
+         *     pushes over OTLP, remote-written into VictoriaMetrics (issue #645).
+         *     Nothing scrapes the
          *     daemon: the same meter that backs `/metrics` is exported directly.
          *     Unlike `/forge-api/budget` — which
          *     reads a 90-minute in-memory rolling window that resets on daemon
@@ -396,7 +396,7 @@ export interface paths {
          *     the agentloop function that issued the call (issue #620).
          *
          *     Returns `503 Service Unavailable` when the daemon was started without
-         *     `CLICKHOUSE_DSN` (no metric store to query) or when the store does
+         *     `VICTORIAMETRICS_URL` (no metric store to query) or when the store does
          *     not yet carry the forge-API counter — the SPA renders a clean
          *     "not configured" state off the response code.
          */
@@ -2816,7 +2816,7 @@ export interface components {
             calls: number;
         };
         /**
-         * @description ClickHouse-backed ranking of forge API callers over a query window
+         * @description VictoriaMetrics-backed ranking of forge API callers over a query window
          *     (issue #645). Powers the "Historical usage" panel on the forge API
          *     page.
          */
@@ -4513,9 +4513,21 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             /**
              * @description The daemon has no metric store to query. The response body carries
-             *     the standard `Error` shape with `code: "clickhouse-not-configured"`.
+             *     the standard `Error` shape with `code: "usage-store-not-configured"`.
              */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /**
+             * @description The metric-store query timed out. The response body carries the
+             *     standard `Error` shape with `code: "usage-store-timeout"`.
+             */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

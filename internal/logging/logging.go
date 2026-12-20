@@ -107,7 +107,7 @@ func Setup(ctx context.Context) (*slog.Logger, func(context.Context) error) {
 		slog.New(&handler{Handler: stderr}).WarnContext(ctx, "OTLP log export disabled", "err", err)
 	}
 	if otlp != nil {
-		// Floor the OTLP sink at info: never ship debug to ClickHouse, even when
+		// Floor the OTLP sink at info: never ship debug to the log store, even when
 		// the operator turns stderr up to debug for `kubectl logs`. Honour a
 		// higher configured level (e.g. warn) so raising the level still quiets
 		// the backend too. See minLevelHandler for why debug is excluded.

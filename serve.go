@@ -86,25 +86,10 @@ func newServeCmd() *cobra.Command {
 
 			// Forge API usage panel reads agentloop's counter from
 			// VictoriaMetrics (issue #645), where its OTLP metrics are
-			// remote-written; ClickHouse keeps only logs now. Unset
-			// URL -> nil -> the panel 503s.
+			// remote-written. Unset URL -> nil -> the panel 503s.
 			var forgeUsage forgeusage.Store
 			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
 				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
-			}
-
-			// The query workbench reads ClickHouse through CLICKHOUSE_DSN (see
-			// openExplore). ClickHouse is a soft dependency (issue #1036): if
-			// unset or unreachable at startup the workbench is off.
-			var exploreHandler http.Handler
-			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
-				explorer, err := openExplore(cmd.Context(), dsn, resolvedData)
-				if err != nil {
-					slog.WarnContext(cmd.Context(), "open explore workbench failed; query workbench disabled", "component", "serve", "err", err)
-				} else {
-					exploreHandler = explorer.Handler()
-					defer func() { _ = explorer.Close() }()
-				}
 			}
 
 			// v2 config-in-DB (issue #687): the config DB is the sole source
@@ -177,7 +162,6 @@ func newServeCmd() *cobra.Command {
 				ForgeUsage: forgeUsage,
 				SPA:        resolveSPA("serve"),
 				Docs:       resolveDocs("serve"),
-				Explore:    exploreHandler,
 				ConfigDB:   repoStore,
 			})
 			if err != nil {

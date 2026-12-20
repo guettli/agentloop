@@ -27,8 +27,11 @@ has provisioned the credentials into `agentloop-worker-env` (see
 `docs/worker-secrets.md`). All access is **read-only** and reaches the `tc`
 cluster over WireGuard. The env vars are **optional** — check they are set
 before relying on them, and skip gracefully if the loop has not been granted
-access. The query CLIs (`clickhouse-client`, `grpcurl`) are baked into the
-worker image and enforced by `agentloop doctor --profile worker`.
+access. Metrics and logs are plain HTTP APIs reached with `curl`; the one
+extra query CLI (`grpcurl`, for Parca) is baked into the worker image and
+enforced by `agentloop doctor --profile worker`. **There are no traces**: span
+storage was removed fleet-wide on 2026-12-10, and the otelhouse ClickHouse is
+gone with it.
 
 - **Metrics — VictoriaMetrics** (`$VICTORIAMETRICS_URL`, Prometheus HTTP API,
   no auth). Query with the already-present `curl`:
@@ -38,19 +41,29 @@ worker image and enforced by `agentloop doctor --profile worker`.
     --data-urlencode 'query=min(node_memory_MemAvailable_bytes) by (instance)'
   ```
 
-- **Logs — otelhouse ClickHouse** (native protocol, port 9000, via
-  `clickhouse-client`). Credentials are the `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`
-  env vars (distinct from the daemon's own `CLICKHOUSE_DSN`). Data
-  lands in `otel_logs` (traces are disabled fleet-wide; there is no
-  `otel_traces`):
+- **Logs — Grafana Loki** (`$LOKI_URL`, e.g. `http://10.0.0.10:3100`, Loki HTTP
+  API, no auth, read over WireGuard). LogQL via `curl`. Error counts per
+  service over the last hour:
 
   ```sh
-  clickhouse-client --host "$OTEL_CLICKHOUSE_HOST" --port "$OTEL_CLICKHOUSE_PORT" \
-    --user "$OTEL_CLICKHOUSE_USER" --password "$OTEL_CLICKHOUSE_PASSWORD" \
-    --database "$OTEL_CLICKHOUSE_DATABASE" --query \
-    "SELECT SeverityText, count() FROM otel_logs
-     WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY SeverityText"
+  curl -sG "$LOKI_URL/loki/api/v1/query_range" \
+    --data-urlencode 'query=sum by (service_name) (count_over_time({tenant="agentloop"} | detected_level="error" [1h]))'
   ```
+
+  Line search (`start` defaults to one hour ago; pass it to look further back):
+
+  ```sh
+  curl -sG "$LOKI_URL/loki/api/v1/query_range" \
+    --data-urlencode 'query={service_name="agentloop"} |= "some text"' \
+    --data-urlencode "start=$(date -d '-6 hours' +%s)" \
+    --data-urlencode 'limit=100'
+  ```
+
+  Index labels: `service_name`, `k8s_namespace_name`, `k8s_pod_name`,
+  `k8s_container_name`, `tenant`, `host_name` (`curl "$LOKI_URL/loki/api/v1/labels"`
+  lists them). Every other OTLP attribute (`component`, `level`, `msg`, …) is
+  structured metadata: filter it after the stream selector, e.g.
+  `{service_name="agentloop"} | component="daemon"`.
 
 - **CPU profiles — Parca** (`$PARCA_ADDR`, ConnectRPC/gRPC, plaintext, no auth),
   via `grpcurl`:
@@ -69,7 +82,7 @@ live rather than only through a pre-generated report.
 - **Agent memory doesn't persist; put lessons in the repo.** If an error didn't tell you the cause, fix the error message first, then note the rest here or in `docs/`.
 - **Start from the error string, not from guesses.** Grep the exact text in the source, follow it to the call that failed, and find which credential and component it uses. Then read the prod logs. Never explain a prod error from tokens or config on your own box (a dashboard comment on guettli/sharedinbox#1201 failed with 401; a laptop's hourly `ghs_` token was blamed, but it was the user's revoked PAT).
 - **Prod is the VPS:** `ssh root@vps` (k3s). Namespace `agentloop`, deployment `agentloop`, daemon data under `/data/agentloop` inside the pod. It is managed by Flux from `guettli/gitops`, branch `released`, and secrets are SOPS-encrypted in `k8s/secrets/vps/`. Read with `kubectl`, but change things only through a gitops PR, because Flux reverts direct edits.
-- **Inside an agentloop worker Pod there is no ambient cluster access** (issue #1541). Workers run with no ServiceAccount token, so a bare `kubectl` fails with "unable to load in-cluster configuration" instead of silently using the leader's token. `kubectl` works only when the loop is given a `KUBECONFIG` through `agentloop-repo-<loop>-env` / `-files` (the gitops loop has a read-only one). Without it, use the observability env vars below (ClickHouse, VictoriaMetrics, Parca) for prod data.
+- **Inside an agentloop worker Pod there is no ambient cluster access** (issue #1541). Workers run with no ServiceAccount token, so a bare `kubectl` fails with "unable to load in-cluster configuration" instead of silently using the leader's token. `kubectl` works only when the loop is given a `KUBECONFIG` through `agentloop-repo-<loop>-env` / `-files` (the gitops loop has a read-only one). Without it, use the observability env vars below (Loki, VictoriaMetrics, Parca) for prod data.
 - **Two kinds of forge credentials, which fail independently:**
   - The loops run with the shared bot token `GITHUB_TOKEN` (rotate it with `scripts/rotate-bot-token.sh` in gitops). Its expiry drives the shared banner.
   - Web UI actions (comment, labels, new issue, merge, close/reopen) run with the **caller's own connected PAT** (`forgeClientFor`, stored in the config DB, table `webui_object`, kind `forge`, key `<user>`). The personal banner and the `personal` part of `GET /api/v1/forge-auth` show its health.
