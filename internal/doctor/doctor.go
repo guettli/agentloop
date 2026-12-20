@@ -138,7 +138,6 @@ type Options struct {
 func DefaultTools() []string {
 	return []string{
 		"awk",
-		"clickhouse-client",
 		"curl",
 		"fd",
 		"find",

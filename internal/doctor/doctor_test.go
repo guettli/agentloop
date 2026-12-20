@@ -239,7 +239,7 @@ func TestDefaultToolsCoversNamedContract(t *testing.T) {
 	// The issue names these tools explicitly; the default list must carry at
 	// least each of them. The hook runner is expressed as a "prek|pre-commit"
 	// alternative group so an image shipping either binary satisfies it.
-	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "prek|pre-commit", "clickhouse-client", "grpcurl"}
+	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "prek|pre-commit", "grpcurl"}
 	got := DefaultTools()
 	have := make(map[string]bool, len(got))
 	for _, name := range got {
@@ -371,12 +371,12 @@ func TestCheckWorkerIsolationLeaderEnv(t *testing.T) {
 	isolateWorkerEnv(t)
 	// Present but empty still counts: the template wires the leader's Secret in.
 	t.Setenv("AGENTLOOP_TOKEN_ENC_KEY", "")
-	t.Setenv("CLICKHOUSE_DSN", "clickhouse://x")
+	t.Setenv("SOPS_AGE_KEY", "AGE-SECRET-KEY-x")
 	_, err := checkWorkerIsolation(context.Background(), ProfileWorker, Options{})
 	if err == nil {
 		t.Fatal("leader-only env not flagged")
 	}
-	for _, k := range []string{"AGENTLOOP_TOKEN_ENC_KEY", "CLICKHOUSE_DSN"} {
+	for _, k := range []string{"AGENTLOOP_TOKEN_ENC_KEY", "SOPS_AGE_KEY"} {
 		if !strings.Contains(err.Error(), k) {
 			t.Errorf("error should name %s, got %q", k, err)
 		}
@@ -390,11 +390,11 @@ func TestLeaderOnlyEnvSetMatchesAdminTokenSuffix(t *testing.T) {
 		"CODEBERG_ADMIN_TOKEN=x",
 		"SOPS_AGE_KEY=AGE-SECRET-KEY-x",
 		"GITHUB_ADMIN_TOKEN=",
-		"OTEL_CLICKHOUSE_PASSWORD=x",
+		"VICTORIAMETRICS_URL=http://vm",
 	})
 	want := []string{"CODEBERG_ADMIN_TOKEN", "GITHUB_ADMIN_TOKEN", "SOPS_AGE_KEY"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("leaderOnlyEnvSet = %v, want %v (GITHUB_TOKEN and the worker's own OTEL_CLICKHOUSE_PASSWORD are allowed)", got, want)
+		t.Fatalf("leaderOnlyEnvSet = %v, want %v (GITHUB_TOKEN and the worker's own VICTORIAMETRICS_URL are allowed)", got, want)
 	}
 }
 

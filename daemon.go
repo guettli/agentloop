@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +28,6 @@ import (
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
-	"github.com/guettli/otelhouseview/explore"
 )
 
 // newDaemonCmd implements: agentloop daemon [flags]
@@ -291,29 +289,12 @@ func newDaemonCmd() *cobra.Command {
 
 			// Forge API usage panel reads agentloop's own counter back from
 			// VictoriaMetrics (issue #645): its OTLP metrics are remote-written
-			// there, not into otelhouse's ClickHouse, which now keeps only logs
-			// and traces. An unset URL leaves ForgeUsage nil and the panel 503s.
+			// there. An unset URL leaves ForgeUsage nil and the panel 503s.
 			var forgeUsage forgeusage.Store
 			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
 				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
 			} else {
 				slog.WarnContext(ctx, "VICTORIAMETRICS_URL unset; forge API usage panel disabled (503)", "component", "daemon")
-			}
-
-			// The query workbench reads otelhouse's shared ClickHouse through
-			// CLICKHOUSE_DSN as the agentloop_ro user (see openExplore). The
-			// daemon accepts no OTLP itself: it pushes its meters and logs to
-			// the otelhouse gateway. ClickHouse is a soft dependency (issue
-			// #1036): if unset or unreachable at startup the workbench is off.
-			var exploreHandler http.Handler
-			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
-				explorer, err := openExplore(ctx, dsn, resolvedData)
-				if err != nil {
-					slog.WarnContext(ctx, "open explore workbench failed; query workbench disabled", "component", "daemon", "err", err)
-				} else {
-					exploreHandler = explorer.Handler()
-					defer func() { _ = explorer.Close() }()
-				}
 			}
 
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
@@ -490,7 +471,6 @@ func newDaemonCmd() *cobra.Command {
 				TokenEncKey:           tokenEncKey,
 				SPA:                   resolveSPA("daemon"),
 				Docs:                  resolveDocs("daemon"),
-				Explore:               exploreHandler,
 				ConfigDB:              repoStore,
 				// Inline "add repo" onboarding (issue #700). Runs the write-access
 				// probe, label ensure and webhook install synchronously so POST
@@ -709,33 +689,6 @@ func recordInstallHistory(dataDir string) {
 	if _, err := installhist.Record(path, info.Commit, info.Version, host, time.Now()); err != nil {
 		slog.Warn("install history record failed", "component", "daemon", "path", path, "err", err)
 	}
-}
-
-// openExplore builds otelhouseview's query workbench, which the Web UI mounts
-// at /explore behind its session auth.
-//
-// It gets CLICKHOUSE_DSN, and that is the whole tenancy story: the DSN's ClickHouse user decides which rows a query
-// can see, and its server-side settings profile caps what any single query may
-// cost. otelhouse can pin a <tenant>_ro user to its tenant's rows with row
-// policies; it can also grant it every row (the reference deployment does for
-// agentloop_ro, gitops#1045), and then everyone logged into the Web UI can
-// read every tenant's logs through /explore. agentloop deliberately
-// filters nothing itself — a predicate in Go would look like a security
-// boundary without being one.
-//
-// Saved queries live in their own SQLite file beside the config DB on the
-// tenant's PVC: per-tenant and durable, like everything else in that directory.
-func openExplore(ctx context.Context, dsn, dataDir string) (*explore.Service, error) {
-	svc, err := explore.New(ctx, explore.Config{
-		DSN:       dsn,
-		StorePath: filepath.Join(dataDir, "explore.db"),
-		Prefix:    webui.ExplorePrefix,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open explore workbench: %w", err)
-	}
-	slog.InfoContext(ctx, "query workbench mounted", "component", "daemon", "path", webui.ExplorePrefix)
-	return svc, nil
 }
 
 // newRepoPushWake builds the OnRepoPush callback: record a push hint for the

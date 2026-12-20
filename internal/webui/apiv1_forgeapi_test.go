@@ -14,7 +14,7 @@ import (
 )
 
 // stubUsageStore is this package's fake forgeusage.Store. The real ranking and
-// aggregation happen in ClickHouse (SQL), not in the handler, so the stub just
+// aggregation happen in VictoriaMetrics (MetricsQL), not in the handler, so the stub just
 // serves canned per-group-by rows and records the arguments it was handed —
 // which is exactly the handler contract these tests are about: forward the
 // window/group-by/limit to the store, then echo the effective params back and
@@ -136,7 +136,7 @@ func TestGetForgeAPIBudgetUnauthenticated(t *testing.T) {
 }
 
 // TestGetForgeAPIUsageNoStore: the historical endpoint returns 503 when the
-// daemon has no forge-usage store wired (CLICKHOUSE_DSN unset), so the SPA renders
+// daemon has no forge-usage store wired (VICTORIAMETRICS_URL unset), so the SPA renders
 // a clean "not configured" state off the response code.
 func TestGetForgeAPIUsageNoStore(t *testing.T) {
 	s, _ := newTestServer(t)
@@ -146,8 +146,8 @@ func TestGetForgeAPIUsageNoStore(t *testing.T) {
 	}
 	var e apiv1.Error
 	decode(t, w, &e)
-	if e.Code == nil || *e.Code != "clickhouse-not-configured" {
-		t.Errorf("expected error code clickhouse-not-configured, got %v", e.Code)
+	if e.Code == nil || *e.Code != "usage-store-not-configured" {
+		t.Errorf("expected error code usage-store-not-configured, got %v", e.Code)
 	}
 }
 
@@ -229,8 +229,8 @@ func TestGetForgeAPIUsageGroupByRoute(t *testing.T) {
 	}
 }
 
-// TestGetForgeAPIUsageStoreError: a store that fails the query (bad DSN, dead
-// ClickHouse, no samples ingested yet) also 503s with the same error code, so
+// TestGetForgeAPIUsageStoreError: a store that fails the query (bad URL, dead
+// VictoriaMetrics, no samples ingested yet) also 503s with the same error code, so
 // the SPA branches on the response code rather than the message body.
 func TestGetForgeAPIUsageStoreError(t *testing.T) {
 	s, _ := newTestServer(t)
@@ -242,19 +242,19 @@ func TestGetForgeAPIUsageStoreError(t *testing.T) {
 	}
 	var e apiv1.Error
 	decode(t, w, &e)
-	if e.Code == nil || *e.Code != "clickhouse-not-configured" {
-		t.Errorf("expected error code clickhouse-not-configured, got %v", e.Code)
+	if e.Code == nil || *e.Code != "usage-store-not-configured" {
+		t.Errorf("expected error code usage-store-not-configured, got %v", e.Code)
 	}
 }
 
 // TestGetForgeAPIUsageTimeout: a store call that outlives the handler's
-// ClickHouse deadline surfaces as a distinct 504 + clickhouse-timeout code, not
-// the catch-all 503 that would mislabel a slow ClickHouse as "not configured"
+// query deadline surfaces as a distinct 504 + usage-store-timeout code, not
+// the catch-all 503 that would mislabel a slow store as "not configured"
 // (issue #1018).
 func TestGetForgeAPIUsageTimeout(t *testing.T) {
-	restore := clickHouseQueryTimeout
-	clickHouseQueryTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { clickHouseQueryTimeout = restore })
+	restore := forgeUsageQueryTimeout
+	forgeUsageQueryTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { forgeUsageQueryTimeout = restore })
 
 	s, _ := newTestServer(t)
 	s.cfg.ForgeUsage = blockingUsageStore{}
@@ -265,12 +265,12 @@ func TestGetForgeAPIUsageTimeout(t *testing.T) {
 	}
 	var e apiv1.Error
 	decode(t, w, &e)
-	if e.Code == nil || *e.Code != "clickhouse-timeout" {
-		t.Errorf("expected error code clickhouse-timeout, got %v", e.Code)
+	if e.Code == nil || *e.Code != "usage-store-timeout" {
+		t.Errorf("expected error code usage-store-timeout, got %v", e.Code)
 	}
 }
 
-// blockingUsageStore models a ClickHouse that never answers: ForgeAPIUsage
+// blockingUsageStore models a metric store that never answers: ForgeAPIUsage
 // blocks until the handler's context deadline fires, then returns that error.
 type blockingUsageStore struct{}
 

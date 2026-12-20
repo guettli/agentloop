@@ -19,15 +19,23 @@ var forgeAPIUsageWindows = map[apiv1.GetForgeAPIUsageParamsWindow]time.Duration{
 	apiv1.GetForgeAPIUsageParamsWindowN30d: 30 * 24 * time.Hour,
 }
 
-// GetForgeAPIUsage returns the ClickHouse-backed ranking of forge API callers
+// forgeUsageQueryTimeout bounds the metric-store query behind GetForgeAPIUsage
+// so a slow or unreachable VictoriaMetrics fails fast instead of stalling the
+// response (issue #1018).
+//
+// It is a var, not a const, only so tests can shrink it; nothing at runtime
+// reassigns it.
+var forgeUsageQueryTimeout = 5 * time.Second
+
+// GetForgeAPIUsage returns the VictoriaMetrics-backed ranking of forge API callers
 // over a query window (issue #645). Deployments without a metric store 503 so
 // the SPA can render a clean "not configured" state.
 func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, params apiv1.GetForgeAPIUsageParams) {
 	usageStore := h.s.cfg.ForgeUsage
 	if usageStore == nil {
 		writeJSONErrorCode(w, http.StatusServiceUnavailable,
-			"forge API usage requires CLICKHOUSE_DSN (to read the metrics back) and OTLP metric export configured (to write them)",
-			"clickhouse-not-configured")
+			"forge API usage requires VICTORIAMETRICS_URL (to read the metrics back) and OTLP metric export configured (to write them)",
+			"usage-store-not-configured")
 		return
 	}
 
@@ -46,23 +54,23 @@ func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, pa
 		limit = int(*params.Limit)
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), clickHouseQueryTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), forgeUsageQueryTimeout)
 	defer cancel()
 	rows, err := usageStore.ForgeAPIUsage(ctx, window, groupBy, limit)
 	if err != nil {
-		// A slow/unreachable ClickHouse trips the deadline; surface that as a
+		// A slow/unreachable metric store trips the deadline; surface that as a
 		// distinct 504 so the SPA does not mislabel a timeout as "not
 		// configured" (issue #1018).
 		if errors.Is(err, context.DeadlineExceeded) {
 			writeJSONErrorCode(w, http.StatusGatewayTimeout,
-				"forge API usage query timed out against ClickHouse", "clickhouse-timeout")
+				"forge API usage query timed out against the metric store", "usage-store-timeout")
 			return
 		}
 		// The query layer distinguishes "not configured yet" (no metrics
 		// received) from a genuine error via the error string; either shape
 		// still 503s so the SPA branches on the response code, not the
 		// message body.
-		writeJSONErrorCode(w, http.StatusServiceUnavailable, err.Error(), "clickhouse-not-configured")
+		writeJSONErrorCode(w, http.StatusServiceUnavailable, err.Error(), "usage-store-not-configured")
 		return
 	}
 

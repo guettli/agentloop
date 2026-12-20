@@ -39,8 +39,6 @@ func TestHandRoutesRefuseReadToken(t *testing.T) {
 	// Registrations whose pattern is not a "METHOD /path" literal.
 	nonLiteral := map[string]string{
 		`workspaceGitPrefix+"{repo}/{op...}"`: "read-only git proxy with its own per-repo token (workspace_git.go)",
-		`ExplorePrefix+"/"`:                   "sessionGuard; read-only SQL explorer",
-		`"GET "+ExplorePrefix`:                "redirect to the explorer",
 	}
 	// Every registration in the package, whatever its form.
 	files, err := filepath.Glob("*.go")
