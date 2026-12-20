@@ -32,7 +32,7 @@ func sampleSegments() []Segment {
 }
 
 func TestRenderTimelineSectionContainsHeaderAndRows(t *testing.T) {
-	out := renderTimelineSection(sampleSegments(), false)
+	out := renderTimelineSection(sampleSegments(), false, "agentloop", 42)
 	if !strings.Contains(out, "<details>") {
 		t.Errorf("expected a <details> wrapper, got:\n%s", out)
 	}
@@ -53,10 +53,17 @@ func TestRenderTimelineSectionContainsHeaderAndRows(t *testing.T) {
 	if !strings.Contains(out, "🟡 CI") {
 		t.Errorf("expected the CI wait chip, got:\n%s", out)
 	}
+	// Agent-run rows deep-link to the run's view in the AgentLoop UI (#1326).
+	if !strings.Contains(out, "[agent run started](https://agentloop.thomas-guettler.de/issues/agentloop/42/runs/run-1)") {
+		t.Errorf("expected the run-start row to link to the run page, got:\n%s", out)
+	}
+	if !strings.Contains(out, "[agent run succeeded](https://agentloop.thomas-guettler.de/issues/agentloop/42/runs/run-1)") {
+		t.Errorf("expected the run-end row to link to the run page, got:\n%s", out)
+	}
 }
 
 func TestRenderTimelineSectionEmptyReturnsEmpty(t *testing.T) {
-	if got := renderTimelineSection(nil, false); got != "" {
+	if got := renderTimelineSection(nil, false, "agentloop", 42); got != "" {
 		t.Errorf("nil segs should render empty, got %q", got)
 	}
 }
@@ -65,7 +72,7 @@ func TestApplyTimelineSectionUpsertsAtBottom(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature foo.\n\nDescription.\n"
-	got := applyTimelineSection(body, sampleSegments(), false)
+	got := applyTimelineSection(body, sampleSegments(), false, "agentloop", 42)
 	if !strings.HasPrefix(got, body) {
 		t.Errorf("timeline block should be appended below the original body, got:\n%q", got)
 	}
@@ -78,7 +85,7 @@ func TestApplyTimelineSectionReplacesInPlace(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature.\n\n" + open + "\nold content\n" + close + "\n"
-	got := applyTimelineSection(body, sampleSegments(), false)
+	got := applyTimelineSection(body, sampleSegments(), false, "agentloop", 42)
 	if strings.Contains(got, "old content") {
 		t.Errorf("stale content should have been replaced, got: %q", got)
 	}
@@ -91,7 +98,7 @@ func TestApplyTimelineSectionStripsWhenNoSegments(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature.\n\n" + open + "\nold content\n" + close + "\n"
-	got := applyTimelineSection(body, nil, false)
+	got := applyTimelineSection(body, nil, false, "agentloop", 42)
 	if strings.Contains(got, open) || strings.Contains(got, close) {
 		t.Errorf("block should have been stripped: %q", got)
 	}
@@ -102,8 +109,8 @@ func TestApplyTimelineSectionStripsWhenNoSegments(t *testing.T) {
 
 func TestApplyTimelineSectionIdempotent(t *testing.T) {
 	body := "Feature.\n"
-	first := applyTimelineSection(body, sampleSegments(), false)
-	second := applyTimelineSection(first, sampleSegments(), false)
+	first := applyTimelineSection(body, sampleSegments(), false, "agentloop", 42)
+	second := applyTimelineSection(first, sampleSegments(), false, "agentloop", 42)
 	if first != second {
 		t.Errorf("re-applying the same segments should be byte-identical\nfirst:\n%q\nsecond:\n%q", first, second)
 	}
@@ -128,8 +135,8 @@ func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
 		t.Fatalf("test setup broken: trailing durations should differ across now")
 	}
 
-	gotEarly := renderTimelineSection(early, true)
-	gotLate := renderTimelineSection(late, true)
+	gotEarly := renderTimelineSection(early, true, "agentloop", 42)
+	gotLate := renderTimelineSection(late, true, "agentloop", 42)
 	if gotEarly != gotLate {
 		t.Errorf("open timeline body changed as now advanced (churn):\nearly:\n%s\nlate:\n%s", gotEarly, gotLate)
 	}
@@ -141,7 +148,7 @@ func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
 	// the fix must not freeze legitimate progress.
 	withRun := append(append([]Event{}, events...),
 		Event{Kind: EventRunStart, At: t0.Add(30 * time.Minute), RunName: "run-1"})
-	gotAfterEvent := renderTimelineSection(BuildTimeline(withRun, t0.Add(90*time.Minute), tlSets()), true)
+	gotAfterEvent := renderTimelineSection(BuildTimeline(withRun, t0.Add(90*time.Minute), tlSets()), true, "agentloop", 42)
 	if gotAfterEvent == gotLate {
 		t.Errorf("a new event should change the timeline body, but it was identical:\n%s", gotAfterEvent)
 	}
@@ -174,7 +181,7 @@ func manySegments(n int) []Segment {
 // TestRenderTimelineSectionAtCapNoCollapse guards the boundary: exactly
 // timelineMaxRows segments render every row with no collapse row (#1177).
 func TestRenderTimelineSectionAtCapNoCollapse(t *testing.T) {
-	out := renderTimelineSection(manySegments(timelineMaxRows), false)
+	out := renderTimelineSection(manySegments(timelineMaxRows), false, "agentloop", 42)
 	if strings.Contains(out, "earlier event") {
 		t.Errorf("at exactly the cap there should be no collapse row, got:\n%s", out)
 	}
@@ -192,8 +199,10 @@ func TestRenderTimelineSectionAtCapNoCollapse(t *testing.T) {
 // events" row stands in for the rest, while the summary keeps the true total.
 func TestRenderTimelineSectionOverCapCollapses(t *testing.T) {
 	total := timelineMaxRows + 5
-	out := renderTimelineSection(manySegments(total), false)
-	wantRow := fmt.Sprintf("| … | +%d earlier events | | |", total-timelineMaxRows)
+	out := renderTimelineSection(manySegments(total), false, "agentloop", 42)
+	// The collapse row links to the issue page in the AgentLoop UI, whose
+	// timeline strip shows the full (uncapped) history (#1326).
+	wantRow := fmt.Sprintf("| … | [+%d earlier events](https://agentloop.thomas-guettler.de/issues/agentloop/42) | | |", total-timelineMaxRows)
 	if !strings.Contains(out, wantRow) {
 		t.Errorf("expected collapse row %q, got:\n%s", wantRow, out)
 	}
@@ -218,7 +227,7 @@ func TestRenderTimelineSectionOverCapCollapses(t *testing.T) {
 // placeholder still lands on the true last segment even when older segments
 // are collapsed — the cap must not shift the openTrailing marker.
 func TestRenderTimelineSectionOverCapKeepsOpenTrailing(t *testing.T) {
-	out := renderTimelineSection(manySegments(timelineMaxRows+3), true)
+	out := renderTimelineSection(manySegments(timelineMaxRows+3), true, "agentloop", 42)
 	if got := strings.Count(out, timelineOngoingDuration); got != 1 {
 		t.Errorf("expected exactly one %q cell on the trailing segment, got %d:\n%s",
 			timelineOngoingDuration, got, out)
@@ -238,8 +247,8 @@ func TestRenderTimelineSectionOverCapKeepsOpenTrailing(t *testing.T) {
 // TestRenderTimelineSingularEarlierEvent guards the pluralization of the
 // collapse row: exactly one hidden segment reads "+1 earlier event".
 func TestRenderTimelineSingularEarlierEvent(t *testing.T) {
-	out := renderTimelineSection(manySegments(timelineMaxRows+1), false)
-	if !strings.Contains(out, "| … | +1 earlier event | | |") {
+	out := renderTimelineSection(manySegments(timelineMaxRows+1), false, "agentloop", 42)
+	if !strings.Contains(out, "| … | [+1 earlier event](https://agentloop.thomas-guettler.de/issues/agentloop/42) | | |") {
 		t.Errorf("expected singular collapse row, got:\n%s", out)
 	}
 	if strings.Contains(out, "earlier events") {
@@ -294,7 +303,7 @@ func TestRenderTimelineEventRateLimited(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		if got := renderTimelineEvent(c.e); got != c.want {
+		if got := renderTimelineEvent(c.e, "agentloop", 42); got != c.want {
 			t.Errorf("%s: renderTimelineEvent = %q, want %q", c.name, got, c.want)
 		}
 	}

@@ -40,10 +40,15 @@ const timelineMaxRows = 20
 // (timelineOngoingDuration) so a mere clock tick never rewrites the body
 // (#665). Completed segments always show their real duration.
 //
+// loopName / number identify the issue so the timeline can link back into the
+// AgentLoop UI (issue #1326): each agent-run row deep-links to that run's view
+// and the "+K earlier events" collapse row deep-links to the issue page, whose
+// timeline strip renders the full (uncapped) history the table had to hide.
+//
 // An empty segs returns "", which applyTimelineSection translates into
 // "remove the block": an issue with no recorded history should not display
 // an empty table.
-func renderTimelineSection(segs []Segment, openTrailing bool) string {
+func renderTimelineSection(segs []Segment, openTrailing bool, loopName string, number int) string {
 	if len(segs) == 0 {
 		return ""
 	}
@@ -68,7 +73,11 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 		if start == 1 {
 			suffix = ""
 		}
-		fmt.Fprintf(&sb, "| … | +%d earlier event%s | | |\n", start, suffix)
+		// The collapsed rows are not lost — the Web UI's timeline strip renders
+		// the full history — so the row links to the issue page where a reader
+		// can see everything (issue #1326).
+		fmt.Fprintf(&sb, "| … | [+%d earlier event%s](%s) | | |\n",
+			start, suffix, issueUIURL(loopName, number))
 	}
 	for i := start; i < len(segs); i++ {
 		s := segs[i]
@@ -78,7 +87,7 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 		}
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n",
 			formatTimelineWhen(s.From),
-			renderTimelineEvent(s.FromEvent),
+			renderTimelineEvent(s.FromEvent, loopName, number),
 			dur,
 			renderWaitReason(s.Reason),
 		)
@@ -92,11 +101,11 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 // of body via appendManagedSection, alongside the other appended blocks
 // (waiting, summary). openTrailing is forwarded to renderTimelineSection so an
 // open issue's live trailing segment does not churn the body (#665).
-func applyTimelineSection(body string, segs []Segment, openTrailing bool) string {
+func applyTimelineSection(body string, segs []Segment, openTrailing bool, loopName string, number int) string {
 	if len(segs) == 0 {
 		return stripManagedSection(body, timelineMarker)
 	}
-	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing))
+	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing, loopName, number))
 }
 
 // formatTimelineWhen renders a segment start as a compact UTC stamp. The year
@@ -139,7 +148,12 @@ func formatTimelineDuration(d time.Duration) string {
 // renderTimelineEvent picks a one-line description of the headline event for
 // a segment. It is the only place that maps an Event to its human form so
 // the SPA can mirror the same wording when it renders its own timeline.
-func renderTimelineEvent(e Event) string {
+//
+// Agent-run rows are wrapped in a deep-link to that run's view in the
+// AgentLoop UI (issue #1326), so a reader can jump from the row straight to
+// the transcript / stderr / worker-pod log for that run. loopName / number
+// identify the issue the run belongs to.
+func renderTimelineEvent(e Event, loopName string, number int) string {
 	switch e.Kind {
 	case EventLabelAdded:
 		if e.Label == "" {
@@ -152,19 +166,30 @@ func renderTimelineEvent(e Event) string {
 		}
 		return "label `" + e.Label + "` cleared"
 	case EventRunStart:
-		return "agent run started"
+		return linkRunEvent("agent run started", e, loopName, number)
 	case EventRunEnd:
 		if e.Success {
-			return "agent run succeeded"
+			return linkRunEvent("agent run succeeded", e, loopName, number)
 		}
 		if e.RateLimited {
-			return "agent run rate-limited"
+			return linkRunEvent("agent run rate-limited", e, loopName, number)
 		}
-		return "agent run failed"
+		return linkRunEvent("agent run failed", e, loopName, number)
 	case EventIssueClosed:
 		return "issue closed"
 	}
 	return "?"
+}
+
+// linkRunEvent wraps a run event's label in a markdown deep-link to that run's
+// page in the AgentLoop UI (issue #1326). Runs recorded before RunName was
+// captured (older on-disk runs, or the synthetic terminator event) carry no
+// run name and render the bare label unchanged.
+func linkRunEvent(label string, e Event, loopName string, number int) string {
+	if e.RunName == "" {
+		return label
+	}
+	return renderRunUILink(label, loopName, number, e.RunName)
 }
 
 // renderWaitReason maps a WaitReason to its Markdown chip. The chip is a

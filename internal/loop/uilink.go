@@ -26,12 +26,26 @@ const UILinkBaseURL = "https://agentloop.thomas-guettler.de"
 // the same constant without churn.
 const uiLinkBaseURL = UILinkBaseURL
 
+// issueUIURL is the deep-link to an issue's per-issue view in the AgentLoop
+// SPA: /issues/{loop}/{number}. It is the single source of truth for that path
+// so every "jump into the UI" link (the ui-link block, the timeline links) is
+// built the same way.
+func issueUIURL(loopName string, number int) string {
+	return fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, loopName, number)
+}
+
+// runUIURL is the deep-link to one specific run's view in the AgentLoop SPA:
+// /issues/{loop}/{number}/runs/{run}.
+func runUIURL(loopName string, number int, runName string) string {
+	return fmt.Sprintf("%s/runs/%s", issueUIURL(loopName, number), runName)
+}
+
 // renderUILinkSection returns the markdown for the AgentLoop UI link block:
 // a single "Open in AgentLoop UI" link to the deep-link in the SPA so a
 // developer reading the issue or PR description in the forge can jump
 // straight to the agent's per-issue view.
 func renderUILinkSection(loopName string, number int) string {
-	return fmt.Sprintf("[Open in AgentLoop UI](%s/issues/%s/%d)", uiLinkBaseURL, loopName, number)
+	return fmt.Sprintf("[Open in AgentLoop UI](%s)", issueUIURL(loopName, number))
 }
 
 // renderRunUILink returns a markdown link to one specific run's view in the
@@ -39,7 +53,7 @@ func renderUILinkSection(loopName string, number int) string {
 // use it so a reader can jump straight to the run that just failed and the
 // fresh run agentloop launched to recover (issue #587).
 func renderRunUILink(label, loopName string, number int, runName string) string {
-	return fmt.Sprintf("[%s](%s/issues/%s/%d/runs/%s)", label, uiLinkBaseURL, loopName, number, runName)
+	return fmt.Sprintf("[%s](%s)", label, runUIURL(loopName, number, runName))
 }
 
 // appendRunLinks appends "old run" / "new run" deep-links to a resume comment
