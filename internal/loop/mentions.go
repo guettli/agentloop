@@ -583,7 +583,7 @@ func (r *Runner) finalizeAnswerRun(ctx context.Context, n int) error {
 	// applies unchanged, and once the budget is spent dispatchAnswer posts the
 	// "I've tried N times" note, so the rejection reaches the human instead of
 	// becoming silence — but log the detector's reason per attempt so it is
-	// greppable in otelhouse.
+	// greppable in Loki.
 	leaked := ""
 	if err == nil && res.Success {
 		leaked = leakedToolMarkup(res.Text)

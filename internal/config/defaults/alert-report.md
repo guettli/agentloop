@@ -17,7 +17,7 @@ mode) for that window and target. It has no analysis yet:
 - **Infrastructure metrics (VictoriaMetrics)** — the series relevant to the
   alert around its window: saturation/limit, error rate, the top offending
   pods/nodes.
-- **Logs (otelhouse)** — error/fatal log lines overlapping the window.
+- **Logs (Loki)** — error/fatal log lines overlapping the window.
 - **CPU profiles (Parca)** — the top CPU functions (with file:line) of the
   implicated process, when the alert is resource-shaped.
 
@@ -33,6 +33,15 @@ report is not enough, from your own follow-up queries — then post a conclusion
    range, pull an adjacent series, follow an error log line to its source, or profile
    the implicated process. The report is a starting point, not a limit — but
    stay scoped to *this* alert.
+
+   Logs are in Grafana Loki only (there is no ClickHouse or otelhouse any
+   more). Query it with LogQL against `$LOKI_URL`, e.g.
+   `curl -sG "$LOKI_URL/loki/api/v1/query_range" --data-urlencode 'query={tenant="vps", service_name="agentloop"} |= "some text"' --data-urlencode "start=$(date -d '-6 hours' +%s)"`.
+   Tenants are clusters (`tc`, `p16`, `vps`); every stream carries a `tenant`
+   label and multi-tenant results a `__tenant_id__` label. Narrow the stream
+   selector (`service_name`, `k8s_namespace_name`) rather than full-text
+   searching every tenant. `$LOKI_URL` embeds the read-only credential:
+   never print it or paste it into a comment or issue.
 3. Be selective and honest. Ground every claim in a **quoted** metric, log line,
    or profile frame — "container_memory_working_set_bytes hit the 512Mi
    limit at 14:32, then OOMKilled" — never a vague worry. If the data does not

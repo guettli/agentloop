@@ -2579,7 +2579,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// per-run child span carries which branch finishOne took (run.branch), how
 	// the failure was classified (run.errorKind), whether the auth-hold armed or
 	// was suppressed (auth.*), and a Claude credential-health snapshot (claude.*)
-	// — so a failed run is diagnosable from one otelhouse query instead of a
+	// — so a failed run is diagnosable from one trace query instead of a
 	// code read. All attributes are gathered in the deferred closure below so
 	// they land exactly once regardless of which return path fires; the branch
 	// values are the fuller real taxonomy, not just the five headline outcomes.

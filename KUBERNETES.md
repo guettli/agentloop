@@ -92,10 +92,11 @@ it, adjust:
 - the image reference (if you build your own),
 - the `storageClassName` on the PVC (any `ReadWriteOnce` class; blank uses the
   cluster default, e.g. `local-path` on k3s),
-- the tokens in the `Secret`: the forge token, plus the optional per-tenant
-  `OTLP_JWT` (see "Observability" below). Keep the
-  `OTLP_JWT` key even without a telemetry gateway, because the worker
-  PodSpec references it; a placeholder value is fine.
+- the token in the `Secret`: the forge token. Telemetry needs no credential
+  (see "Observability" below),
+- `OTEL_EXPORTER_OTLP_ENDPOINT` on the daemon and in the worker PodSpec, if
+  your OTLP collector is not `otel-collector.agentloop.svc:4318` (or remove
+  it to turn export off),
 - add repos through the Web UI — see "Delivering the repo config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
@@ -103,13 +104,18 @@ Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 ### Observability
 
 Both the daemon Pod and every worker Job Pod push metrics **and** logs over
-OTLP straight to the multi-tenant otelhouse gateway
-(`otelhouse-gateway.otelhouse.svc:4318`). There is no collector in the agentloop
-namespace and nothing scrapes the Pods; the manifest sets
-`OTEL_EXPORTER_OTLP_ENDPOINT` / `_PROTOCOL` / `_HEADERS` (a Bearer `OTLP_JWT`)
-and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both, plus
-`OTEL_TRACES_EXPORTER=none`: traces are off fleet-wide, metrics and logs still
-use the endpoint. Trace ids are still generated (a never-sampling tracer, no
+OTLP to an OpenTelemetry Collector in the agentloop namespace
+(`otel-collector.agentloop.svc:4318`), with no auth header. The manifest does
+not ship that collector: run your own (the reference deployment's, in
+guettli/gitops, buffers to disk and forwards logs to Grafana Loki through
+Loki's authenticating `loki-gateway` and metrics to VictoriaMetrics; the push
+credential lives in the collector, not in agentloop). Nothing scrapes the
+Pods; the manifest sets `OTEL_EXPORTER_OTLP_ENDPOINT` / `_PROTOCOL` and
+`OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` (only a metric label now) on both,
+plus `OTEL_TRACES_EXPORTER=none`: traces are off fleet-wide, metrics and logs
+still use the endpoint. Until 2026-12-31 the Pods pushed straight to the
+otelhouse gateway with a per-tenant `OTLP_JWT` Bearer header; otelhouse and
+the JWTs are retired. Trace ids are still generated (a never-sampling tracer, no
 exporter) and the dispatcher still injects a `TRACEPARENT` into the worker, so
 the worker's log lines carry the same `trace_id` as the tick's.
 
@@ -898,8 +904,7 @@ The workspace Pod differs from a worker Pod in exactly these fields, and a test
     `downwardAPI`, `image` and `ephemeral`, together with its mounts. So a
     Secret, a projected SA token, a CSI secret store, a PVC (for example the
     leader's `repo-data`) or a network share does not reach the shell. In
-    production that is `agentloop-secrets` (forge tokens, the SOPS age key)
-    and `OTLP_JWT`.
+    production that is `agentloop-secrets` (forge tokens, the SOPS age key).
   - No host access: `hostNetwork`, `hostPID`, `hostIPC`, `privileged` and
     `volumeDevices` are removed, and so are added capabilities outside the
     Pod Security Standards baseline set (`CHOWN`, `SETUID`, … are kept;
@@ -1495,7 +1500,6 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | --- | --- | --- | --- |
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | the web UI or `/api/v1/repos` | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 

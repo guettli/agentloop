@@ -190,7 +190,7 @@ func workspaceRun(env podEnv) podRun {
 //     their mounts — in fact every volume not on workspaceVolumeKinds, so a
 //     PVC (e.g. the leader's repo-data) or a network share does not reach the
 //     shell either. In production that is agentloop-secrets — forge tokens,
-//     the SOPS age key, the token encryption key — and OTLP_JWT. The workspace
+//     the SOPS age key, the token encryption key. The workspace
 //     gets its own convention Secrets instead (workspaceSecretLevels), which
 //     buildPodSpec adds after this.
 //   - hostPath volumes become emptyDirs of the same name: the mounts stay valid,

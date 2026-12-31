@@ -6,9 +6,9 @@
 // carried into worker Pods, so the log lines of one run share a trace_id.
 //
 // Configuration is the standard OTEL_* environment, read by the SDK itself:
-// OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (the gateway's bearer
-// or tenant JWT), OTEL_RESOURCE_ATTRIBUTES (the deployment already sets
-// tenant=agentloop here).
+// OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS (unused by the
+// reference deployment, whose collector needs no auth),
+// OTEL_RESOURCE_ATTRIBUTES (the deployment sets tenant=agentloop here).
 //
 // When AGENTLOOP_OTLP_TOKEN_FILE is set (see internal/otlpauth), the exporter
 // presents the file's contents as a bearer token on every request rather than
@@ -16,10 +16,11 @@
 // ServiceAccount token the kubelet rotates hourly cannot survive being read
 // once at pod start.
 //
-// Spans go straight to the multi-tenant otelhouse gateway — there is no
-// collector in agentloop's namespace. The gateway verifies the JWT, stamps the
-// tenant it claims and forwards to its backends. The reference fleet stores no
-// traces any more (since 2026-12-10) and runs with OTEL_TRACES_EXPORTER=none.
+// The endpoint is the in-cluster OTel collector in agentloop's namespace
+// (until 2026-12-31 it was the since-retired otelhouse gateway, which verified
+// a per-tenant JWT). The reference fleet stores no traces any more (since
+// 2026-12-10): the collector discards spans and the deployment runs with
+// OTEL_TRACES_EXPORTER=none.
 //
 // With OTEL_EXPORTER_OTLP_ENDPOINT unset, span export is off. That is the
 // common case for the local CLI subcommands (doctor, init, status), which must

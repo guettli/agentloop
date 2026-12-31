@@ -370,7 +370,7 @@ harness needs fixing, and they are easy to miss one run at a time.
 
 Start it like any other prompt: add `loop/retro` to an issue. The retro
 agent reads the recent run history through the same read-only observability
-stacks the weekly monitoring report uses (otelhouse logs/traces — where the
+stacks the weekly monitoring report uses (Grafana Loki logs — where the
 acpx transcript and worker stderr land — plus VictoriaMetrics and Parca),
 which are wired into the worker as optional credentials; a loop that has not
 been granted them reports that it cannot run a retro and stops rather than

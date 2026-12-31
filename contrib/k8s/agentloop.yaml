@@ -18,7 +18,7 @@
 #
 # The leader loads the whole agentloop-secrets Secret. Workers run as the
 # RBAC-less agentloop-worker ServiceAccount without a Kubernetes API token and
-# pick only GITHUB_TOKEN and OTLP_JWT out of that Secret (issue #1541). They
+# pick only GITHUB_TOKEN out of that Secret (issue #1541). They
 # also load every agentloop-worker-* and agentloop-repo-<loop>-* Secret, so
 # anything put there is visible to the agent.
 ---
@@ -125,7 +125,7 @@ subjects:
     namespace: agentloop
 ---
 # The leader's Secret. Workers do NOT load it with envFrom (issue #1541): the
-# worker PodSpec below picks only GITHUB_TOKEN and OTLP_JWT out of it with
+# worker PodSpec below picks only GITHUB_TOKEN out of it with
 # secretKeyRef, so AGENTLOOP_TOKEN_ENC_KEY, the webhook secret
 # and any admin token stay leader-only. `agentloop doctor --profile worker`
 # fails if one of them reaches a worker.
@@ -139,17 +139,11 @@ stringData:
   GITHUB_TOKEN: "ghp_replace_me"
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
-
-  # Observability (see docs/otel.md). agentloop pushes metrics and logs over
-  # OTLP straight to the multi-tenant otelhouse gateway — there is no collector
-  # in this namespace. Traces are off (OTEL_TRACES_EXPORTER=none below).
   #
-  # OTLP_JWT is the per-tenant EdDSA JWT the gateway verifies. It derives the
-  # tenant from the verified claim and stamps ResourceAttributes['tenant']
-  # itself, so a producer cannot write into another tenant's rows. Without it
-  # every export is rejected and the signals are silently lost (telemetry
-  # never fails the work, so nothing crashes — you just see no data).
-  OTLP_JWT: "replace_me_with_the_tenant_jwt"
+  # Observability needs no key here (see docs/otel.md): agentloop pushes OTLP
+  # to a collector without auth, and the collector holds whatever credential
+  # the log store wants. (Until 2026-12-31 this Secret carried OTLP_JWT for
+  # the since-retired otelhouse gateway.)
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
 # the SSH env + volumes in the worker PodSpec to take the credential helper out
@@ -337,10 +331,8 @@ data:
             { "name": "GITHUB_TOKEN", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "GITHUB_TOKEN" } } },
             { "name": "HOME", "value": "/home/agentloop" },
             { "name": "XDG_CACHE_HOME", "value": "/data" },
-            { "name": "OTLP_JWT", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "OTLP_JWT" } } },
-            { "name": "OTEL_EXPORTER_OTLP_ENDPOINT",  "value": "http://otelhouse-gateway.otelhouse.svc:4318" },
+            { "name": "OTEL_EXPORTER_OTLP_ENDPOINT",  "value": "http://otel-collector.agentloop.svc:4318" },
             { "name": "OTEL_EXPORTER_OTLP_PROTOCOL",  "value": "http/protobuf" },
-            { "name": "OTEL_EXPORTER_OTLP_HEADERS",   "value": "Authorization=Bearer $(OTLP_JWT)" },
             { "name": "OTEL_RESOURCE_ATTRIBUTES",     "value": "tenant=agentloop" },
             { "name": "OTEL_TRACES_EXPORTER",         "value": "none" }
           ],
@@ -426,27 +418,20 @@ spec:
             - name: RUNSTORE_ENDPOINT
               value: agentloop-runstore.agentloop.svc:8090
 
-            # Telemetry export (docs/otel.md). Metrics and logs go
-            # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —
-            # no collector runs in this namespace, and nothing scrapes the Pod.
-            #
-            # OTLP_JWT must be listed here rather than left to `envFrom`: only
-            # variables declared in this `env:` block can be referenced with
-            # $(...) by a later entry, and OTEL_EXPORTER_OTLP_HEADERS needs it.
-            - name: OTLP_JWT
-              valueFrom:
-                secretKeyRef:
-                  name: agentloop-secrets
-                  key: OTLP_JWT
+            # Telemetry export (docs/otel.md). Metrics and logs go over
+            # OTLP/HTTP, without an auth header, to an OpenTelemetry Collector
+            # in this namespace. This manifest does not ship it: run your own
+            # and point the endpoint at it (or remove the endpoint to turn
+            # export off). The reference deployment's collector buffers to
+            # disk and forwards logs to Loki (through Loki's authenticating
+            # gateway, with a push credential only the collector holds) and
+            # metrics to VictoriaMetrics. Nothing scrapes the Pod.
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: http://otelhouse-gateway.otelhouse.svc:4318
+              value: http://otel-collector.agentloop.svc:4318
             - name: OTEL_EXPORTER_OTLP_PROTOCOL
               value: http/protobuf
-            - name: OTEL_EXPORTER_OTLP_HEADERS
-              value: Authorization=Bearer $(OTLP_JWT)
-            # The gateway re-derives the tenant from the verified JWT claim and
-            # overwrites ResourceAttributes['tenant'], so this is a hint, not a
-            # trust boundary. Keep it equal to the tenant the JWT was issued for.
+            # Only a label on the exported metrics. It does not choose the
+            # log tenant: the reference collector and Loki's gateway set that.
             - name: OTEL_RESOURCE_ATTRIBUTES
               value: tenant=agentloop
             # Traces are off fleet-wide; metrics and logs still use the
@@ -461,7 +446,7 @@ spec:
             # - name: AGENTLOOP_LOG_LEVEL
             #   value: debug
           envFrom:
-            # Forge tokens and OTLP_JWT.
+            # Forge tokens.
             - secretRef:
                 name: agentloop-secrets
           # /livez checks nothing external on purpose (a telemetry outage must

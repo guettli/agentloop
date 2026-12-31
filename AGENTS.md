@@ -30,8 +30,8 @@ before relying on them, and skip gracefully if the loop has not been granted
 access. Metrics and logs are plain HTTP APIs reached with `curl`; the one
 extra query CLI (`grpcurl`, for Parca) is baked into the worker image and
 enforced by `agentloop doctor --profile worker`. **There are no traces**: span
-storage was removed fleet-wide on 2026-12-10, and the otelhouse ClickHouse is
-gone with it.
+storage was removed fleet-wide on 2026-12-10, and the ClickHouse log store
+and the otelhouse gateway in front of it are gone too (logs are only in Loki).
 
 - **Metrics — VictoriaMetrics** (`$VICTORIAMETRICS_URL`, Prometheus HTTP API,
   no auth). Query with the already-present `curl`:
@@ -41,13 +41,20 @@ gone with it.
     --data-urlencode 'query=min(node_memory_MemAvailable_bytes) by (instance)'
   ```
 
-- **Logs — Grafana Loki** (`$LOKI_URL`, e.g. `http://10.0.0.10:3100`, Loki HTTP
-  API, no auth, read over WireGuard). LogQL via `curl`. Error counts per
-  service over the last hour:
+- **Logs — Grafana Loki** (`$LOKI_URL`, Loki HTTP API behind the
+  authenticating `loki-gateway` at `http://10.0.0.10:3100`, read over
+  WireGuard). `$LOKI_URL` embeds the read-only `reader` login
+  (`http://reader:<password>@…`): **never print, echo or log it**, and never
+  paste it (or a URL built from it) into an issue or PR. `reader` sees every
+  tenant; tenants are clusters (`tc`, `p16`, `vps`). agentloop runs on `vps`;
+  its lines from before 2026-12-31 are in tenant `fake`, labelled
+  `tenant="agentloop"`. Multi-tenant results carry a `__tenant_id__` label
+  naming the tenant. LogQL via `curl` (or `logcli`, if installed). Error
+  counts per service over the last hour:
 
   ```sh
   curl -sG "$LOKI_URL/loki/api/v1/query_range" \
-    --data-urlencode 'query=sum by (service_name) (count_over_time({tenant="agentloop"} | detected_level="error" [1h]))'
+    --data-urlencode 'query=sum by (service_name) (count_over_time({tenant="vps"} | detected_level="error" [1h]))'
   ```
 
   Line search (`start` defaults to one hour ago; pass it to look further back):

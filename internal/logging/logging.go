@@ -79,7 +79,7 @@ func inCluster() bool { return os.Getenv("KUBERNETES_SERVICE_HOST") != "" }
 // codebase route through it.
 //
 // When an OTLP endpoint is configured, records fan out to stderr AND over OTLP
-// to the otelhouse gateway, so a log line lands beside the span it was emitted
+// to the OTLP collector, carrying the trace_id of the span it was emitted
 // under. stderr stays in the fan-out either way: `kubectl logs` is the first
 // thing anyone reaches for when a Pod misbehaves, and it must not go quiet
 // because the telemetry backend is the thing that broke.

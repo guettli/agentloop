@@ -23,11 +23,13 @@ environment variables that are **optional** — check each is set and non-empty
 before you rely on it, and say so plainly in your report when one is missing
 rather than guessing:
 
-- **Logs — Grafana Loki** (`$LOKI_URL`, Loki HTTP API, no auth), queried with
-  LogQL via `curl -sG "$LOKI_URL/loki/api/v1/query_range"`. Worker and daemon
-  logs land here (select them with `{service_name="agentloop"}` or
-  `{k8s_namespace_name="agentloop"}`). This is your primary source. There are
-  no traces.
+- **Logs — Grafana Loki** (`$LOKI_URL`, Loki HTTP API behind an
+  authenticating gateway; the URL embeds a read-only credential, so never
+  print it or paste it into a comment), queried with LogQL via
+  `curl -sG "$LOKI_URL/loki/api/v1/query_range"`. Worker and daemon logs land
+  here under tenant `vps` (select them with `{service_name="agentloop"}` or
+  `{k8s_namespace_name="agentloop"}`; results carry `__tenant_id__`). This is
+  your primary source. There are no traces, and no ClickHouse/otelhouse.
 - **Metrics — VictoriaMetrics** (`$VICTORIAMETRICS_URL`, Prometheus HTTP API,
   no auth), queried with `curl -sG "$VICTORIAMETRICS_URL/api/v1/query"`.
 - **CPU profiles — Parca** (`$PARCA_ADDR`, ConnectRPC/gRPC), queried with

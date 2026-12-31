@@ -226,8 +226,11 @@ stack the weekly `monitoring-report` reviews, so they can query metrics, logs
 and CPU profiles directly instead of only reading a pre-generated report (issue
 #1132). There are no traces to query: span storage was removed fleet-wide on
 2026-12-10. VictoriaMetrics and Loki are plain HTTP APIs queried with the
-`curl` already in the worker image; `grpcurl` (for Parca) is baked in too. Only
-the endpoints are injected here — none of the three takes credentials.
+`curl` already in the worker image; `grpcurl` (for Parca) is baked in too.
+VictoriaMetrics and Parca take no credentials. In the reference deployment Loki
+sits behind its authenticating nginx gateway (basic auth, tenant = login), so
+`LOKI_URL` carries a read-only login in the URL; treat the whole value as a
+secret.
 
 These are all env vars, so put them on the **instance env** Secret so every
 worker gets them (all access is read-only):
@@ -235,14 +238,14 @@ worker gets them (all access is read-only):
 ```sh
 kubectl -n agentloop create secret generic agentloop-worker-env \
   --from-literal=VICTORIAMETRICS_URL=http://victoriametrics.monitoring.internal:8428 \
-  --from-literal=LOKI_URL=http://loki.monitoring.internal:3100 \
+  --from-literal=LOKI_URL=http://reader:<password>@loki-gateway.monitoring.internal:3100 \
   --from-literal=PARCA_ADDR=parca.monitoring.internal:7070
 ```
 
 | Key | System | Notes |
 |---|---|---|
 | `VICTORIAMETRICS_URL` | metrics | Prometheus HTTP API, no auth. Reuses the name the daemon reads. |
-| `LOKI_URL` | logs | Loki HTTP API base URL (e.g. `http://10.0.0.10:3100` over WireGuard), no auth. Query `/loki/api/v1/query_range` with LogQL. |
+| `LOKI_URL` | logs | Loki HTTP API base URL. Behind an authenticating gateway, embed a read-only login: `http://reader:<password>@10.0.0.10:3100` in the reference deployment (that `reader` queries every tenant: `tc`, `p16`, `vps`; results carry `__tenant_id__`). Query `/loki/api/v1/query_range` with LogQL. Never print it. |
 | `PARCA_ADDR` | CPU profiles | Parca ConnectRPC address (`host:port`), plaintext, no auth. |
 
 The hostnames above are placeholders; substitute your own. AGENTS.md
