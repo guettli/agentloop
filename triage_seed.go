@@ -33,7 +33,7 @@ func newTriageCmd() *cobra.Command {
 
 // newTriageSeedCmd implements:
 //
-//	agentloop triage seed --repo guettli/otelhouse [--limit N] [--dry-run]
+//	agentloop triage seed --repo guettli/agentloop [--limit N] [--dry-run]
 //
 // It lists every OPEN issue that carries no loop/* label — i.e. one the state
 // machine has never touched — and adds the triage prompt's input label
@@ -60,7 +60,7 @@ func newTriageSeedCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(repo) == "" {
-				return fmt.Errorf("--repo is required (e.g. guettli/otelhouse or a full repo URL)")
+				return fmt.Errorf("--repo is required (e.g. guettli/agentloop or a full repo URL)")
 			}
 			return runTriageSeed(cmd.Context(), cmd.OutOrStdout(), repo, limit, dryRun)
 		},

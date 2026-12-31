@@ -18,7 +18,7 @@ section at the top names any source that failed):
 - **OOM kills by victim (kernel log)** — kernel OOM kills from the `Killed
   process` lines, grouped by cluster, namespace and owner, with kill counts,
   the top killed processes and an example.
-- **Telemetry (otelhouse logs)** — log counts by severity, the top error/fatal
+- **Telemetry (logs, Loki)** — log counts by severity, the top error/fatal
   log sources, and the top log sources for each other severity (so a WARN or
   INFO flood names its source).
 - **GitHub activity** — issues/PRs opened, closed, merged per repo, and the

@@ -30,11 +30,13 @@ const otlpShutdownTimeout = 5 * time.Second
 const serviceName = "agentloop"
 
 // setupOTLP builds a LoggerProvider that ships log records over OTLP to the
-// multi-tenant otelhouse gateway, and returns the slog.Handler that feeds it.
+// configured endpoint (in production the in-cluster OTel collector), and
+// returns the slog.Handler that feeds it.
 //
 // Why this exists: slog alone writes to stderr, which reaches `kubectl logs`
-// and nothing else. The gateway forwards these records to the fleet log store
-// (Grafana Loki), where they are queryable beside every other tenant's logs.
+// and nothing else. The collector forwards these records to the fleet log
+// store (Grafana Loki), where they are queryable beside every other tenant's
+// logs.
 //
 // Returns (nil, no-op) when no OTLP endpoint is configured, which is the normal
 // state for the local subcommands.
@@ -71,8 +73,9 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 
 	// Same resource as internal/tracing: WithFromEnv picks up
 	// OTEL_RESOURCE_ATTRIBUTES, which is where the deployment sets
-	// tenant=agentloop — the attribute the log store indexes as the
-	// `tenant` label.
+	// tenant=agentloop. For logs that is only a hint: the reference
+	// collector overwrites `tenant` with its cluster name (vps) before Loki
+	// indexes it, and Loki's gateway picks the real tenant from its login.
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),

@@ -2,7 +2,7 @@
 // SDK. One MeterProvider per process feeds two readers: a Prometheus exporter
 // backed by a process-local *prometheus.Registry that Handler() scrapes, and —
 // when OTEL_EXPORTER_OTLP_ENDPOINT (or ..._METRICS_ENDPOINT) is set — a periodic
-// OTLP reader that pushes to the same multi-tenant otelhouse gateway
+// OTLP reader that pushes to the same endpoint (the in-cluster OTel collector)
 // internal/logging sends logs to. Nothing scrapes agentloop on the cluster's
 // behalf; the push is how meters reach VictoriaMetrics.
 //

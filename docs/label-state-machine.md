@@ -480,7 +480,7 @@ non-`loop/` marker so it survives the plan workflow) plus `loop/plan`, so the
 planner turns each gap into work. Successive retros chain to one another, and
 the trigger moves to `loop/retro-done` and can be re-armed. The retro agent
 reads the run history through the same read-only observability stacks the
-[weekly monitoring report](../AGENTS.md) uses (otelhouse logs/traces, where the
+[weekly monitoring report](../AGENTS.md) uses (Grafana Loki logs, where the
 acpx transcript lands; VictoriaMetrics; Parca), so a loop without those
 credentials provisioned reports that it cannot run and stops.
 
@@ -530,7 +530,7 @@ A prompt does nothing until an issue carries its input label. To feed the
 triage loop an existing backlog, run:
 
 ```
-agentloop triage seed --repo guettli/otelhouse [--limit N] [--dry-run]
+agentloop triage seed --repo guettli/agentloop [--limit N] [--dry-run]
 ```
 
 It adds `loop/triage` to every **open** issue that carries **no** `loop/*`

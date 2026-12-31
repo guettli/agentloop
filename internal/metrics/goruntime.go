@@ -130,9 +130,9 @@ func registerGoRuntime(m metric.Meter) {
 	// Cumulative counters. These MUST be counters, not gauges: the Prometheus
 	// leg would survive either (PromQL rate() infers resets from a value
 	// decrease and ignores type metadata), but this registry also feeds an
-	// OTLP periodic reader into otelhouse, and a gauge instrument emits an
-	// OTLP Gauge data point -- no monotonic Sum, no cumulative temporality, no
-	// reset semantics, and it lands in the gauge table. semconv builds
+	// OTLP periodic reader into the collector (and on to VictoriaMetrics), and
+	// a gauge instrument emits an OTLP Gauge data point -- no monotonic Sum, no
+	// cumulative temporality, no reset semantics. semconv builds
 	// go.memory.allocated and go.cpu.time as counters for this reason.
 	allocated, err1 := m.Int64ObservableCounter("agentloop.go.allocated",
 		metric.WithDescription("Cumulative bytes allocated by the Go heap. Take rate() for the allocation rate, which is the churn signal."),

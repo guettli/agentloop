@@ -5,13 +5,25 @@ logs, metrics and traces — over OTLP. Traces are disabled fleet-wide
 (`OTEL_TRACES_EXPORTER=none`, and no trace store exists since 2026-12-10):
 nothing read them, and the `/ci/` trace viewer that used to render them has
 been removed. agentloop has no log UI of its own either; the `/explore` SQL
-workbench went with the otelhouse ClickHouse it read.
+workbench went with the ClickHouse it read.
 
-In production, the daemon and worker Pods emit OTLP to an
-in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
-The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
-logs to the multi-tenant **otelhouse gateway**, which stores them in
-**Grafana Loki**, and metrics to VictoriaMetrics.
+In production, the daemon and worker Pods emit OTLP to an in-cluster
+buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`),
+with **no auth header**. The collector queues to disk and forwards over
+WireGuard: logs to **Grafana Loki** on the monitoring cluster, through the Loki
+chart's nginx gateway (`loki-gateway`, HTTP basic auth, OTLP path `/otlp`), and
+metrics to VictoriaMetrics. The collector holds the push credential, not
+agentloop; the gateway sets the Loki tenant from that login, so a producer
+cannot write into another tenant. Tenants are clusters (`tc`, `p16`, `vps`);
+agentloop's logs land under `vps`. (The reference deployment currently sets
+`OTEL_LOGS_EXPORTER=none` on the daemon and workers and lets the cluster's
+node log agent ship their stdout JSON through the same collector, so its OTLP
+push carries the metrics.)
+
+Until 2026-12-31 logs went through **otelhouse**, a multi-tenant OTLP gateway
+that verified a per-tenant JWT (`OTLP_JWT`, sent as `Authorization: Bearer`).
+otelhouse and its JWTs are retired; agentloop's old tenant `agentloop` is now
+`vps` (lines written before 2026-12-31 are under the Loki tenant `fake`).
 
 ```
  agentloop daemon / worker                    Dagger, other producers
@@ -19,19 +31,20 @@ logs to the multi-tenant **otelhouse gateway**, which stores them in
    • metrics (metrics)                                     │
    • logs    (logging)                                     │
             │                                              │
-            └──────── OTLP/HTTP (in-cluster) ──────────────┘
+            └──── OTLP/HTTP (in-cluster, no auth) ─────────┘
                                 │
                                 ▼
                    in-cluster otel-collector
                      • disk-backed buffering queue
-                     • attaches tenant JWT
+                     • holds the Loki push credential
+                     • sets tenant=vps
                                 │
                     ┌───────────┴───────────┐
               (logs)│                       │ (metrics)
                     ▼                       ▼
-            otelhouse gateway        VictoriaMetrics
-          • verifies tenant JWT             │
-          • stamps tenant attribute         │ PromQL (forge-API usage panel)
+         loki-gateway (nginx)        VictoriaMetrics
+          • basic auth                      │
+          • tenant = login                  │ PromQL (forge-API usage panel)
                     │                       ▼
                     ▼                agentloop daemon
               Grafana Loki
@@ -44,7 +57,7 @@ logs to the multi-tenant **otelhouse gateway**, which stores them in
 
 ## Configuration
 
-In cluster deployments, export points to the in-cluster collector without extra headers:
+Point the exporters at the in-cluster collector; no headers are needed:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://otel-collector.agentloop.svc:4318"
@@ -52,22 +65,16 @@ export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
 ```
 
-When talking directly to an otelhouse gateway (e.g. standalone / external setups),
-include the tenant JWT header:
+`OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` is a leftover name that only ends
+up as a label on the metrics. It is not a trust boundary and does not pick the
+Loki tenant: the collector overwrites the log resource's `tenant` with `vps`,
+and the gateway takes the real tenant from its login.
 
-```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT="https://otelhouse.example.com"
-export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $OTLP_JWT"
-export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
-```
-
-`OTLP_JWT` is the per-tenant JWT. The gateway verifies it and derives the
-tenant from the *verified claim* — a producer cannot forge a foreign tenant
-by setting `OTEL_RESOURCE_ATTRIBUTES=tenant=someone-else`, because the
-gateway overwrites `ResourceAttributes['tenant']`. Without a valid token the
-gateway rejects the export and the signal is silently lost (telemetry never
-fails the work).
+agentloop needs no credential to export. Whatever authentication the log
+store wants belongs in the collector, not in agentloop's environment. (The
+exporters still honour a standard `OTEL_EXPORTER_OTLP_HEADERS`, so a setup
+that sends straight to an authenticating OTLP endpoint can put its header
+there.)
 
 To keep the endpoint (metrics and logs need it) but drop one signal, use the
 standard SDK switch for that signal: `OTEL_TRACES_EXPORTER=none` stops span
@@ -79,7 +86,7 @@ the `trace_id` of the tick that dispatched it.
 
 **With no endpoint set, export is off and costs nothing.** That is the normal
 state for the local subcommands (`doctor`, `init`, `status`). An unreachable
-gateway or collector never keeps agentloop down: telemetry is not a dependency of doing
+collector never keeps agentloop down: telemetry is not a dependency of doing
 the work.
 
 The daemon's only read-back is the forge-API usage panel, which reads
@@ -126,7 +133,7 @@ AgentLoop records its counters, gauges and histograms into one OpenTelemetry
 - a **Prometheus exporter**, scraped at `GET /metrics` on `daemon` / `serve`
   (Prometheus text exposition; unauthenticated, like the probes, because a
   scraper carries no session cookie);
-- an **OTLP periodic reader** that *pushes* the same meters to the gateway
+- an **OTLP periodic reader** that *pushes* the same meters to the collector
   whenever `OTEL_EXPORTER_OTLP_ENDPOINT` (or
   `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set — the same switch that turns
   tracing on, with the same resource (`service.name=agentloop` plus whatever
@@ -215,14 +222,13 @@ deliveries over a broken panel.
 ## Producing telemetry from another process
 
 Any process configured with the same `OTEL_EXPORTER_OTLP_*` env vars lands
-its logs in the same Loki, under the tenant its JWT claims. Spans are
+its logs in the same Loki, under the collector's tenant (`vps`). Spans are
 dropped fleet-wide (the collector discards them), so pointing Dagger here
 gets you its logs, not a trace:
 
 ```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT="https://otelhouse.example.com"
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://otel-collector.agentloop.svc:4318"
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $OTLP_JWT"
 dagger -m .dagger call check --source=.
 ```
 
@@ -247,8 +253,12 @@ traces to query.
 
 VictoriaMetrics' Prometheus API and Loki's HTTP API are reached with `curl`;
 the worker image bakes `grpcurl` for Parca's ConnectRPC API, enforced by
-`agentloop doctor --profile worker`. None of the three takes credentials. The
-endpoints are injected by the operator as env vars on the `agentloop-worker-env`
+`agentloop doctor --profile worker`. VictoriaMetrics and Parca take no
+credentials. Loki sits behind its authenticating gateway: `LOKI_URL` embeds
+the read-only `reader` login (`http://reader:<password>@…`), which can query
+every tenant (`tc`, `p16`, `vps`, and `fake` for lines before 2026-12-31);
+multi-tenant results carry a `__tenant_id__` label. Treat `LOKI_URL` as a
+secret — never print or log it. The endpoints are injected by the operator as env vars on the `agentloop-worker-env`
 convention Secret (`VICTORIAMETRICS_URL`, `LOKI_URL`, `PARCA_ADDR`) — see
 [worker-secrets.md](worker-secrets.md) for the key table and `AGENTS.md` for the
 query recipes. Access is read-only and optional: absent the Secret keys, agents

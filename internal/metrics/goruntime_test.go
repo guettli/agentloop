@@ -40,7 +40,7 @@ func exposition(t *testing.T, r *Registry) string {
 // agentloop_go_allocated_bytes_total. PromQL name selectors are exact, so a
 // drifted name here is an empty graph, which is the entire failure this file
 // exists to prevent. Assert the TYPE too -- a cumulative series exported as a
-// gauge emits an OTLP Gauge with no reset semantics on the otelhouse leg.
+// gauge emits an OTLP Gauge with no reset semantics on the OTLP leg.
 func TestGoRuntimeMetricsExported(t *testing.T) {
 	r := NewRegistry()
 	t.Cleanup(func() { _ = r.Shutdown(t.Context()) })

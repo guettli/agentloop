@@ -30,7 +30,10 @@ conclusion when no code change is warranted.
    Loki logs, VictoriaMetrics) to confirm or extend the
    summary: narrow the time range, pull an adjacent series, follow an error log
    line to its source, or profile the implicated process. The summary is a starting point,
-   not a limit — but stay scoped to *this* alert.
+   not a limit — but stay scoped to *this* alert. Logs are only in Loki: query
+   `$LOKI_URL/loki/api/v1/query_range` with LogQL and a narrow stream selector
+   (`{tenant="vps", service_name="..."}`; tenants are clusters `tc`, `p16`,
+   `vps`). `$LOKI_URL` carries a read-only credential: never print it.
 3. Be selective and honest. Ground every claim in a **quoted** metric, log line,
    or profile frame — "container_memory_working_set_bytes hit the 512Mi
    limit at 14:32, then OOMKilled" — never a vague worry. If the data does not
