@@ -473,12 +473,12 @@ func TestPollerLatestDashboard(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
 
-	if got := p.LatestDashboard(); got != nil {
+	if got := latestDash(p); got != nil {
 		t.Fatalf("LatestDashboard before first tick = %s, want nil", got)
 	}
 
 	p.tick()
-	first := p.LatestDashboard()
+	first := latestDash(p)
 	if len(first) == 0 {
 		t.Fatal("LatestDashboard after first tick is empty; want the DashboardView JSON")
 	}
@@ -490,7 +490,7 @@ func TestPollerLatestDashboard(t *testing.T) {
 	// Mutating the returned slice must not affect the next call — the accessor
 	// hands out a defensive copy so callers can hold it across ticks.
 	first[0] = 'X'
-	second := p.LatestDashboard()
+	second := latestDash(p)
 	if string(second) == string(first) {
 		t.Errorf("LatestDashboard returned the same buffer; want a defensive copy")
 	}

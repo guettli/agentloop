@@ -1067,9 +1067,9 @@ func TestAPIv1GetDashboardServesPollerCache(t *testing.T) {
 		s.pollerMu.Unlock()
 	})
 
-	cached := p.LatestDashboard()
+	cached := latestDash(p)
 	if len(cached) == 0 {
-		t.Fatal("Poller.LatestDashboard returned empty after tick — cache was not populated")
+		t.Fatal("the dashboard cache was empty after tick — cache was not populated")
 	}
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/dashboard", "")
